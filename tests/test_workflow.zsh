@@ -80,6 +80,42 @@ MOCK
 chmod +x "$temp/partial-scp"
 MACLAB_SCP_BIN="$temp/partial-scp" expect_exit 2 exuvia observe --run-id "$id" --name partial
 [[ ! -e "$result/evidence/partial.png" && -s "$result/evidence/partial.json" ]]
+
+# Rename the public evidence directory while SCP is writing. Verify both
+# symlinks and ordinary directories fail without receiving the transfer.
+cat > "$temp/redirect-scp" <<'MOCK'
+#!/bin/zsh
+set -eu
+mv "$root/evidence" "$root/old"
+if [[ "$swap" == link ]]; then
+  ln -s "$outside" "$root/evidence"
+else
+  mkdir "$root/evidence"
+fi
+exec "$MACLAB_HOME/tests/mocks/scp-recording" "$@"
+MOCK
+chmod +x "$temp/redirect-scp"
+mkdir "$temp/outside"
+for swap in link directory; do
+  expect_exit 2 env root="$result" swap="$swap" outside="$temp/outside" MACLAB_SCP_BIN="$temp/redirect-scp" \
+    "$MACLAB_HOME/bin/exuvia" observe --run-id "$id" --name "swap-$swap"
+  [[ -d "$result/old" && -z $(ls -A "$result/evidence/") && -z $(ls -A "$temp/outside") ]]
+  [[ ! -e "$result/old/swap-$swap.png" ]]
+  if [[ $swap == link ]]; then unlink "$result/evidence"; else rmdir "$result/evidence"; fi
+  mv "$result/old" "$result/evidence"
+done
+
+# Exchanging the staging file is also rejected even when its replacement
+# contains a well-formed image.
+cat > "$temp/replace-png" <<'MOCK'
+#!/bin/zsh
+set -eu
+mv "${@[-1]}" "$MOCK_MACLAB_ROOT/original-png"
+exec "$MACLAB_HOME/tests/mocks/scp-recording" "$@"
+MOCK
+chmod +x "$temp/replace-png"
+MACLAB_SCP_BIN="$temp/replace-png" expect_exit 2 exuvia observe --run-id "$id" --name replaced-file
+[[ ! -e "$result/evidence/replaced-file.png" ]]
 exuvia timeline add --run-id "$id" --name ready --title 'Ready [1]' --description 'Proved *visible* <ready>' --status PASS >/dev/null
 assert_file_contains "$result/timeline.md" '![Ready \[1\]](./evidence/ready.png)'
 assert_file_contains "$result/timeline.md" 'Proved \*visible\* \<ready\>'

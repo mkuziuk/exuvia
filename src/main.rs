@@ -3,6 +3,7 @@ mod collect;
 mod config;
 mod create;
 mod error;
+mod evidence;
 mod fusion;
 mod json;
 mod kvm;

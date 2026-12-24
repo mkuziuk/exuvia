@@ -1,5 +1,8 @@
 use super::{evidence, first, macos, saved_ui};
-use crate::{Error, Platform, Result, Run, Status, check_interrupted, safe_name, transport};
+use crate::{
+    Error, Platform, Result, Run, Status, check_interrupted, evidence::Directory, safe_name,
+    transport,
+};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::fs::File;
@@ -111,6 +114,7 @@ pub(super) struct Checkpoint<'a> {
     run: &'a Run,
     name: &'a str,
     png: PathBuf,
+    directory: Directory<'a>,
 }
 
 impl<'a> Checkpoint<'a> {
@@ -120,11 +124,23 @@ impl<'a> Checkpoint<'a> {
         if png.try_exists()? || evidence(run, &format!("{name}.json"))?.try_exists()? {
             return Err(Error::blocked(format!("unsafe or used checkpoint: {name}")));
         }
-        Ok(Self { run, name, png })
+        let directory = Directory::pin(run, "evidence")?;
+        Ok(Self {
+            run,
+            name,
+            png,
+            directory,
+        })
     }
 
     pub(super) fn capture(&self, target: &[&str]) -> Result<Snapshot> {
-        let Self { run, name, png } = self;
+        let Self {
+            run,
+            name,
+            png,
+            directory,
+        } = self;
+        directory.path()?;
         let filename = format!("maclab-{}-{name}.png", run.id);
         let remote = match run.platform {
             Platform::Windows => format!(r"C:\Windows\Temp\{filename}"),
@@ -149,7 +165,7 @@ impl<'a> Checkpoint<'a> {
                 data.screenshot["height"].as_u64().unwrap_or_default(),
             )
         });
-        pull_png(run, &remote, png, expected)?;
+        receive_png(directory, &remote, png, expected)?;
         Ok(data)
     }
 }
@@ -157,7 +173,18 @@ impl<'a> Checkpoint<'a> {
 // Validate before publishing. A second writer cannot cause this pull to
 // overwrite a checkpoint that appeared after the initial existence test.
 pub fn pull_png(run: &Run, remote: &str, png: &Path, expected: Option<(u64, u64)>) -> Result<()> {
+    receive_png(&Directory::pin(run, "evidence")?, remote, png, expected)
+}
+
+fn receive_png(
+    directory: &Directory<'_>,
+    remote: &str,
+    png: &Path,
+    expected: Option<(u64, u64)>,
+) -> Result<()> {
     check_interrupted()?;
+    let run = directory.run;
+    directory.path()?;
     let name = png
         .file_name()
         .and_then(|s| s.to_str())
@@ -167,33 +194,40 @@ pub fn pull_png(run: &Run, remote: &str, png: &Path, expected: Option<(u64, u64)
             "unsafe or used screenshot path: {name}"
         )));
     }
+    let private = tempfile::Builder::new()
+        .prefix(".capture-")
+        .tempdir_in(run.results()?)?;
+    let staging_name = private
+        .path()
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| Error::blocked("invalid screenshot staging directory"))?;
+    let stage = Directory::pin(run, staging_name)?;
     let staging = tempfile::Builder::new()
         .suffix(".png")
-        .tempfile_in(run.results()?.join("evidence"))?;
+        .tempfile_in(stage.path()?)?;
     transport::pull(run, remote, staging.path())
         .map_err(|_| Error::blocked(format!("could not pull {name}")))?;
     check_interrupted()?;
-    if !valid_png(staging.path(), expected).unwrap_or(false) {
+    if !valid_png(staging.as_file(), expected).unwrap_or(false) {
         return Err(Error::blocked(format!("invalid PNG at {}", png.display())));
     }
-    run.results()?;
-    staging.persist_noclobber(png).map_err(|e| e.error)?;
-    Ok(())
+    directory.publish_new(&stage, staging, name)
 }
 
 // A well-framed PNG can still contain an undecodable image. Bound both
 // compressed input and decoded size and check all rows without storing a
 // full framebuffer. Screenshots are single images, never animations.
 fn valid_png(
-    path: &Path,
+    source: &File,
     expected: Option<(u64, u64)>,
 ) -> std::result::Result<bool, png::DecodingError> {
     const LIMIT: usize = 128 * 1024 * 1024;
-    let metadata = path.symlink_metadata()?;
+    let metadata = source.metadata()?;
     if !metadata.is_file() || metadata.len() > LIMIT as u64 {
         return Ok(false);
     }
-    let file = BufReader::new(File::open(path)?);
+    let file = BufReader::new(source);
     let mut decoder = png::Decoder::new_with_limits(file, png::Limits { bytes: LIMIT });
     decoder.set_ignore_text_chunk(true);
     decoder.set_ignore_iccp_chunk(true);

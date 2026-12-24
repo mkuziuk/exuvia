@@ -1,14 +1,12 @@
 //! Independent, read-only diagnostics can overlap locally. Every remote
 //! operation may renew a shared KVM lease, so those reads stay serial.
 use crate::{
-    Backend, Error, Outcome, Platform, Result, Run, check_interrupted, now, safe_relative, tart,
-    transport, windows,
+    Backend, Error, Outcome, Platform, Result, Run, check_interrupted, evidence::Directory, now,
+    safe_relative, tart, transport, windows,
 };
 use serde_json::json;
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 use tempfile::NamedTempFile;
@@ -54,59 +52,7 @@ pub fn purge(run: &Run) -> Result<()> {
     Ok(())
 }
 
-/// Keep the actual directory open across SSH. A pathname check alone
-/// cannot bind the eventual rename to the directory that we checked.
-struct Directory<'a> {
-    run: &'a Run,
-    name: &'static str,
-    fd: File,
-}
-
-impl<'a> Directory<'a> {
-    fn open(run: &'a Run, name: &'static str) -> Result<Self> {
-        let path = safe_relative(run.results()?, name)?;
-        fs::create_dir_all(&path)?;
-        let fd = File::options()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(path)?;
-        Ok(Self { run, name, fd })
-    }
-
-    fn path(&self) -> Result<PathBuf> {
-        let path = safe_relative(self.run.results()?, self.name)?;
-        let current = path.symlink_metadata()?;
-        let original = self.fd.metadata()?;
-        if (current.dev(), current.ino()) != (original.dev(), original.ino()) {
-            return Err(Error::blocked("diagnostic directory was replaced"));
-        }
-        Ok(path)
-    }
-
-    fn publish(&self, stage: &Self, mut temp: NamedTempFile, name: &str) -> Result<()> {
-        check_interrupted()?;
-        stage.path()?;
-        let dest = safe_relative(&self.path()?, name)?;
-        let source = temp.path().symlink_metadata()?;
-        let original = temp.as_file().metadata()?;
-        if !source.is_file()
-            || source.nlink() != 1
-            || (source.dev(), source.ino()) != (original.dev(), original.ino())
-        {
-            return Err(Error::blocked("diagnostic staging file was replaced"));
-        }
-        rustix::fs::renameat(
-            &stage.fd,
-            temp.path().file_name().unwrap(),
-            &self.fd,
-            dest.file_name().unwrap(),
-        )
-        .map_err(io::Error::from)?;
-        temp.disable_cleanup(true);
-        self.path()?;
-        Ok(())
-    }
-
+impl Directory<'_> {
     fn pull(&self, stage: &Self, remote: &str, name: &str, required: bool) -> Result<()> {
         let pending = NamedTempFile::new_in(stage.path()?)?;
         transport::pull(self.run, remote, pending.path())?;
@@ -115,7 +61,7 @@ impl<'a> Directory<'a> {
                 "guest diagnostic archive was not transferred",
             ));
         }
-        self.publish(stage, pending, name)
+        self.replace(stage, pending, name)
     }
 }
 
@@ -206,7 +152,7 @@ impl Diagnostics<'_> {
         let stage = self.crashes.as_ref().unwrap_or(&self.logs);
         let mut file = NamedTempFile::new_in(stage.path()?)?;
         let result = write(file.as_file_mut())?;
-        self.logs.publish(stage, file, name)?;
+        self.logs.replace(stage, file, name)?;
         Ok(result)
     }
 

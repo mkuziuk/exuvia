@@ -58,7 +58,7 @@ fn known_hosts(run: &Run, state: &Value) -> Result<String> {
             return Err(Error::blocked("invalid run-owned known_hosts file"));
         }
     }
-    known_hosts_option(path)
+    known_hosts_option(checked_path(&std::path::absolute(path)?)?)
 }
 
 struct Connection {
@@ -110,7 +110,7 @@ impl Connection {
             "-F".into(),
             "/dev/null".into(),
             "-i".into(),
-            checked_path(&run.config.ssh_key)?.to_owned(),
+            checked_path(&std::path::absolute(&run.config.ssh_key)?)?.to_owned(),
         ];
         for option in [
             "IdentitiesOnly=yes",
@@ -334,6 +334,7 @@ pub fn wait(run: &Run) -> Result<()> {
 enum Direction {
     Push,
     Pull,
+    StagedFile,
 }
 
 fn transfer(run: &Run, local: &Path, remote: &str, direction: Direction) -> Result<()> {
@@ -346,7 +347,9 @@ fn transfer(run: &Run, local: &Path, remote: &str, direction: Direction) -> Resu
     };
     let deadline = Instant::now() + Duration::from_secs(run.config.ssh_timeout()?);
     let guest = Connection::load(run, Some(deadline))?;
-    let mut scp = Command::new(&run.config.scp_bin);
+    let mut scp = Command::new(std::path::absolute(crate::command_path(
+        &run.config.scp_bin,
+    )?)?);
     scp.args(&guest.options);
     if matches!(direction, Direction::Pull) || local.is_dir() {
         scp.arg("-r");
@@ -361,6 +364,13 @@ fn transfer(run: &Run, local: &Path, remote: &str, direction: Direction) -> Resu
     match direction {
         Direction::Push => scp.arg(local).arg(target),
         Direction::Pull => scp.arg(target).arg(local),
+        // Resolve the directory before the child starts receiving data.
+        // Renaming it or replacing its public name during the transfer
+        // cannot redirect writes through the old absolute path.
+        Direction::StagedFile => scp
+            .current_dir(local.parent().unwrap())
+            .arg(target)
+            .arg(Path::new(".").join(local.file_name().unwrap())),
     };
     let remaining = deadline.saturating_duration_since(Instant::now());
     let output = exchange(&mut scp, None, Some(remaining))?;
@@ -405,7 +415,7 @@ pub fn pull(run: &Run, remote: &str, destination: &Path) -> Result<()> {
     if !destination.is_file() {
         return Err(Error::blocked("expected a staging file for guest evidence"));
     }
-    transfer(run, &destination, remote, Direction::Pull)
+    transfer(run, &destination, remote, Direction::StagedFile)
 }
 
 // Keep each previous file in the staging tree until the complete merge
