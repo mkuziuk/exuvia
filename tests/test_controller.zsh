@@ -143,6 +143,22 @@ exuvia cleanup --run-id "$id" >/dev/null
 jq -e '.status == "deleted" and .video.status == "failed"' "$record" >/dev/null
 [[ ! -e "$state/active/linux" && ! -e "$destination" ]]
 
+# The shell did not pin the results inode. If it is already gone on the
+# first Rust update, the next report must not adopt a foreign directory.
+id=$(new_run_for linux missing-on-upgrade)
+exuvia up --run-id "$id" >/dev/null
+record=$(state_path "$id")
+destination=$(result_for "$id")
+jq 'del(.result_directory)' "$record" > "$record.tmp"
+mv "$record.tmp" "$record"
+mv "$destination" "$temp/before-upgrade"
+exuvia down --run-id "$id" >/dev/null
+jq -e '.status == "deleted" and has("result_directory") and .result_directory == null' "$record" >/dev/null
+mkdir "$destination"
+touch "$destination/foreign"
+expect_exit 1 exuvia report --run-id "$id" --status PASS --summary Legacy
+[[ $(ls -A "$destination") == foreign && ! -e "$state/active/linux" ]]
+
 # The old controller also held a platform lock for a running guest. An old
 # address left behind without the reservation must never be reused.
 id=$(new_run_for linux old-unlocked)

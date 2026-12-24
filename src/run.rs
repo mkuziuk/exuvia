@@ -276,12 +276,14 @@ impl Run {
             .lock()
             .map_err(|_| Error::blocked("run state writer failed"))?;
         let mut record = self.state()?;
-        // A shell-created record lacks this field. Pin its original evidence
-        // on the first update, without ever adopting a replacement on recovery.
-        if record.get("result_directory").is_none()
-            && let Some((_, id)) = &self.result_identity
-        {
-            record["result_directory"] = id.clone();
+        // A shell-created record has no identity yet. Null records that the
+        // first update found no usable evidence. A later directory with the
+        // same name must not become eligible for a passing report.
+        if record.get("result_directory").is_none() {
+            record["result_directory"] = self
+                .result_identity
+                .as_ref()
+                .map_or(Value::Null, |(_, id)| id.clone());
         }
         edit(&mut record)?;
         self.validate(&record)?;
