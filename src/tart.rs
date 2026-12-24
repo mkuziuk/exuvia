@@ -193,6 +193,14 @@ pub fn up(run: &Run) -> Result<()> {
 }
 
 fn clone_confirmed(record: &Value) -> bool {
+    // Neither a lost delete reply nor a failed final inventory proves
+    // that a VM now occupying the same name is still our clone.
+    if record
+        .get("tart_delete_pending")
+        .is_some_and(|v| v != false)
+    {
+        return false;
+    }
     if let Some(confirmed) = record.get("tart_clone_confirmed") {
         return confirmed == true;
     }
@@ -254,12 +262,19 @@ pub fn down(run: &Run, keep: bool) -> Result<()> {
     if run.identity(true)? != id || !clone_confirmed(&run.state()?) {
         return Err(Error::blocked("Tart ownership changed during teardown"));
     }
-    logged(
+    run.update(json!({"tart_delete_pending":true}))?;
+    let deleted = logged(
         run,
         Command::new(&binary).args(["delete", &id.vm]),
         &log_file,
     );
-    if inventory(&binary, &id.vm)? != Power::Absent {
+    let after = inventory(&binary, &id.vm)?;
+    if after != Power::Absent {
+        // A rejected delete followed immediately by the same stopped
+        // inventory is retryable. An uncertain delete is absence-only.
+        if !deleted && after == Power::Stopped {
+            run.update(json!({"tart_delete_pending":false}))?;
+        }
         return Err(Error::blocked("Tart VM still exists after deletion"));
     }
     Ok(())

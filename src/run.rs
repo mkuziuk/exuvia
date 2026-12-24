@@ -330,40 +330,58 @@ impl Run {
         }
         let identity = checked_identity(&record, self.platform, &self.id, cleanup)?;
         if self.backend == Backend::Tart && record["identity_schema"] != 2 {
-            self.check_legacy_collision(&identity.vm)?;
+            self.check_legacy_collision(&identity)?;
         }
         Ok(identity)
     }
 
-    // Both "linux-X" on old macOS and "X" on old Ubuntu named their Tart
-    // clone maclab-linux-X. Check the only possible competing record before
-    // touching a legacy clone, even if its owner also lost its lock.
-    fn check_legacy_collision(&self, name: &str) -> Result<()> {
-        let (platform, id) = match self.platform {
-            Platform::Macos => {
-                let Some(id) = self.id.strip_prefix("linux-") else {
-                    return Ok(());
-                };
-                (Platform::Linux, id.to_owned())
+    // Old Mac IDs linux-X and linux.X collide with the VM name and
+    // launch label, respectively, of Linux run X. Check both namespaces
+    // even if the competing run has lost its reservation.
+    fn check_legacy_collision(&self, identity: &Identity) -> Result<()> {
+        let check = |platform, id: &str| -> Result<()> {
+            if id == self.id || !safe_name(id, 128) {
+                return Ok(());
             }
-            Platform::Linux => (Platform::Macos, format!("linux-{}", self.id)),
-            _ => return Ok(()),
+            let path = safe_relative(&self.config.state, &format!("runs/{id}/state.json"))?;
+            let owned = crate::lock::reserved(&self.config, platform, id)?;
+            let conflict = if path.try_exists()? {
+                let other = read_json(&path)?;
+                (other["vm_name"] == identity.vm || other["launch_label"] == identity.label)
+                    && (owned || other["status"] != "deleted")
+            } else {
+                owned
+            };
+            if conflict {
+                return Err(Error::blocked(
+                    "another historical run may own this Tart VM or launch label",
+                ));
+            }
+            Ok(())
         };
-        if !safe_name(&id, 128) {
-            return Ok(());
+        if let Some(id) = identity.vm.strip_prefix("maclab-linux-") {
+            check(Platform::Linux, id)?;
         }
-        let path = safe_relative(&self.config.state, &format!("runs/{id}/state.json"))?;
-        let owned = crate::lock::reserved(&self.config, platform, &id)?;
-        let conflict = if path.try_exists()? {
-            let other = read_json(&path)?;
-            other["vm_name"] == name && (owned || other["status"] != "deleted")
-        } else {
-            owned
-        };
-        if conflict {
-            return Err(Error::blocked(
-                "another historical run may own this Tart VM",
-            ));
+        if let Some(id) = identity.label.strip_prefix("com.maclab.vm.linux.") {
+            check(Platform::Linux, id)?;
+        }
+        if let Some(id) = identity.vm.strip_prefix("maclab-") {
+            check(Platform::Macos, id)?;
+        }
+        if let Some(label) = identity.label.strip_prefix("com.maclab.vm.") {
+            check(Platform::Macos, label)?;
+            // Before the platform field, a Mac label lost underscores.
+            // Filter by name before opening any candidate record.
+            if label.contains('-') {
+                for entry in fs::read_dir(self.config.state.join("runs"))? {
+                    if let Some(id) = entry?.file_name().to_str()
+                        && id.contains('_')
+                        && id.replace('_', "-") == label
+                    {
+                        check(Platform::Macos, id)?;
+                    }
+                }
+            }
         }
         Ok(())
     }

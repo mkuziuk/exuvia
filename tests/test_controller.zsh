@@ -137,6 +137,10 @@ expect_exit 2 exuvia exec --run-id "$id" -- hostname
 expect_exit 2 exuvia collect --run-id "$id"
 [[ ! -s "$mock_root/ssh-commands" ]]
 mv "$temp/old-slot" "$state/active/linux"
+print -r -- "$id" > "$state/active/linux/owner"
+expect_exit 2 exuvia exec --run-id "$id" -- hostname
+expect_exit 2 exuvia collect --run-id "$id"
+[[ ! -s "$mock_root/ssh-commands" ]]
 exuvia cleanup --run-id "$id" >/dev/null
 
 # The shell locked the platform before the inventory check. A crash there
@@ -303,6 +307,51 @@ jq -e '.status == "cleanup_failed"' "$record" >/dev/null
 [[ $(<"$state/active/linux/owner") == "run:$id" ]]
 exuvia cleanup --run-id "$id" >/dev/null
 expect_exit 2 exuvia report --run-id "$id" --status PASS --summary Unsafe
+
+# A lost final inventory after delete cannot authorize a second deletion
+# of a VM that later appeared under the same name.
+id=$(new_run_for linux reuse-after-delete)
+exuvia up --run-id "$id" >/dev/null
+cat > "$temp/lost-inventory" <<'MOCK'
+#!/bin/zsh
+set -eu
+if [[ $1 == list && -e "$MOCK_MACLAB_ROOT/deleted" ]]; then exit 1; fi
+"$MACLAB_HOME/tests/mocks/tart-platform" "$@"
+if [[ $1 == delete ]]; then touch "$MOCK_MACLAB_ROOT/deleted"; fi
+MOCK
+chmod +x "$temp/lost-inventory"
+MACLAB_TART_BIN="$temp/lost-inventory" expect_exit 2 exuvia cleanup --run-id "$id"
+vm="maclab2-run-linux-$id"
+expect_exit 1 grep -Fxq "$vm" "$mock_root/vms"
+print -r -- "$vm" >> "$mock_root/vms"
+: > "$mock_root/tart-commands"
+expect_exit 2 exuvia cleanup --run-id "$id"
+expect_exit 1 grep -Eq '^(stop|delete) ' "$mock_root/tart-commands"
+grep -Fxq "$vm" "$mock_root/vms"
+grep -Fxv "$vm" "$mock_root/vms" > "$mock_root/after-delete"
+mv "$mock_root/after-delete" "$mock_root/vms"
+exuvia cleanup --run-id "$id" >/dev/null
+
+# Historical labels can also collide when the two VM names differ.
+for platform in macos linux; do
+  if [[ "$platform" == macos ]]; then
+    id=linux.job; vm=maclab-linux.job
+  else
+    id=job; vm=maclab-linux-job
+  fi
+  new_run_for "$platform" "$id" >/dev/null
+  record=$(state_path "$id")
+  jq --arg vm "$vm" 'del(.identity_schema) | .status="running" | .ready_at=.started_at |
+      .vm_name=$vm | .launch_label="com.maclab.vm.linux.job"' "$record" > "$record.tmp"
+  mv "$record.tmp" "$record"
+  mock_platform_owner "$platform" "$id"
+done
+: > "$mock_root/launchctl-commands"
+expect_exit 2 exuvia cleanup --run-id linux.job
+expect_exit 2 exuvia cleanup --run-id job
+[[ ! -s "$mock_root/launchctl-commands" ]]
+mv "$state/active/linux" "$temp/label-linux"
+mv "$state/active/macos" "$temp/label-macos"
 
 # The old Mac and Linux namespaces overlapped. Both historical records are
 # plausible owners of the same Tart VM. Neither can claim it for deletion.

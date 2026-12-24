@@ -98,7 +98,14 @@ pub fn reserved(cfg: &Config, platform: Platform, id: &str) -> Result<bool> {
 }
 
 pub fn require_owner(run: &Run) -> Result<()> {
-    if !owns(run)? {
+    // Historical untyped owners authorize cleanup only.
+    let owned = if crate::signals::cleaning() {
+        owns(run)?
+    } else {
+        legacy(&run.config, run.platform)?.is_none()
+            && current(&run.config, run.platform)? == Some(format!("run:{}", run.id))
+    };
+    if !owned {
         return Err(Error::blocked("run no longer owns its platform lock"));
     }
     Ok(())
