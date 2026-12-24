@@ -120,6 +120,64 @@ print -r -- prior > "$group/later/last.txt"
 [[ $(<"$group/earlier.txt") == replacement ]]
 [[ $(<"$destination/evidence/group/guest.txt") == incoming ]]
 
+# A transfer can finish in its original directory after that directory
+# has moved. Neither publication nor cleanup may follow the old spelling.
+cat > "$temp/swap-stage" <<'MOCK'
+#!/bin/zsh
+set -eu
+dest=${@[-1]}
+if [[ "$dest" == /* ]]; then dir=${dest:h}; else dir=$PWD; fi
+[[ "$dir" == "$root"/.* ]] || exit 1
+if [[ $kind == capture ]]; then
+  "$MACLAB_HOME/tests/mocks/scp-recording" "$@"
+else
+  print -r -- incoming > "$dest"
+fi
+mv "$dir" "$work/original"
+mkdir "$work/foreign"
+print -r -- other > "$work/foreign/unrelated"
+print -r -- substitute > "$work/foreign/${dest:t}"
+if [[ $swap == link ]]; then
+  ln -s "$work/foreign" "$dir"
+else
+  mv "$work/foreign" "$dir"
+fi
+print -r -- "$dir/${dest:t}" > "$work/replacement"
+MOCK
+chmod +x "$temp/swap-stage"
+for kind in pull capture; do
+  for swap in directory link; do
+    work="$temp/$kind-$swap"
+    mkdir "$work"
+    if [[ $kind == pull ]]; then
+      action=(pull --run-id "$id" /tmp/file evidence/last.txt)
+    else
+      action=(observe --run-id "$id" --name "staging-$swap" --app 'Maclab Fixture')
+    fi
+    expect_exit 2 env MACLAB_SCP_BIN="$temp/swap-stage" kind="$kind" swap="$swap" root="$destination" work="$work" \
+      "$MACLAB_HOME/bin/exuvia" "${action[@]}"
+    replacement=$(<"$work/replacement")
+    [[ $(<"$replacement") == substitute && $(<"${replacement:h}/unrelated") == other ]]
+    [[ $(<"$destination/evidence/last.txt") == complete && ! -e "$destination/evidence/staging-$swap.png" ]]
+  done
+done
+
+# A new leaf has no inode to compare. Its parent still has to be the
+# directory that was selected before the transfer.
+cat > "$temp/swap-parent" <<'MOCK'
+#!/bin/zsh
+set -eu
+print -r -- incoming > "${@[-1]}"
+mv "$root/evidence" "$root/old-evidence"
+mkdir "$root/evidence"
+MOCK
+chmod +x "$temp/swap-parent"
+expect_exit 2 env MACLAB_SCP_BIN="$temp/swap-parent" root="$destination" \
+  "$MACLAB_HOME/bin/exuvia" pull --run-id "$id" /tmp/file evidence/new.txt
+[[ -d "$destination/old-evidence" && -z $(ls -A "$destination/evidence") ]]
+rmdir "$destination/evidence"
+mv "$destination/old-evidence" "$destination/evidence"
+
 # Redirecting evidence must never redirect cleanup writes, strand the guest
 # or allow a PASS when its evidence disappeared.
 destination=$(result_for "$id")

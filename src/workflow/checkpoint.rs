@@ -249,25 +249,15 @@ fn receive_png(
             "unsafe or used screenshot path: {name}"
         )));
     }
-    let private = tempfile::Builder::new()
-        .prefix(".capture-")
-        .tempdir_in(run.results()?)?;
-    let staging_name = private
-        .path()
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| Error::blocked("invalid screenshot staging directory"))?;
-    let stage = Directory::pin(run, staging_name)?;
-    let staging = tempfile::Builder::new()
-        .suffix(".png")
-        .tempfile_in(stage.path()?)?;
-    transport::pull(run, remote, staging.path())
+    let stage = Directory::temporary(run, "capture")?;
+    let staging = stage.temporary_file(".png")?;
+    transport::pull(run, remote, &staging.path()?)
         .map_err(|_| Error::blocked(format!("could not pull {name}")))?;
     check_interrupted()?;
-    if !valid_png(staging.as_file(), expected).unwrap_or(false) {
+    if !valid_png(&staging.file, expected).unwrap_or(false) {
         return Err(Error::blocked(format!("invalid PNG at {}", png.display())));
     }
-    directory.publish_new(&stage, staging, name)
+    directory.publish_new(staging, name)
 }
 
 // A well-framed PNG can still contain an undecodable image. Bound both

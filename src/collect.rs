@@ -9,7 +9,6 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::thread;
 use std::time::Duration;
-use tempfile::NamedTempFile;
 
 /// The same policy runs before credential delivery and on later collection.
 /// Never follow a guest-provided link when removing previous diagnostics.
@@ -54,14 +53,14 @@ pub fn purge(run: &Run) -> Result<()> {
 
 impl Directory<'_> {
     fn pull(&self, stage: &Self, remote: &str, name: &str, required: bool) -> Result<()> {
-        let pending = NamedTempFile::new_in(stage.path()?)?;
-        transport::pull(self.run, remote, pending.path())?;
-        if required && pending.as_file().metadata()?.len() == 0 {
+        let pending = stage.temporary_file("")?;
+        transport::pull(self.run, remote, &pending.path()?)?;
+        if required && pending.file.metadata()?.len() == 0 {
             return Err(Error::blocked(
                 "guest diagnostic archive was not transferred",
             ));
         }
-        self.replace(stage, pending, name)
+        self.replace(pending, name)
     }
 }
 
@@ -150,9 +149,9 @@ impl Diagnostics<'_> {
         // SIGKILL skips tempfile cleanup. Keep pre-credential streams inside
         // the disposable crash directory so purge removes unfinished probes.
         let stage = self.crashes.as_ref().unwrap_or(&self.logs);
-        let mut file = NamedTempFile::new_in(stage.path()?)?;
-        let result = write(file.as_file_mut())?;
-        self.logs.replace(stage, file, name)?;
+        let mut file = stage.temporary_file("")?;
+        let result = write(&mut file.file)?;
+        self.logs.replace(file, name)?;
         Ok(result)
     }
 

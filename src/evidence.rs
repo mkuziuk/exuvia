@@ -1,36 +1,79 @@
 //! Publish controller-owned files through the directories verified before SSH.
 use crate::{Error, Result, Run, check_interrupted, safe_relative};
-use std::fs::{self, File};
+use rustix::fs::{
+    AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, mkdirat, openat, renameat, renameat_with,
+    unlinkat,
+};
+use std::fs::File;
 use std::io;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::PathBuf;
-use tempfile::NamedTempFile;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+
+/// Open each component relative to its verified parent. O_NOFOLLOW only
+/// protects the last component given to openat.
+pub(crate) fn descend(root: &File, path: &Path, create: bool) -> io::Result<File> {
+    let mut dir = root.try_clone()?;
+    for component in path.components() {
+        let name = match component {
+            Component::Normal(name) => name,
+            Component::CurDir => continue,
+            _ => return Err(io::Error::other("expected a relative evidence directory")),
+        };
+        if create
+            && let Err(error) = mkdirat(&dir, name, Mode::RWXU)
+            && error != rustix::io::Errno::EXIST
+        {
+            return Err(error.into());
+        }
+        dir = File::from(openat(&dir, name, directory_flags(), Mode::empty())?);
+    }
+    Ok(dir)
+}
+
+fn directory_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
 
 /// Keep the actual directory open across SSH. A pathname check alone
 /// cannot bind the eventual rename to the directory that we checked.
 pub(crate) struct Directory<'a> {
     pub(crate) run: &'a Run,
     name: String,
-    fd: File,
+    pub(crate) fd: File,
+    temporary: bool,
 }
 
 impl<'a> Directory<'a> {
     pub fn open(run: &'a Run, name: &str) -> Result<Self> {
-        fs::create_dir_all(safe_relative(run.results()?, name)?)?;
-        Self::pin(run, name)
+        Self::from_path(run, name, true)
     }
 
     pub fn pin(run: &'a Run, name: &str) -> Result<Self> {
-        let path = safe_relative(run.results()?, name)?;
-        let fd = File::options()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(path)?;
+        Self::from_path(run, name, false)
+    }
+
+    fn from_path(run: &'a Run, name: &str, create: bool) -> Result<Self> {
+        safe_relative(run.results()?, name)?;
+        let fd = descend(run.results_fd()?, Path::new(name), create)?;
         Ok(Self {
             run,
             name: name.to_owned(),
             fd,
+            temporary: false,
         })
+    }
+
+    pub fn temporary(run: &'a Run, prefix: &str) -> Result<Self> {
+        let name = format!(".{prefix}-{}", uuid::Uuid::new_v4().simple());
+        mkdirat(run.results_fd()?, &name, Mode::RWXU).map_err(io::Error::from)?;
+        let mut dir = Self::pin(run, &name)?;
+        dir.temporary = true;
+        Ok(dir)
+    }
+
+    pub fn keep(mut self) -> PathBuf {
+        self.temporary = false;
+        self.run.recovery_dir().join(&self.name)
     }
 
     pub fn path(&self) -> Result<PathBuf> {
@@ -44,7 +87,6 @@ impl<'a> Directory<'a> {
     }
 
     pub fn reserve(&self, name: &str) -> Result<File> {
-        use rustix::fs::{Mode, OFlags, openat};
         self.path()?;
         if name.contains('/') {
             return Err(Error::blocked("expected one evidence filename"));
@@ -52,11 +94,20 @@ impl<'a> Directory<'a> {
         openat(
             &self.fd,
             name,
-            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC,
+            OFlags::CREATE | OFlags::EXCL | OFlags::RDWR | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR,
         )
         .map(File::from)
         .map_err(|e| Error::blocked(format!("could not reserve {name}: {e}")))
+    }
+
+    pub fn temporary_file(&self, suffix: &str) -> Result<StagedFile<'_>> {
+        let name = format!(".tmp-{}{suffix}", uuid::Uuid::new_v4().simple());
+        Ok(StagedFile {
+            directory: self,
+            file: self.reserve(&name)?,
+            name,
+        })
     }
 
     pub fn verify(&self, name: &str, file: &File) -> Result<()> {
@@ -71,47 +122,79 @@ impl<'a> Directory<'a> {
         Ok(())
     }
 
-    pub fn replace(&self, stage: &Self, temp: NamedTempFile, name: &str) -> Result<()> {
-        self.publish(stage, temp, name, false)
+    pub fn replace(&self, temp: StagedFile<'_>, name: &str) -> Result<()> {
+        self.publish(temp, name, false)
     }
 
-    pub fn publish_new(&self, stage: &Self, temp: NamedTempFile, name: &str) -> Result<()> {
-        self.publish(stage, temp, name, true)
+    pub fn publish_new(&self, temp: StagedFile<'_>, name: &str) -> Result<()> {
+        self.publish(temp, name, true)
     }
 
-    fn publish(
-        &self,
-        stage: &Self,
-        mut temp: NamedTempFile,
-        name: &str,
-        exclusive: bool,
-    ) -> Result<()> {
+    fn publish(&self, temp: StagedFile<'_>, name: &str, exclusive: bool) -> Result<()> {
         check_interrupted()?;
-        if temp.path().parent() != Some(stage.path()?.as_path()) {
-            return Err(Error::blocked("unexpected staging directory"));
-        }
         let dest = safe_relative(&self.path()?, name)?;
-        let from = temp
-            .path()
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| Error::blocked("invalid evidence filename"))?;
-        stage.verify(from, temp.as_file())?;
+        let stage = temp.directory;
+        stage.verify(&temp.name, &temp.file)?;
         let to = dest.file_name().unwrap();
         if exclusive {
-            rustix::fs::renameat_with(
-                &stage.fd,
-                from,
-                &self.fd,
-                to,
-                rustix::fs::RenameFlags::NOREPLACE,
-            )
+            renameat_with(&stage.fd, &temp.name, &self.fd, to, RenameFlags::NOREPLACE)
         } else {
-            rustix::fs::renameat(&stage.fd, from, &self.fd, to)
+            renameat(&stage.fd, &temp.name, &self.fd, to)
         }
         .map_err(io::Error::from)?;
-        temp.disable_cleanup(true);
-        self.path()?;
-        Ok(())
+        self.verify(name, &temp.file)
+    }
+}
+
+/// A pathname-based tempfile destructor could delete a replacement after
+/// the directory or the pending file moved during a transfer.
+pub(crate) struct StagedFile<'a> {
+    directory: &'a Directory<'a>,
+    name: String,
+    pub file: File,
+}
+
+impl StagedFile<'_> {
+    pub fn path(&self) -> Result<PathBuf> {
+        Ok(self.directory.path()?.join(&self.name))
+    }
+}
+
+impl Drop for StagedFile<'_> {
+    fn drop(&mut self) {
+        if self.directory.verify(&self.name, &self.file).is_ok() {
+            let _ = unlinkat(&self.directory.fd, &self.name, AtFlags::empty());
+        }
+    }
+}
+
+fn empty_private_directory(dir: &File) -> io::Result<()> {
+    for entry in Dir::read_from(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        if entry.file_type() == FileType::Directory {
+            let child = File::from(openat(dir, name, directory_flags(), Mode::empty())?);
+            empty_private_directory(&child)?;
+            unlinkat(dir, name, AtFlags::REMOVEDIR)?;
+        } else {
+            unlinkat(dir, name, AtFlags::empty())?;
+        }
+    }
+    Ok(())
+}
+
+impl Drop for Directory<'_> {
+    fn drop(&mut self) {
+        if self.temporary
+            && self.path().is_ok()
+            && empty_private_directory(&self.fd).is_ok()
+            && self.path().is_ok()
+            && let Ok(root) = self.run.results_fd()
+        {
+            let _ = unlinkat(root, &self.name, AtFlags::REMOVEDIR);
+        }
     }
 }

@@ -4,8 +4,11 @@ mod process;
 pub(crate) use process::{exchange, foreground, read_stdout, status, vm_probe, with_timeout};
 
 use crate::{
-    Backend, Error, Platform, Result, Run, atomic_write, check_interrupted, checked_path, kvm,
-    run::checked_identity, safe_name, safe_relative, signals, windows,
+    Backend, Error, Platform, Result, Run, atomic_write, check_interrupted, checked_path,
+    evidence::{Directory, descend},
+    kvm,
+    run::checked_identity,
+    safe_name, safe_relative, signals, windows,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
@@ -363,11 +366,10 @@ fn transfer(run: &Run, local: &Path, remote: &str, direction: Direction) -> Resu
     scp.arg("--");
     match direction {
         Direction::Push => scp.arg(local).arg(target),
-        Direction::Pull => scp.arg(target).arg(local),
         // Resolve the directory before the child starts receiving data.
         // Renaming it or replacing its public name during the transfer
         // cannot redirect writes through the old absolute path.
-        Direction::StagedFile => scp
+        Direction::Pull | Direction::StagedFile => scp
             .current_dir(local.parent().unwrap())
             .arg(target)
             .arg(Path::new(".").join(local.file_name().unwrap())),
@@ -436,15 +438,31 @@ fn file_id(path: &Path) -> Result<Option<(u64, u64)>> {
 }
 
 impl Incoming {
-    fn publish(&self, run: &Run, undo: bool) -> Result<()> {
-        use rustix::fs::{CWD, RenameFlags, renameat_with};
+    fn publish(&self, stage: &Directory<'_>, undo: bool) -> Result<()> {
+        use rustix::fs::{AtFlags, RenameFlags, renameat_with, statat};
+        let run = stage.run;
         let destination = pull_destination(run, &self.relative)?;
+        let relative = self
+            .source
+            .strip_prefix(stage.path()?)
+            .map_err(|_| Error::blocked("unexpected guest staging path"))?;
+        let from = descend(&stage.fd, relative.parent().unwrap(), false)?;
+        let to = descend(run.results_fd()?, self.relative.parent().unwrap(), false)?;
+        let staged = (&from, relative.file_name().unwrap());
+        let public = (&to, destination.file_name().unwrap());
         let (source, target) = if undo {
-            (&destination, &self.source)
+            (public, staged)
         } else {
-            (&self.source, &destination)
+            (staged, public)
         };
-        if file_id(source)? != Some(self.incoming) || file_id(target)? != self.previous {
+        let identity = |(dir, name): (&fs::File, &std::ffi::OsStr)| -> Result<_> {
+            match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(m) => Ok(Some((m.st_dev as u64, m.st_ino))),
+                Err(rustix::io::Errno::NOENT) => Ok(None),
+                Err(error) => Err(std::io::Error::from(error).into()),
+            }
+        };
+        if identity(source)? != Some(self.incoming) || identity(target)? != self.previous {
             return Err(Error::blocked("guest transfer destination changed"));
         }
         let flags = if self.previous.is_some() {
@@ -452,7 +470,8 @@ impl Incoming {
         } else {
             RenameFlags::NOREPLACE
         };
-        renameat_with(CWD, source, CWD, target, flags).map_err(std::io::Error::from)?;
+        renameat_with(source.0, source.1, target.0, target.1, flags)
+            .map_err(std::io::Error::from)?;
         Ok(())
     }
 }
@@ -462,17 +481,36 @@ impl Incoming {
 /// as units and merge only directories already present on both sides.
 pub fn pull_evidence(run: &Run, remote: &str, relative: &str) -> Result<PathBuf> {
     let destination = pull_destination(run, Path::new(relative))?;
-    let stage = tempfile::tempdir_in(run.results()?)?;
-    let source = stage.path().join(destination.file_name().unwrap());
+    // Even when the requested leaf is new, do not adopt a replacement
+    // evidence directory while waiting for SCP. The run pins its own root.
+    let root = run.results()?;
+    let mut parent = destination.parent().unwrap();
+    while parent != root && !parent.try_exists()? {
+        parent = parent.parent().unwrap();
+    }
+    let anchor = (parent != root)
+        .then(|| Directory::pin(run, checked_path(parent.strip_prefix(root).unwrap())?))
+        .transpose()?;
+    let original = file_id(&destination)?;
+    let stage = Directory::temporary(run, "pull")?;
+    let source = stage.path()?.join(destination.file_name().unwrap());
     if destination.is_dir() {
         fs::create_dir(&source)?;
     }
     transfer(run, &source, remote, Direction::Pull)?;
+    stage.path()?;
+    if let Some(parent) = &anchor {
+        parent.path()?;
+    }
+    if file_id(&destination)? != original {
+        return Err(Error::blocked("guest transfer destination changed"));
+    }
 
     let mut changes = Vec::new();
     let mut pending = vec![(source, PathBuf::from(relative), false)];
     while let Some((from, path, covered)) = pending.pop() {
         check_interrupted()?;
+        stage.path()?;
         let to = pull_destination(run, &path)?;
         let meta = from.symlink_metadata()?;
         let previous = file_id(&to)?;
@@ -504,12 +542,16 @@ pub fn pull_evidence(run: &Run, remote: &str, relative: &str) -> Result<PathBuf>
     // Keep publication and rollback order independent of the filesystem's
     // directory iteration order.
     changes.sort_unstable_by(|a, b| a.relative.cmp(&b.relative));
-    fs::create_dir_all(destination.parent().unwrap())?;
+    descend(
+        run.results_fd()?,
+        Path::new(relative).parent().unwrap(),
+        true,
+    )?;
     for (i, change) in changes.iter().enumerate() {
-        if let Err(error) = check_interrupted().and_then(|_| change.publish(run, false)) {
+        if let Err(error) = check_interrupted().and_then(|_| change.publish(&stage, false)) {
             let mut restored = true;
             for prior in changes[..i].iter().rev() {
-                restored &= prior.publish(run, true).is_ok();
+                restored &= prior.publish(&stage, true).is_ok();
             }
             if !restored {
                 return Err(Error::blocked(format!(

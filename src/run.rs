@@ -231,6 +231,11 @@ impl Run {
             .ok_or_else(|| Error::blocked("original evidence directory is unavailable"))
     }
 
+    pub fn results_fd(&self) -> Result<&File> {
+        self.results()?;
+        Ok(&self.result_identity.as_ref().unwrap().0)
+    }
+
     pub fn recovery_dir(&self) -> &Path {
         self.results()
             .unwrap_or_else(|_| self.file.parent().unwrap())
