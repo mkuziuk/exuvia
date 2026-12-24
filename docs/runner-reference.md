@@ -18,7 +18,7 @@ Local diagnostic probes can run concurrently. KVM probes run in sequence so they
 
 `start` records completion only after a verified installation, launch identity and final application confirmation. Interrupted setup cannot pass on a later `finish` or `report`. The report pairs the installed artifact with its recorded checksum, even after a subsequent staging attempt fails.
 
-An individual JSON launch retires the previous launch receipt before dispatch. If the command fails or its reply is lost, the run needs a confirmed launch before it can pass. On Windows, launch requires the exact token from the latest verified installation. Reinstalling also clears the active window. A window list alone cannot make an earlier instance eligible for input.
+An individual launch retires the previous launch receipt before dispatch. If the command fails or its reply is lost, the run needs a confirmed launch before it can pass. Plain Peekaboo output is useful for diagnosis. Use `--json` to confirm the launch on macOS. On Windows, launch requires the exact token from the latest verified installation. Reinstalling also clears the active window. A window list alone cannot make an earlier instance eligible for input.
 
 Each run owns its result directory, state file, VM identity, launch label, and SSH `known_hosts` file. Do not substitute the old shared `$MACLAB_KNOWN_HOSTS`. Concurrent Keychain reads are allowed, but a locked login Keychain may prompt or report `BLOCKED` independently in each session.
 

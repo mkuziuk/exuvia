@@ -143,10 +143,10 @@ fn send_ui(run: &Run, timeout: u64, args: &[&str], save: Option<&Path>) -> Resul
             "the last guest installation was never confirmed",
         ));
     }
-    // Plain Peekaboo output is diagnostic. JSON launches must retire the
-    // old receipt even if SSH never returns the new process identity.
+    // Even a plain Peekaboo launch can change the active application.
+    // Only a structured reply can establish a fresh launch receipt.
     let confirm_launch = launch && (run.platform != Platform::Macos || args.contains(&"--json"));
-    if confirm_launch && run.platform != Platform::Windows {
+    if launch && run.platform != Platform::Windows {
         run.modify(|state| run.retire_launch(state, true))?;
     }
     let response = match run.platform {

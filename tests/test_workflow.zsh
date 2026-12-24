@@ -356,8 +356,8 @@ assert_file_contains "$mock_root/vms" maclab2-run-linux-collision
 jq -e '.outcome == "BLOCKED"' "$(state_path "$id")" >/dev/null
 
 export MACLAB_SSH_BIN="$MACLAB_HOME/tests/mocks/ssh"
-# Plain Peekaboo output remains available for diagnosis without publishing
-# an identity or changing the intent of a manual boot.
+# Plain Peekaboo output remains available for diagnosis. It cannot confirm
+# the process that was launched or preserve a previous launch receipt.
 id=$(new_run_for macos manual-launch)
 exuvia up --run-id "$id" >/dev/null
 token=$(exuvia install --run-id "$id" --artifact "$temp/fixture.zip" | sed -n 's/^INSTALLED_APP=//p')
@@ -365,7 +365,13 @@ plain=$(MACLAB_SSH_BIN="$temp/start-ssh" exuvia ui --run-id "$id" -- app launch 
 [[ "$plain" == 'Opened Maclab Fixture' ]]
 jq -e '.installed_app and (has("app_start_requested_at") or has("app_launched") or has("app_launched_at") or has("launched_app") | not)' \
   "$(state_path "$id")" >/dev/null
-exuvia cleanup --run-id "$id" >/dev/null
+exuvia ui --run-id "$id" -- app launch "$token" --json >/dev/null
+jq -e '.app_launched and .launch_token == .installed_app' "$(state_path "$id")" >/dev/null
+MACLAB_SSH_BIN="$temp/start-ssh" exuvia ui --run-id "$id" -- app launch "$token" >/dev/null
+jq -e 'has("launch_token") and .launch_token == null and (.app_launched or .launched_app | not)' \
+  "$(state_path "$id")" >/dev/null
+expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Stale
+jq -e '.outcome == "BLOCKED" and .status == "deleted"' "$(state_path "$id")" >/dev/null
 
 for consent in other duplicate known; do
   export MOCK_CONSENT=$consent
