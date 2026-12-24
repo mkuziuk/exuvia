@@ -208,10 +208,10 @@ elif [[ "$semantic" == *'Get-FileHash'* && "$semantic" == *'ConvertTo-Json'* ]];
     [[ ${MOCK_WINDOWS_HELPER_WRONG_PATH:-0} != 1 ]] || guest_path="C:\\wrong\\$helper"
     /usr/bin/jq -cn --arg guest_path "$guest_path" --arg sha256 "$hash" '{guest_path:$guest_path,sha256:$sha256}'
   done | /usr/bin/jq -cs .
-elif [[ "$semantic" == *'Get-FileHash'* && ${remote_argv[-1]} == *'\staging\artifact.exe' ]]; then
+elif [[ "$semantic" == *'Get-FileHash'* && ${remote_argv[-1]} == *'\staging\'*'artifact.'* ]]; then
   [[ "$semantic" == *'Get-FileHash -LiteralPath $args[0]'* ]]
   printf '%s\r\n' "${MOCK_GUEST_ARTIFACT_HASH:?}"
-elif [[ "$semantic" == *'New-Item -ItemType Directory'* && ${remote_argv[-1]} == *'\staging' ]]; then
+elif [[ "$semantic" == *'New-Item -ItemType Directory'* && ${remote_argv[-1]} == *'\staging\'* ]]; then
   [[ "$semantic" == *'Test-Path -LiteralPath $args[0] -PathType Container'* ]]
   [[ ${MOCK_WINDOWS_FAIL_STAGING:-0} != 1 ]] || exit 1
 elif [[ "$semantic" == *'install-artifact.ps1'* ]]; then

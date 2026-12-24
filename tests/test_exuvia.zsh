@@ -126,7 +126,7 @@ print -r -- fixture > "$artifact"
 expect_exit 2 env MACLAB_SCP_BIN=/usr/bin/false "$MACLAB_HOME/bin/exuvia" install --run-id "$run_id" --artifact "$artifact"
 expect_exit 1 /usr/bin/grep -Fq 'maclab-install-artifact.zsh' "$mock_root/ssh-commands"
 exuvia install --run-id "$run_id" --artifact "$artifact" --app-name 'Maclab Fixture' >/dev/null
-[[ $(/usr/bin/grep -Fc '/bin/zsh /tmp/maclab-install-artifact.zsh' "$mock_root/ssh-commands") == 1 ]]
+[[ $(/usr/bin/grep -Ec '/bin/zsh /tmp/maclab-artifacts/[a-f0-9]+/maclab-install-artifact\.zsh ' "$mock_root/ssh-commands") == 1 ]]
 print -r -- mock-png > "$result_dir/evidence/state-changed.png"
 print -r -- '{}' > "$result_dir/evidence/state-changed.json"
 timeline=$(exuvia timeline add --run-id "$run_id" \

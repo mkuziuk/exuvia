@@ -41,21 +41,26 @@ fn record_install(
     )
 }
 
-fn stage(run: &Run, staged: &mut StagedArtifact, remote: &str) -> Result<()> {
-    transport::remote(run, &["/bin/mkdir", "-p", STAGING])
+fn stage(run: &Run, staged: &mut StagedArtifact, extension: &str) -> Result<(String, String)> {
+    // An earlier SCP may outlive the controller. Never let it write to
+    // the file another attempt is about to verify or install. Keep the
+    // basename stable because the AppImage installer derives its token from it.
+    let directory = format!("{STAGING}/{}", uuid::Uuid::new_v4().simple());
+    let remote = format!("{directory}/artifact.{extension}");
+    transport::remote(run, &["/bin/mkdir", "-p", &directory])
         .map_err(|_| Error::blocked("could not prepare the artifact staging directory"))?;
-    transport::push(run, &staged.payload, remote)?;
+    transport::push(run, &staged.payload, &remote)?;
     if run.linux_x64 || run.backend == Backend::Kvm {
-        let readback = transport::remote(run, &["/usr/bin/sha256sum", remote])
+        let readback = transport::remote(run, &["/usr/bin/sha256sum", &remote])
             .map_err(|_| Error::blocked("cannot verify artifact on guest"))?;
         let actual = readback
             .split_ascii_whitespace()
             .next()
             .filter(|_| !readback.contains(['\n', '\r']))
             .ok_or_else(|| Error::blocked("expected one artifact checksum from the guest"))?;
-        staged.verify(actual, remote)?;
+        staged.verify(actual, &remote)?;
     }
-    Ok(())
+    Ok((directory, remote))
 }
 
 fn execute(run: &Run, staged: &StagedArtifact, args: &[&str]) -> Result<String> {
@@ -78,22 +83,22 @@ fn execute(run: &Run, staged: &StagedArtifact, args: &[&str]) -> Result<String> 
 }
 
 fn macos(run: &Run, mut staged: StagedArtifact, app_name: &str) -> Result<String> {
-    let remote = match staged
+    let extension = match staged
         .payload
         .extension()
         .unwrap_or_default()
         .to_ascii_lowercase()
         .to_str()
     {
-        Some("zip") => "/tmp/maclab-artifacts/artifact.zip",
-        Some("dmg") => "/tmp/maclab-artifacts/artifact.dmg",
+        Some("zip") => "zip",
+        Some("dmg") => "dmg",
         _ => {
             return Err(Error::blocked(
                 "expected a macOS application bundle, ZIP or DMG",
             ));
         }
     };
-    stage(run, &mut staged, remote)?;
+    let (directory, remote) = stage(run, &mut staged, extension)?;
     let guest_name = if app_name.is_empty() && staged.source.extension().is_some_and(|s| s == "app")
     {
         staged
@@ -104,13 +109,13 @@ fn macos(run: &Run, mut staged: StagedArtifact, app_name: &str) -> Result<String
     } else {
         app_name
     };
-    let helper = "/tmp/maclab-install-artifact.zsh";
+    let helper = format!("{directory}/maclab-install-artifact.zsh");
     transport::push(
         run,
         &run.config.home.join("libexec/install-artifact.zsh"),
-        helper,
+        &helper,
     )?;
-    let output = execute(run, &staged, &["/bin/zsh", helper, remote, guest_name])?;
+    let output = execute(run, &staged, &["/bin/zsh", &helper, &remote, guest_name])?;
     let token = workflow::installed_field(&output, "INSTALLED_APP=")?;
     if !token
         .strip_prefix("/Applications/")
@@ -192,21 +197,23 @@ impl LinuxPackage {
 
 fn linux(run: &Run, mut staged: StagedArtifact, app_name: &str) -> Result<String> {
     let package = LinuxPackage::from_path(&staged.payload)?;
-    let remote = match package {
-        LinuxPackage::Deb => "/tmp/maclab-artifacts/artifact.deb",
-        LinuxPackage::AppImage => "/tmp/maclab-artifacts/artifact.AppImage",
+    let extension = match package {
+        LinuxPackage::Deb => "deb",
+        LinuxPackage::AppImage => "AppImage",
     };
     let installer = env_or(
         "MACLAB_LINUX_INSTALLER",
         "/usr/local/libexec/maclab/install-artifact.sh",
     );
-    let mut args = vec![installer.as_str(), remote, app_name];
     if run.linux_x64 {
         workflow::check_start_artifact(run, &staged.payload, app_name)?;
+    }
+    let (_, remote) = stage(run, &mut staged, extension)?;
+    let mut args = vec![installer.as_str(), &remote, app_name];
+    if run.linux_x64 {
         args.push("--linux-x64");
     }
 
-    stage(run, &mut staged, remote)?;
     let output = execute(run, &staged, &args)?;
     let token = workflow::installed_field(&output, "INSTALLED_APP=")?;
     if !package.accepts_token(token) {

@@ -192,6 +192,7 @@ jq -e '.status == "deleted" and (.ready_at == null)' "$(state_path unavailable)"
 new_translated invalid-guest
 exuvia up --run-id invalid-guest >/dev/null
 : > "$mock_root/ssh-commands"
+: > "$mock_root/scp-commands"
 MOCK_X64_BAD_TRANSFER=1 expect_exit 2 exuvia install --run-id invalid-guest --artifact "$temp/amd64.deb"
 if grep -Fq 'install-artifact.sh' "$mock_root/ssh-commands"; then exit 1; fi
 expect_exit 2 exuvia install --run-id invalid-guest --artifact "$temp/all.deb"
@@ -205,6 +206,12 @@ jq -e '.installed_at == null and .x64_emulated_smoke == null and
 # A failed replacement must not attribute an AppImage's bytes to the last
 # successfully installed DEB. Exercise failures before and after readback.
 exuvia install --run-id invalid-guest --artifact "$temp/amd64.deb" >/dev/null
+# A delayed SCP from an earlier attempt must have no access to the
+# pathname that the successful readback and installer share.
+remote=$(jq -er .guest_path "$install_dir/transfer-proof.json")
+[[ $(grep -Fc -- ":$remote" "$mock_root/scp-commands") == 1 ]]
+[[ $(grep -Fc -- "sha256sum $remote" "$mock_root/ssh-commands") == 1 ]]
+[[ $(grep -Fc -- "install-artifact.sh $remote " "$mock_root/ssh-commands") == 1 ]]
 jq -e --arg hash "$hash" --arg artifact "${temp:A}/amd64.deb" '
   .artifact == $artifact and .artifact_sha256 == $hash and .artifact_transferred_sha256 == $hash and
   .artifact_architecture == "amd64" and .installed_app == "desktop:com.maclab.fixture"' "$file" >/dev/null

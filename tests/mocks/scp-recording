@@ -20,7 +20,7 @@ print -r -- "$*" >> "$root/scp-commands"
 
 # Pulls need to leave a file for callers that validate collected evidence.
 destination=${@[-1]}
-if [[ "$destination" == *:/tmp/maclab-artifacts/artifact.* ]]; then
+if [[ "$destination" == *:/tmp/maclab-artifacts/*artifact.* ]]; then
   /bin/cp "${@[-2]}" "$root/linux-upload"
 fi
 if [[ "$destination" != *:* && "$destination" != /dev/null ]]; then

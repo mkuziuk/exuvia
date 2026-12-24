@@ -174,7 +174,8 @@ pub fn install(run: &Run, mut staged: StagedArtifact, app_name: &str) -> Result<
     let sensitive = run.secret_bearing()?;
     let installer = helper(run, INSTALLER)?;
     let root = format!(r"{GUEST_ROOT}\runs\{}", run.id);
-    let staging = format!(r"{root}\staging");
+    // A disconnected upload must never overwrite a later attempt.
+    let staging = format!(r"{root}\staging\{}", uuid::Uuid::new_v4().simple());
     let remote = format!(r"{staging}\artifact.{extension}");
     powershell(run, PREPARE, &[&staging])
         .map_err(|_| Error::blocked("could not prepare Windows artifact staging"))?;

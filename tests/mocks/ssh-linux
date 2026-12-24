@@ -18,7 +18,7 @@ elif [[ "$joined" == *'/usr/local/libexec/maclab/check-linux-x64'* ]]; then
   print -r -- "${MOCK_X64_RUNTIME_RESULT:-maclab-rosetta-x86_64}"
 elif [[ "$joined" == *'sha256sum /usr/local/libexec/maclab/fixture-amd64.deb'* ]]; then
   print -r -- 'mock amd64 fixture' | /usr/bin/shasum -a 256
-elif [[ "$joined" == *'sha256sum /tmp/maclab-artifacts/artifact.'* ]]; then
+elif [[ "$joined" == *'sha256sum /tmp/maclab-artifacts/'*'artifact.'* ]]; then
   if [[ ${MOCK_X64_BAD_TRANSFER:-0} == 1 ]]; then
     print -r -- 'corrupt' | /usr/bin/shasum -a 256
   else
