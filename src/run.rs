@@ -417,12 +417,17 @@ impl Run {
         Ok(())
     }
 
-    pub fn begin_with(&self, mut extra: Value) -> Result<()> {
+    pub fn begin_with(&self, startup: crate::lifecycle::Startup, mut extra: Value) -> Result<()> {
         crate::check_interrupted()?;
         crate::lock::require_owner(self)?;
         self.identity(false)?;
         extra["status"] = json!(Status::Starting);
         extra["vm_start_at"] = json!(now());
+        // A refused start leaves no setup obligation. Once startup begins,
+        // even a crash before installation must block an application pass.
+        if matches!(startup, crate::lifecycle::Startup::Application) {
+            extra["app_start_requested_at"] = extra["vm_start_at"].clone();
+        }
         self.update(extra)
     }
 

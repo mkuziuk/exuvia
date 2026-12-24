@@ -26,11 +26,7 @@ pub fn start(run: &Run, artifact: &Path, app_name: &str) -> Result<()> {
     let artifact = StagedArtifact::new(run, artifact)?;
     check_start_artifact(run, &artifact.payload, app_name)?;
     check_interrupted()?;
-    // A hard crash can leave a ready VM with no application evidence.
-    // Record the intent before boot so recovery can distinguish an
-    // incomplete `start` from a successful standalone `up`.
-    run.update(json!({"app_start_requested_at":now()}))?;
-    lifecycle::up(run)?;
+    lifecycle::up(run, lifecycle::Startup::Application)?;
 
     // A normal installer/driver failure leaves the guest available for
     // inspection. A signal ends this controller's work, so tear down the

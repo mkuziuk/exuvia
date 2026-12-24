@@ -21,7 +21,13 @@ pub fn doctor(
     }
 }
 
-pub fn up(run: &Run) -> Result<()> {
+#[derive(Clone, Copy)]
+pub enum Startup {
+    Guest,
+    Application,
+}
+
+pub fn up(run: &Run, startup: Startup) -> Result<()> {
     let identity = run.identity(false)?;
     let target = run.target()?;
     let state = run.state()?;
@@ -50,13 +56,13 @@ pub fn up(run: &Run) -> Result<()> {
         // Fusion needs the snapshot UID from its preflight for the clone.
         // Its adapter performs both steps under this same reservation.
         match run.backend {
-            Backend::Fusion => fusion::up(run)?,
+            Backend::Fusion => fusion::up(run, startup)?,
             backend => {
                 doctor(&run.config, &target, run.linux_x64, Some(run), false)?;
                 if backend == Backend::Tart {
-                    tart::up(run)?;
+                    tart::up(run, startup)?;
                 } else {
-                    kvm::up(run)?;
+                    kvm::up(run, startup)?;
                 }
             }
         }

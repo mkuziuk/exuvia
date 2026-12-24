@@ -36,6 +36,11 @@ jq -e '.desktop_uid == 1000 and .app_start_requested_at and .app_start_completed
 cp "$(state_path "$id")" "$temp/after-start"
 expect_exit 2 exuvia start --run-id "$id" --artifact "$temp/all.deb"
 cmp "$temp/after-start" "$(state_path "$id")"
+# A separate run refused before acquiring this slot can still use the
+# individual commands after the current owner releases the platform.
+waiting=$(new_run_for linux busy-start)
+expect_exit 2 exuvia start --run-id "$waiting" --artifact "$temp/all.deb"
+jq -e '.status == "created" and (has("app_start_requested_at") | not)' "$(state_path "$waiting")" >/dev/null
 summary=$(exuvia observe --run-id "$id" --name ready --window-title 'Maclab Fixture')
 jq -e '.window_id == "atspi:0/1" and .controls[0].id == "atspi:0/1/4" and .remaining == 0' <<< "$summary" >/dev/null
 [[ -s "$result/evidence/ready.png" && -s "$result/evidence/ready.json" ]]
@@ -126,6 +131,12 @@ exuvia finish --run-id "$id" --status PASS --summary Done >/dev/null
 assert_file_contains "$mock_root/tart-commands" "stop maclab2-run-linux-$id --timeout 5"
 jq -e '.status == "deleted" and .outcome == "PASS" and .collected_at' "$(state_path "$id")" >/dev/null
 expect_exit 2 exuvia observe --run-id "$id" --name late
+
+exuvia up --run-id "$waiting" >/dev/null
+token=$(exuvia install --run-id "$waiting" --artifact "$temp/all.deb" | sed -n 's/^INSTALLED_APP=//p')
+exuvia ui --run-id "$waiting" -- app launch "$token" --json >/dev/null
+exuvia finish --run-id "$waiting" --status PASS --summary Done >/dev/null
+jq -e '.status == "deleted" and .outcome == "PASS"' "$(state_path "$waiting")" >/dev/null
 
 # A zero exit from SSH with a negative JSON reply cannot mark the app
 # launched. Leave an ordinary launch failure available for inspection.

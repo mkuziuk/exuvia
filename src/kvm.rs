@@ -312,7 +312,7 @@ fn guest_address(worker: &WorkerRun<'_>) -> Result<String> {
     ))
 }
 
-pub fn up(run: &Run) -> Result<()> {
+pub fn up(run: &Run, startup: crate::lifecycle::Startup) -> Result<()> {
     let identity = run.identity(false)?;
     let state = run.state()?;
     let worker = WorkerRun::new(run, &state)?;
@@ -327,7 +327,7 @@ pub fn up(run: &Run) -> Result<()> {
     let payload_sha256 = fingerprint(&run.config)?;
     // A disconnected SSH client cannot withdraw a request already in flight.
     // Persist the recovery requirement before handing the worker any bytes.
-    run.begin_with(json!({"runner_start_fence_required":true}))?;
+    run.begin_with(startup, json!({"runner_start_fence_required":true}))?;
     let created = worker.call(
         Action::Up {
             payload_sha256,

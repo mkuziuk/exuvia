@@ -507,7 +507,10 @@ impl Command {
                     serde_json::to_string_pretty(&read_json(&file)?)?
                 )?;
             }
-            Self::Up(arg) => lifecycle::up(&Run::operational(&cfg, &arg.run_id)?)?,
+            Self::Up(arg) => lifecycle::up(
+                &Run::operational(&cfg, &arg.run_id)?,
+                lifecycle::Startup::Guest,
+            )?,
             Self::Start(arg) => workflow::start(
                 &Run::operational(&cfg, &arg.run_id)?,
                 &arg.artifact,

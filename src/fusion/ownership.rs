@@ -90,7 +90,7 @@ fn clone_confirmed(state: &Value) -> bool {
 
 /// Exclusive mkdir wins the destination before any transition that could
 /// trigger automatic rollback. Keep the directory open until startup ends.
-pub(super) fn reserve(run: &Run, vmx: &Path) -> Result<File> {
+pub(super) fn reserve(run: &Run, vmx: &Path, startup: crate::lifecycle::Startup) -> Result<File> {
     let dir = vmx
         .parent()
         .ok_or_else(|| Error::blocked("missing clone directory"))?;
@@ -117,7 +117,7 @@ pub(super) fn reserve(run: &Run, vmx: &Path) -> Result<File> {
     })?;
     let handle = open_directory(dir)?;
     let id = directory_id(&handle.metadata()?);
-    if let Err(error) = run.begin_with(json!({"fusion_directory": &id})) {
+    if let Err(error) = run.begin_with(startup, json!({"fusion_directory": &id})) {
         // No clone command was issued. Remove only our empty reservation.
         if dir
             .symlink_metadata()

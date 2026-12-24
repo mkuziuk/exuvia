@@ -202,7 +202,7 @@ pub fn doctor(cfg: &Config, host_only: bool) -> Result<String> {
 
 /// Check the exact snapshot and template under the Windows lock. Once
 /// reserve() succeeds, every failure uses the common rollback path.
-pub fn up(run: &Run) -> Result<()> {
+pub fn up(run: &Run, startup: crate::lifecycle::Startup) -> Result<()> {
     let cfg = &run.config;
     let identity = run.identity(false)?;
     let vmx = recorded_vmx(run, false)?;
@@ -217,7 +217,7 @@ pub fn up(run: &Run) -> Result<()> {
     let fusion = host(cfg)?.for_run(run);
     let template = template::verify(cfg, &fusion, source, snapshot)?;
     check_interrupted()?;
-    let _reservation = ownership::reserve(run, &vmx)?;
+    let _reservation = ownership::reserve(run, &vmx, startup)?;
     fusion
         .cli(
             &template.vmx,

@@ -91,7 +91,7 @@ fn domain_label(label: &str) -> String {
     format!("gui/{uid}/{label}")
 }
 
-pub fn up(run: &Run) -> Result<()> {
+pub fn up(run: &Run, startup: crate::lifecycle::Startup) -> Result<()> {
     let cfg = &run.config;
     let binary = doctor::binary(cfg)?;
     let (source, _) = template(run.platform, run.linux_x64)?;
@@ -111,7 +111,7 @@ pub fn up(run: &Run) -> Result<()> {
 
     // A concurrent external clone can still win after the inventory check.
     // Never delete a destination on the strength of a failed clone command.
-    run.begin_with(json!({"tart_clone_confirmed":false}))?;
+    run.begin_with(startup, json!({"tart_clone_confirmed":false}))?;
     if logged(
         run,
         Command::new(&binary).args(["clone", source, &id.vm]),
