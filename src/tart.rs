@@ -75,17 +75,15 @@ pub fn absent(run: &Run) -> Result<bool> {
     Ok(inventory(&run.config, &doctor::binary(&run.config)?, &id.vm)? == Power::Absent)
 }
 
-fn logged(run: &Run, command: &mut Command, path: &Path) -> bool {
+fn logged(run: &Run, command: &mut Command, path: &Path) -> Option<i32> {
     let stream = || diagnostic_log(path).map_or_else(Stdio::null, Stdio::from);
-    let Ok(lock) = run.mutation_stdin() else {
-        return false;
-    };
     command
-        .stdin(lock)
+        .stdin(run.mutation_stdin().ok()?)
         .stdout(stream())
         .stderr(stream())
         .status()
-        .is_ok_and(|status| status.success())
+        .ok()?
+        .code()
 }
 
 fn domain_label(label: &str) -> String {
@@ -114,21 +112,23 @@ pub fn up(run: &Run) -> Result<()> {
     // A concurrent external clone can still win after the inventory check.
     // Never delete a destination on the strength of a failed clone command.
     run.begin_with(json!({"tart_clone_confirmed":false}))?;
-    if !logged(
+    if logged(
         run,
         Command::new(&binary).args(["clone", source, &id.vm]),
         &clone_log,
-    ) {
+    ) != Some(0)
+    {
         return Err(Error::blocked(format!("Tart could not clone {source}")));
     }
     run.update(json!({"tart_clone_confirmed":true}))?;
     run.results()?;
     check_interrupted()?;
-    if !logged(
+    if logged(
         run,
         Command::new(&binary).args(["set", &id.vm, "--random-mac"]),
         &clone_log,
-    ) {
+    ) != Some(0)
+    {
         return Err(Error::blocked("failed to randomize VM MAC address"));
     }
 
@@ -146,11 +146,11 @@ pub fn up(run: &Run) -> Result<()> {
     if run.linux_x64 {
         submit.arg("--rosetta=maclab-rosetta");
     }
-    if !logged(run, submit.arg(&id.vm), &clone_log) {
+    if logged(run, submit.arg(&id.vm), &clone_log) != Some(0) {
         return Err(Error::blocked("launchctl could not start Tart"));
     }
     run.results()?;
-    logged(
+    let _ = logged(
         run,
         Command::new(&cfg.launchctl).args(["disable", &domain_label(&id.label)]),
         &clone_log,
@@ -235,19 +235,19 @@ pub fn down(run: &Run, keep: bool) -> Result<()> {
     if initial == Power::Absent {
         run.update(json!({"tart_delete_pending":true}))?;
     } else {
-        logged(
+        let _ = logged(
             run,
             Command::new(launchctl).args(["disable", &domain_label(&id.label)]),
             &log_file,
         );
         let grace = if keep { "30" } else { "5" };
-        logged(
+        let _ = logged(
             run,
             Command::new(&binary).args(["stop", &id.vm, "--timeout", grace]),
             &log_file,
         );
     }
-    logged(
+    let _ = logged(
         run,
         Command::new(launchctl).args(["remove", &id.label]),
         &log_file,
@@ -277,16 +277,17 @@ pub fn down(run: &Run, keep: bool) -> Result<()> {
         return Err(Error::blocked("Tart ownership changed during teardown"));
     }
     run.update(json!({"tart_delete_pending":true}))?;
-    let deleted = logged(
+    let delete_code = logged(
         run,
         Command::new(&binary).args(["delete", &id.vm]),
         &log_file,
     );
     let after = inventory(&run.config, &binary, &id.vm)?;
     if after != Power::Absent {
-        // A rejected delete followed immediately by the same stopped
-        // inventory is retryable. An uncertain delete is absence-only.
-        if !deleted && after == Power::Stopped {
+        // Only a normal rejection followed by stopped inventory permits
+        // retry. A missing exit status or a shell's signal/exec failure
+        // cannot tell us whether this name was already freed and reused.
+        if matches!(delete_code, Some(1..=125)) && after == Power::Stopped {
             run.update(json!({"tart_delete_pending":false}))?;
         }
         return Err(Error::blocked("Tart VM still exists after deletion"));

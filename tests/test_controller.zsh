@@ -377,6 +377,24 @@ expect_exit 1 grep -Fxq "$vm" "$mock_root/vms"
 print -r -- "$vm" >> "$mock_root/vms"
 assert_replacement_preserved "$id" "$vm"
 
+# A killed delete command may already have removed the owned VM. A stopped
+# namesake in the very next inventory cannot turn that into a rejection.
+id=$(new_run_for linux reuse-after-signal)
+exuvia up --run-id "$id" >/dev/null
+cat > "$temp/lost-exit" <<'MOCK'
+#!/bin/zsh
+set -eu
+"$MACLAB_HOME/tests/mocks/tart-platform" "$@"
+if [[ $1 == delete ]]; then
+  print -r -- "$2" >> "$MOCK_MACLAB_ROOT/vms"
+  kill -KILL $$
+fi
+MOCK
+chmod +x "$temp/lost-exit"
+MACLAB_TART_BIN="$temp/lost-exit" expect_exit 2 exuvia cleanup --run-id "$id"
+jq -e '.status == "cleanup_failed" and .tart_delete_pending' "$(state_path "$id")" >/dev/null
+assert_replacement_preserved "$id" "maclab2-run-linux-$id"
+
 # A VM appearing between the initial inventory and launch job removal
 # belongs to someone else. The retry must remember the first absence.
 id=$(new_run_for linux reuse-before-delete)
