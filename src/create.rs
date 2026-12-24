@@ -214,7 +214,7 @@ pub fn new_run(cfg: &Config, target: Target, options: NewRun) -> Result<()> {
     let repo = repo::Snapshot::capture(&options.repo)?;
     run.verify()?;
     let parent = result_parent(&cfg.results, &repo.slug, &repo.revision)?;
-    let record = initial_record(cfg, &target, &options, &repo, &parent.join(id))?;
+    let mut record = initial_record(cfg, &target, &options, &repo, &parent.join(id))?;
     let mut result = Reservation::reserve(&parent, id, Destination::Results, |stage| {
         for child in ["evidence", "install", "logs"] {
             DirBuilder::new().mode(0o700).create(stage.join(child))?;
@@ -238,6 +238,7 @@ pub fn new_run(cfg: &Config, target: Target, options: NewRun) -> Result<()> {
 
     run.verify()?;
     result.verify()?;
+    record["result_directory"] = crate::run::directory_id(&result.directory.metadata()?);
     let mut pending = NamedTempFile::new_in(&run.path)?;
     let mut bytes = serde_json::to_vec_pretty(&record)?;
     bytes.push(b'\n');

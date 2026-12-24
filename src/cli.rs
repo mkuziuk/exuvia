@@ -326,7 +326,7 @@ impl Report {
             Status::Created if !lock::owns(&run).unwrap_or(false) => {
                 problems.push("Startup never acquired a guest. No VM was removed.")
             }
-            Status::Deleted => {}
+            Status::Deleted if matches!(lock::reserved(cfg, run.platform, &run.id), Ok(false)) => {}
             _ => match lifecycle::down(&run, false) {
                 Err(e) => {
                     let _ = writeln!(io::stderr(), "BLOCKED: {e}");

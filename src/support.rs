@@ -112,6 +112,10 @@ pub fn safe_relative(root: &Path, relative: &str) -> Result<PathBuf> {
         return Err(Error::usage("expected a nonempty relative path"));
     }
     for component in Path::new(relative).components() {
+        // Existing shell timelines can prefix their evidence with "./".
+        if component == Component::CurDir {
+            continue;
+        }
         let Component::Normal(name) = component else {
             return Err(Error::usage("path must stay inside the run directory"));
         };
@@ -123,6 +127,11 @@ pub fn safe_relative(root: &Path, relative: &str) -> Result<PathBuf> {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
             _ => {}
         }
+    }
+    if dest == root {
+        return Err(Error::usage(
+            "expected a file or directory inside the run directory",
+        ));
     }
     Ok(dest)
 }

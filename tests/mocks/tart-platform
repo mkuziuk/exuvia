@@ -24,6 +24,14 @@ case "${1:-}" in
     fi
     ;;
   clone)
+    if [[ ${MOCK_TART_DELAY_CLONE:-0} == 1 ]]; then
+      : > "$root/clone-started"
+      for i in {1..500}; do
+        [[ ! -e "$root/clone-continue" ]] || break
+        sleep .02
+      done
+      [[ -e "$root/clone-continue" ]] || exit 1
+    fi
     print -r -- "$3" >> "$vms"
     # Another owner can win after the controller checks inventory.
     [[ ${MOCK_TART_CLONE_RACE:-0} != 1 ]] || exit 1

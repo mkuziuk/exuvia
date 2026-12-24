@@ -74,10 +74,13 @@ pub fn absent(run: &Run) -> Result<bool> {
     Ok(inventory(&doctor::binary(&run.config)?, &id.vm)? == Power::Absent)
 }
 
-fn logged(command: &mut Command, path: &Path) -> bool {
+fn logged(run: &Run, command: &mut Command, path: &Path) -> bool {
     let stream = || diagnostic_log(path).map_or_else(Stdio::null, Stdio::from);
+    let Ok(lock) = run.mutation_stdin() else {
+        return false;
+    };
     command
-        .stdin(Stdio::null())
+        .stdin(lock)
         .stdout(stream())
         .stderr(stream())
         .status()
@@ -111,6 +114,7 @@ pub fn up(run: &Run) -> Result<()> {
     // Never delete a destination on the strength of a failed clone command.
     run.begin_with(json!({"tart_clone_confirmed":false}))?;
     if !logged(
+        run,
         Command::new(&binary).args(["clone", source, &id.vm]),
         &clone_log,
     ) {
@@ -119,6 +123,7 @@ pub fn up(run: &Run) -> Result<()> {
     run.update(json!({"tart_clone_confirmed":true}))?;
     check_interrupted()?;
     if !logged(
+        run,
         Command::new(&binary).args(["set", &id.vm, "--random-mac"]),
         &clone_log,
     ) {
@@ -138,10 +143,11 @@ pub fn up(run: &Run) -> Result<()> {
     if run.linux_x64 {
         submit.arg("--rosetta=maclab-rosetta");
     }
-    if !logged(submit.arg(&id.vm), &clone_log) {
+    if !logged(run, submit.arg(&id.vm), &clone_log) {
         return Err(Error::blocked("launchctl could not start Tart"));
     }
     logged(
+        run,
         Command::new(&cfg.launchctl).args(["disable", &domain_label(&id.label)]),
         &clone_log,
     );
@@ -187,12 +193,18 @@ pub fn up(run: &Run) -> Result<()> {
 }
 
 fn clone_confirmed(record: &Value) -> bool {
-    // Older runs have neither field. Never treat a missing confirmation
-    // from a controller that records clone ownership as a legacy run.
-    match record.get("tart_clone_confirmed") {
-        Some(confirmed) => confirmed == true,
-        None => record.get("start_requested_at").is_none(),
+    if let Some(confirmed) = record.get("tart_clone_confirmed") {
+        return confirmed == true;
     }
+    // Shell rollback could leave "cleanup_failed" and an owner even when
+    // clone lost a race to somebody else's VM.
+    if record["blocked_reason"]
+        .as_str()
+        .is_some_and(|reason| reason.starts_with("Tart could not clone "))
+    {
+        return false;
+    }
+    crate::run::legacy_clone_confirmation(record)
 }
 
 pub fn down(run: &Run, keep: bool) -> Result<()> {
@@ -209,16 +221,19 @@ pub fn down(run: &Run, keep: bool) -> Result<()> {
     let launchctl = &run.config.launchctl;
     if initial != Power::Absent {
         logged(
+            run,
             Command::new(launchctl).args(["disable", &domain_label(&id.label)]),
             &log_file,
         );
         let grace = if keep { "30" } else { "5" };
         logged(
+            run,
             Command::new(&binary).args(["stop", &id.vm, "--timeout", grace]),
             &log_file,
         );
     }
     logged(
+        run,
         Command::new(launchctl).args(["remove", &id.label]),
         &log_file,
     );
@@ -239,7 +254,11 @@ pub fn down(run: &Run, keep: bool) -> Result<()> {
     if run.identity(true)? != id || !clone_confirmed(&run.state()?) {
         return Err(Error::blocked("Tart ownership changed during teardown"));
     }
-    logged(Command::new(&binary).args(["delete", &id.vm]), &log_file);
+    logged(
+        run,
+        Command::new(&binary).args(["delete", &id.vm]),
+        &log_file,
+    );
     if inventory(&binary, &id.vm)? != Power::Absent {
         return Err(Error::blocked("Tart VM still exists after deletion"));
     }
@@ -382,9 +401,25 @@ mod tests {
     }
 
     #[test]
-    fn only_legacy_runs_may_omit_clone_confirmation() {
-        assert!(clone_confirmed(&json!({"identity_schema":2})));
-        let mut state = json!({"start_requested_at":"2026-01-01T00:00:00Z"});
+    fn historical_cleanup_needs_positive_post_clone_evidence() {
+        let at = "2026-01-01T00:00:00Z";
+        let mut state = json!({"identity_schema":2,"status":"cleanup_failed","started_at":at});
+        assert!(!clone_confirmed(&state));
+        for invalid in [Value::Null, json!(true), json!("invalid"), json!(1)] {
+            state["vm_start_at"] = invalid;
+            assert!(!clone_confirmed(&state));
+        }
+        state["vm_start_at"] = json!(at);
+        assert!(clone_confirmed(&state));
+        state["blocked_reason"] = json!("Tart could not clone a-template");
+        assert!(!clone_confirmed(&state));
+        assert!(clone_confirmed(&json!({"status":"running","ready_at":at})));
+    }
+
+    #[test]
+    fn modern_start_timestamp_cannot_replace_clone_confirmation() {
+        let at = "2026-01-01T00:00:00Z";
+        let mut state = json!({"start_requested_at":at,"vm_start_at":at,"ready_at":at});
         assert!(!clone_confirmed(&state));
         for invalid in [Value::Null, json!(false), json!("true"), json!(1)] {
             state["tart_clone_confirmed"] = invalid;

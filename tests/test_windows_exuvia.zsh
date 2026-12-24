@@ -188,16 +188,98 @@ expect_exit 2 exuvia cleanup --run-id "$conflict_id"
 jq -e '.status == "created"' "$(state_path "$conflict_id")" >/dev/null
 expect_exit 1 /usr/bin/grep -Fq -- "$conflict_vmx" "$mock_root/vmcli-commands"
 
-# Before a VMX exists, only a verified empty reservation can be removed.
-partial_id=windows-reserved-partial
-new_run_for windows "$partial_id" >/dev/null
-partial_dir=$(jq -er .vm_dir "$(state_path "$partial_id")")
-expect_exit 2 env MOCK_VMCLI_FAIL_PARTIAL=1 "$MACLAB_HOME/bin/exuvia" up --run-id "$partial_id"
-expect_exit 2 exuvia cleanup --run-id "$partial_id"
-[[ $(<"$partial_dir/unknown-file") == keep && $(<"$state/active/windows/owner") == "run:$partial_id" ]]
-mv "$partial_dir/unknown-file" "$temp/unknown-file"
-exuvia cleanup --run-id "$partial_id" >/dev/null
-[[ ! -e "$partial_dir" && ! -e "$state/active/windows" ]]
+# A stale success marker cannot authorize the next clone operation.
+stale_id=windows-stale-clone-marker
+new_run_for windows "$stale_id" >/dev/null
+update_state "$stale_id" '.clone_type = "full"'
+expect_exit 2 exuvia up --run-id "$stale_id"
+jq -e '.status == "created"' "$(state_path "$stale_id")" >/dev/null
+[[ ! -e "$state/active/windows" && ! -e "$(jq -er .vm_dir "$(state_path "$stale_id")")" ]]
+exuvia cleanup --run-id "$stale_id" >/dev/null
+
+# A lock and a shell-era cleanup failure alone cannot prove that a clone
+# was created. A known collision also contradicts a stale start timestamp.
+legacy_id=windows-old-clone-collision
+new_run_for windows "$legacy_id" >/dev/null
+update_state "$legacy_id" '.status = "cleanup_failed" | .finished_at = .started_at'
+prepare_mock_windows_vm "$legacy_id"
+legacy_vmx=$(jq -er .vmx_path "$(state_path "$legacy_id")")
+: > "$mock_root/vmcli-commands"
+expect_exit 2 exuvia cleanup --run-id "$legacy_id"
+update_state "$legacy_id" '.vm_start_at = .started_at |
+  .blocked_reason = "Fusion could not create the authorized full Windows clone"'
+expect_exit 2 exuvia cleanup --run-id "$legacy_id"
+[[ ! -s "$mock_root/vmcli-commands" && $(<"$mock_root/vmcli-powered") == "$legacy_vmx" ]]
+[[ $(<"$state/active/windows/owner") == "run:$legacy_id" ]]
+mv "${legacy_vmx:h}" "$temp/legacy-foreign-vm"
+: > "$mock_root/vmcli-powered"
+exuvia cleanup --run-id "$legacy_id" >/dev/null
+
+# Simulate another writer winning the VMX after mkdir and before the clone
+# tool reports a collision. Even an exact, powered VMX is unconfirmed here.
+cat > "$temp/vmcli-collision" <<'MOCK'
+#!/bin/zsh
+set -euo pipefail
+if [[ $2 == Snapshot && $3 == Clone ]]; then
+  target=$5
+  [[ $target == "$MOCK_WINDOWS_VM_ROOT"/*/*.vmx && -d "${target:h}" && ! -e $target ]] || exit 64
+  (
+    print -r -- other-vm > "$target"
+    print -r -- keep > "${target:h}/unknown-file"
+    print -r -- "$target" >> "$MOCK_MACLAB_ROOT/vmcli-powered"
+  )
+  exit 1
+fi
+exec "$MACLAB_HOME/tests/mocks/vmcli" "$@"
+MOCK
+chmod +x "$temp/vmcli-collision"
+for fault in MOCK_VMCLI_FAIL_PARTIAL MOCK_VMCLI_FAIL_CLONE collision; do
+  partial_id=windows-reserved-${fault:l}
+  new_run_for windows "$partial_id" >/dev/null
+  partial_file=$(state_path "$partial_id")
+  partial_vmx=$(jq -er .vmx_path "$partial_file")
+  partial_dir=${partial_vmx:h}
+  inject="$fault=1"
+  [[ $fault != collision ]] || inject="MACLAB_VMCLI_BIN=$temp/vmcli-collision"
+  expect_exit 2 env "$inject" "$MACLAB_HOME/bin/exuvia" up --run-id "$partial_id"
+  jq -e '.status == "cleanup_failed" and .clone_type == null and .fusion_directory != null
+    and (.blocked_reason | contains("clone"))' "$partial_file" >/dev/null
+  # A controller killed before it handles the clone exit has no failure
+  # message. Its pre-clone timestamp still gives no ownership of this VMX.
+  if [[ $fault == MOCK_VMCLI_FAIL_CLONE ]]; then
+    update_state "$partial_id" '.status = "starting" | del(.finished_at, .blocked_reason)'
+  fi
+  expect_exit 2 exuvia cleanup --run-id "$partial_id"
+  expect_exit 2 exuvia down --run-id "$partial_id" --keep-on-failure
+  [[ $(<"$state/active/windows/owner") == "run:$partial_id" ]]
+  expect_exit 1 /usr/bin/grep -Fq -- "$partial_vmx Power" "$mock_root/vmcli-commands"
+  if [[ $fault == collision ]]; then
+    [[ $(<"$partial_vmx") == other-vm && $(<"$mock_root/vmcli-powered") == "$partial_vmx" ]]
+    : > "$mock_root/vmcli-powered"
+  fi
+
+  # Return only the fixture's files. Now the original, empty reservation
+  # can be removed, and the final inventory proof is still required.
+  if [[ $fault != MOCK_VMCLI_FAIL_PARTIAL ]]; then
+    [[ -s $partial_vmx ]]
+    mv "$partial_vmx" "$temp/$partial_id.vmx"
+  fi
+  if [[ $fault != MOCK_VMCLI_FAIL_CLONE ]]; then
+    [[ $(<"$partial_dir/unknown-file") == keep ]]
+    mv "$partial_dir/unknown-file" "$temp/$partial_id.unknown"
+  fi
+  if [[ $fault == collision ]]; then
+    print -r -- "$partial_vmx" > "$mock_root/vmrun-running"
+    expect_exit 2 exuvia cleanup --run-id "$partial_id"
+    [[ $(<"$state/active/windows/owner") == "run:$partial_id" ]]
+    : > "$mock_root/vmrun-running"
+  fi
+  : > "$mock_root/vmrun-commands"
+  exuvia cleanup --run-id "$partial_id" >/dev/null
+  assert_file_contains "$mock_root/vmrun-commands" '-T fusion list'
+  jq -e '.status == "deleted"' "$partial_file" >/dev/null
+  [[ ! -e "$partial_dir" && ! -e "$state/active/windows" ]]
+done
 
 # Interrupt a powered clone while it waits for DHCP. The controller must
 # finish its own cleanup before it reports termination to the caller.
@@ -219,11 +301,9 @@ wait "$controller" || rc=$?
 [[ ! -e "${interrupted_vmx:h}" && ! -e "$state/active/windows" ]]
 jq -e '.status == "deleted"' "$(state_path "$interrupted_id")" >/dev/null
 
-# Failed starts must remove their partial run-owned clone, mark the run
-# deleted, and release only the Windows platform lock.
+# Empty reservations and confirmed full clones can be rolled back.
 typeset -A faults
 faults=(
-  MOCK_VMCLI_FAIL_CLONE clone
   MOCK_VMCLI_FAIL_BEFORE_CLONE clone
   MOCK_VMCLI_FAIL_START start
   MOCK_WINDOWS_FAIL_IP IP
@@ -624,7 +704,8 @@ exuvia cleanup --run-id "$install_id" >/dev/null
 # and deletes the Windows clone before any further capture.
 unsafe_id=windows-secret-unsafe
 new_run_for windows "$unsafe_id" >/dev/null
-update_state "$unsafe_id" '.ip = "192.0.2.20" | .status = "running" | .windows_hwnd = "0x00123456" | .windows_window_title = "Maclab Fixture"'
+update_state "$unsafe_id" '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at |
+  .windows_hwnd = "0x00123456" | .windows_window_title = "Maclab Fixture"'
 unsafe_result=$(result_for "$unsafe_id")
 /bin/cp "$secret_result/evidence/login-form.json" "$unsafe_result/evidence/login-form.json"
 prepare_mock_windows_vm "$unsafe_id"

@@ -12,8 +12,8 @@ use chrono::DateTime;
 use serde_json::{Value, json};
 
 use crate::{
-    Backend, Error, Outcome, Platform, Result, Run, Status, atomic_write, create, now,
-    run::secret_bearing, safe_name, safe_relative, timeline, video,
+    Backend, Error, Outcome, Platform, Result, Run, Status, atomic_write, create, lock, now,
+    run::secret_bearing, safe_name, safe_relative, sha256_hex, timeline, video,
 };
 
 fn field(name: &str, value: &str) -> String {
@@ -227,24 +227,68 @@ fn pass_blocker(s: &Value, video_valid: bool) -> Option<&'static str> {
     if s["status"] != Status::Deleted.as_str() {
         return Some("VM deletion has not been proved.");
     }
-    if s.get("blocked_reason").is_some()
-        || s["ready_at"]
+    let timestamp = |key: &str| {
+        s[key]
             .as_str()
-            .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
-            .is_none()
-    {
+            .is_some_and(|at| DateTime::parse_from_rfc3339(at).is_ok())
+    };
+    if !timestamp("ready_at") {
         return Some("Guest readiness was never confirmed.");
     }
-    if secret_bearing(s).is_err() || s.get("secret_cleanup").is_some_and(|v| v != "safe") {
+    if s.get("app_start_requested_at").is_some() || s.get("app_start_completed_at").is_some() {
+        let token = |key: &str| s[key].as_str().is_some_and(|v| !v.trim().is_empty());
+        if !timestamp("app_start_requested_at")
+            || !timestamp("app_start_completed_at")
+            || s["app_launched"] != true
+            || !timestamp("app_launched_at")
+            || !token("installed_app")
+            || !token("launched_app")
+        {
+            return Some("Application setup did not complete.");
+        }
+    }
+    if s.get("blocked_reason").is_some() {
+        return Some("Startup was blocked.");
+    }
+    if secret_bearing(s).is_err()
+        || s.get("secret_cleanup").is_some_and(|v| v != "safe")
+        || s.get("secret_failure").is_some()
+    {
         return Some("Credential safety could not be proved.");
     }
-    if s.get("collect_start_at").is_some() && !s["collected_at"].is_string() {
+    if s.get("collect_start_at").is_some() && !timestamp("collected_at") {
         return Some("Diagnostic collection did not complete.");
     }
     if s.get("video").is_some() && !video_valid {
         return Some("Requested guest video is missing or invalid.");
     }
     None
+}
+
+fn artifact_checksum(s: &Value, result: &Path) -> Result<String> {
+    let Some(artifact) = s["artifact"].as_str() else {
+        return Ok(String::new());
+    };
+    if let Some(checksum) = s.get("artifact_sha256") {
+        return checksum
+            .as_str()
+            .filter(|v| sha256_hex(v))
+            .map(str::to_owned)
+            .ok_or_else(|| Error::blocked("invalid installed artifact checksum"));
+    }
+    // Older releases stored only the most recent staging attempt. A failed
+    // reinstall must never attach that checksum to an earlier application.
+    let file = safe_relative(result, "install/artifact.sha256")?;
+    if file.is_file() {
+        let line = fs::read_to_string(file)?;
+        if let Some((digest, path)) = line.trim_end_matches('\n').split_once("  ")
+            && sha256_hex(digest)
+            && path == artifact
+        {
+            return Ok(digest.into());
+        }
+    }
+    Ok(String::new())
 }
 
 pub fn report(
@@ -254,6 +298,9 @@ pub fn report(
     request: Option<&Path>,
     details: Option<&Path>,
 ) -> Result<()> {
+    if !run.has_results() {
+        return Err(Error::blocked("original evidence directory is unavailable"));
+    }
     for (label, file) in [("request", request), ("details", details)] {
         if let Some(path) = file
             && !path.is_file()
@@ -267,6 +314,13 @@ pub fn report(
     let s = run.state()?;
     let video_valid = s.get("video").is_some() && video::check(run);
     let blocked = pass_blocker(&s, video_valid)
+        .or_else(|| {
+            (!matches!(
+                lock::reserved(&run.config, run.platform, &run.id),
+                Ok(false)
+            ))
+            .then_some("The platform reservation has not been released.")
+        })
         .filter(|_| matches!(outcome, Outcome::Pass | Outcome::PassWithRetry));
     let summary = if let Some(reason) = blocked {
         outcome = Outcome::Blocked;
@@ -274,18 +328,12 @@ pub fn report(
     } else {
         summary.to_owned()
     };
-    let checksum_file = safe_relative(&run.result, "install/artifact.sha256")?;
-    let checksum = if checksum_file.is_file() {
-        fs::read_to_string(checksum_file)?
-    } else {
-        String::new()
-    };
-    let checksum = checksum.split_whitespace().next().unwrap_or_default();
+    let checksum = artifact_checksum(&s, &run.result)?;
     let mut sections = vec![
         format!("# Exuvia report: {outcome}"),
         summary,
         "## Run".into(),
-        metadata(run, &s, checksum).join("\n"),
+        metadata(run, &s, &checksum).join("\n"),
         "## Timings".into(),
         timings(&s).join("\n"),
     ];
@@ -337,6 +385,9 @@ mod tests {
             json!({"ready_at":null}),
             json!({"ready_at":"invalid"}),
             json!({"blocked_reason":"startup failed"}),
+            json!({"app_start_requested_at":"2025-01-01T00:00:00Z"}),
+            json!({"app_start_completed_at":"2025-01-01T00:00:00Z"}),
+            json!({"secret_pending_fields":["bad"]}),
             json!({"collect_start_at":"2025-01-01T00:00:00Z","collected_at":null}),
             json!({"secret_bearing":"false"}),
             json!({"secret_bearing":true, "secret_cleanup":"unsafe"}),
@@ -350,6 +401,28 @@ mod tests {
                 .extend(invalid.as_object().unwrap().clone());
             assert!(pass_blocker(&run, true).is_some());
         }
+    }
+
+    #[test]
+    fn checksum_belongs_to_the_installed_artifact() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("install");
+        fs::create_dir(&dir).unwrap();
+        let old = "a".repeat(64);
+        let new = "b".repeat(64);
+        fs::write(
+            dir.join("artifact.sha256"),
+            format!("{new}  /tmp/B two.zip\n"),
+        )
+        .unwrap();
+        let checksum = |state: Value| artifact_checksum(&state, root.path()).unwrap();
+        assert_eq!(
+            checksum(json!({"artifact":"/tmp/A.zip","artifact_sha256":old})),
+            old
+        );
+        assert_eq!(checksum(json!({"artifact":"/tmp/A.zip"})), "");
+        assert_eq!(checksum(json!({"artifact":"/tmp/B two.zip"})), new);
+        assert_eq!(checksum(json!({})), "");
     }
 
     #[test]

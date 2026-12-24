@@ -201,6 +201,7 @@ legacy_tmp="$legacy_file.tmp"
 /usr/bin/jq --arg id "$legacy_id" '
   del(.platform,.identity_schema)
   | .status = "running"
+  | .ready_at = .started_at
   | .vm_name = ("maclab-" + $id)
   | .launch_label = ("com.maclab.vm." + $id)
 ' "$legacy_file" > "$legacy_tmp"

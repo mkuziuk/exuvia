@@ -86,6 +86,17 @@ pub fn owns(run: &Run) -> Result<bool> {
     Ok(current.is_some() || legacy.is_some())
 }
 
+/// A report for a deleted guest can coexist with a later run on this
+/// platform. Only an outstanding claim for this ID needs reconciliation.
+pub fn reserved(cfg: &Config, platform: Platform, id: &str) -> Result<bool> {
+    let active = current(cfg, platform)?;
+    if active.as_deref() == Some("owner unknown") {
+        return Err(Error::blocked("cannot verify VM lock owner"));
+    }
+    Ok(active.is_some_and(|o| o == id || o == format!("run:{id}"))
+        || legacy(cfg, platform)?.as_deref() == Some(id))
+}
+
 pub fn require_owner(run: &Run) -> Result<()> {
     if !owns(run)? {
         return Err(Error::blocked("run no longer owns its platform lock"));

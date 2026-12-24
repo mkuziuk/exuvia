@@ -27,6 +27,7 @@ use std::{
 
 struct Fusion<'a> {
     home: &'a Path,
+    run: Option<&'a Run>,
     app: PathBuf,
     vmcli: PathBuf,
     vmrun: PathBuf,
@@ -63,11 +64,17 @@ impl<'a> Fusion<'a> {
                 .ends_with("VMware Fusion.app/Contents/Library/vmrun");
         Ok(Self {
             home: &cfg.home,
+            run: None,
             app: std::fs::canonicalize(&app).unwrap_or(std::path::absolute(&app)?),
             vmcli: cli,
             vmrun: inventory,
             external,
         })
+    }
+
+    fn for_run(mut self, run: &'a Run) -> Self {
+        self.run = Some(run);
+        self
     }
 
     /// The template builder shares the host's service and process checks.
@@ -103,7 +110,11 @@ esac"#;
 
     fn cli(&self, vmx: &Path, args: &[&str], log: Option<&Path>) -> Result<Vec<u8>> {
         self.require_service()?;
-        let output = Command::new(&self.vmcli).arg(vmx).args(args).output()?;
+        let mut command = Command::new(&self.vmcli);
+        if let Some(run) = self.run {
+            command.stdin(run.mutation_stdin()?);
+        }
+        let output = command.arg(vmx).args(args).output()?;
         if let Some(log) = log {
             append_log(log, &output.stdout);
             if !output.stderr.is_empty() {
@@ -193,7 +204,7 @@ pub fn up(run: &Run) -> Result<()> {
             "recorded Windows template VMX or snapshot drifted from the pinned configuration",
         ));
     }
-    let fusion = host(cfg)?;
+    let fusion = host(cfg)?.for_run(run);
     let template = template::verify(cfg, &fusion, source, snapshot)?;
     check_interrupted()?;
     let _reservation = ownership::reserve(run, &vmx)?;

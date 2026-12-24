@@ -72,7 +72,7 @@ prepare_started_run() {
   local file
   new_run_for "$1" "$2" >/dev/null
   file=$(state_path "$2")
-  /usr/bin/jq '.status = "starting"' "$file" > "$file.tmp"
+  /usr/bin/jq '.status = "starting" | .vm_start_at = .started_at' "$file" > "$file.tmp"
   /bin/mv "$file.tmp" "$file"
 }
 
@@ -221,7 +221,7 @@ legacy_windows_tmp="$legacy_windows_file.tmp"
 expect_exit 2 env MACLAB_SSH_BIN="$MACLAB_HOME/tests/mocks/ssh-windows" \
   "$MACLAB_HOME/bin/exuvia" up --run-id "$legacy_windows_id"
 expect_exit 1 /usr/bin/grep -Fq -- ' Snapshot Clone ' "$mock_root/vmcli-commands"
-/usr/bin/jq '.status = "starting"' "$legacy_windows_file" > "$legacy_windows_tmp"
+/usr/bin/jq '.status = "starting" | .vm_start_at = .started_at' "$legacy_windows_file" > "$legacy_windows_tmp"
 /bin/mv "$legacy_windows_tmp" "$legacy_windows_file"
 mkdir -p "$legacy_windows_dir" "$state/active/windows"
 : > "$legacy_windows_vmx"
@@ -434,6 +434,32 @@ for protected_vm in "${protected_templates[@]}"; do
   expect_exit 1 /usr/bin/grep -Fq -- "delete $protected_vm" "$mock_root/tart-commands"
   /bin/rm -f "$state/active/macos/owner"
   /bin/rmdir "$state/active/macos"
+done
+
+# The shell could fail to clone a competing destination and then fail its
+# rollback inventory check. On upgrade, even repeated cleanup attempts must
+# leave that VM, its launch agent and the platform reservation untouched.
+for platform in macos linux; do
+  id=$(new_run_for "$platform" "old-clone-race-$platform")
+  record=$(state_path "$id")
+  vm=$(jq -er .vm_name "$record")
+  jq '.status = "cleanup_failed" | .finished_at = .started_at |
+      .blocked_reason = ("Tart could not clone " + .template_name)' "$record" > "$record.tmp"
+  mv "$record.tmp" "$record"
+  mock_platform_owner "$platform" "$id"
+  cp "$mock_root/vms" "$temp/pre-race"
+  print -r -- "$vm" >> "$mock_root/vms"
+  : > "$mock_root/tart-commands"
+  : > "$mock_root/launchctl-commands"
+  expect_exit 2 exuvia cleanup --run-id "$id"
+  expect_exit 2 exuvia down --run-id "$id" --keep-on-failure
+  jq -e '.status == "cleanup_failed" and .vm_start_at == null' "$record" >/dev/null
+  [[ $(<"$state/active/$platform/owner") == "run:$id" && ! -s "$mock_root/launchctl-commands" ]]
+  /usr/bin/grep -Fxq "$vm" "$mock_root/vms"
+  expect_exit 1 /usr/bin/grep -Eq '^(stop|delete) ' "$mock_root/tart-commands"
+  mv "$temp/pre-race" "$mock_root/vms"
+  exuvia cleanup --run-id "$id" >/dev/null
+  [[ ! -e "$state/active/$platform" ]]
 done
 
 # If a competing destination appears during clone, neither automatic rollback

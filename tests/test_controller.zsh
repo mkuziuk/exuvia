@@ -172,6 +172,11 @@ MACLAB_UI_TIMEOUT_SECONDS=0 MACLAB_SESSION_TIMEOUT_SECONDS=invalid \
 id=$(new_run_for linux free-text)
 exuvia up --run-id "$id" >/dev/null
 exuvia timeline add --run-id "$id" --title '- Label' --description '- Inspected' --status PASS >/dev/null
+touch "$(result_for "$id")/evidence/ready.png"
+exuvia timeline add --run-id "$id" --title Ready --description Checked --status PASS \
+  --screenshot ./evidence/ready.png >/dev/null
+expect_exit 64 exuvia timeline add --run-id "$id" --title Bad --description Traversal --status PASS \
+  --screenshot ./evidence/../evidence/ready.png
 exuvia finish --run-id "$id" --status PASS --summary '- Login worked' >/dev/null
 jq -e '.status == "deleted" and .outcome == "PASS"' "$(state_path "$id")" >/dev/null
 assert_file_contains "$(result_for "$id")/report.md" '- Login worked'
@@ -192,5 +197,104 @@ finally:
 PY
 jq -e '.status == "deleted" and .outcome == "PASS"' "$(state_path "$id")" >/dev/null
 [[ ! -e "$state/active/linux" ]]
+
+# A normal directory substituted at the same path is as unsafe as a symlink.
+# In particular, credential cleanup must never purge another run's files.
+id=$(new_run_for linux replaced-results)
+exuvia up --run-id "$id" >/dev/null
+record=$(state_path "$id")
+destination=$(result_for "$id")
+jq '.secret_bearing=true' "$record" > "$record.tmp"
+mv "$record.tmp" "$record"
+mv "$destination" "$temp/owned"
+mkdir -p "$destination/crashes"
+cp "$temp/owned/known_hosts" "$destination/"
+print -r -- foreign > "$destination/crashes/file"
+print -r -- unrelated > "$destination/report.md"
+expect_exit 2 exuvia collect --run-id "$id"
+expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Done
+[[ $(<"$destination/crashes/file") == foreign && $(<"$destination/report.md") == unrelated ]]
+jq -e '.status == "deleted" and .outcome == "BLOCKED"' "$record" >/dev/null
+[[ ! -e "$state/active/linux" ]]
+
+# A dying controller must not release a lock still held by the clone tool.
+id=$(new_run_for linux orphan-clone)
+record=$(state_path "$id")
+MOCK_TART_DELAY_CLONE=1 "$MACLAB_HOME/bin/exuvia" up --run-id "$id" >/dev/null &
+controller=$!
+for i in {1..500}; do [[ ! -e "$mock_root/clone-started" ]] || break; sleep .01; done
+[[ -e "$mock_root/clone-started" ]]
+kill -KILL "$controller"
+wait "$controller" 2>/dev/null || [[ $? == 137 ]]
+if exuvia cleanup --run-id "$id" 2>"$temp/orphan-error"; then exit 1; fi
+assert_file_contains "$temp/orphan-error" 'cannot claim run'
+: > "$mock_root/clone-continue"
+vm="maclab2-run-linux-$id"
+for i in {1..500}; do /usr/bin/grep -Fxq "$vm" "$mock_root/vms" && break; sleep .01; done
+# The parent never witnessed a successful clone. Even after the tool exits,
+# require an independent absence proof before allowing the slot to be reused.
+expect_exit 2 exuvia cleanup --run-id "$id"
+[[ $(<"$state/active/linux/owner") == "run:$id" ]]
+/usr/bin/grep -Fxq "$vm" "$mock_root/vms"
+/usr/bin/grep -Fxv "$vm" "$mock_root/vms" > "$mock_root/after-clone"
+mv "$mock_root/after-clone" "$mock_root/vms"
+exuvia cleanup --run-id "$id" >/dev/null
+[[ ! -e "$state/active/linux" ]]
+
+# Stop between proving deletion and releasing the slot. Report cannot certify
+# success while it is held. A retry of finish re-proves absence and releases it.
+id=$(new_run_for linux interrupted-release)
+exuvia up --run-id "$id" >/dev/null
+record=$(state_path "$id")
+touch "$state/active/linux/foreign"
+expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary First
+jq -e '.status == "deleted" and .outcome == "BLOCKED"' "$record" >/dev/null
+expect_exit 2 exuvia report --run-id "$id" --status PASS --summary Early
+mv "$state/active/linux/foreign" "$temp/foreign-entry"
+exuvia finish --run-id "$id" --status PASS --summary Retry >/dev/null
+jq -e '.status == "deleted" and .outcome == "PASS"' "$record" >/dev/null
+[[ ! -e "$state/active/linux" ]]
+# A later, unrelated owner does not prevent rendering the old report.
+mock_platform_owner linux later
+exuvia report --run-id "$id" --status PASS --summary Historical >/dev/null
+[[ $(<"$state/active/linux/owner") == run:later ]]
+mv "$state/active/linux" "$temp/later-slot"
+
+# A failed credential clear followed by a failed delete cannot be converted
+# to a retained VM. A retry can only delete it, and the report stays blocked.
+id=$(new_run_for linux unsafe-retention)
+exuvia up --run-id "$id" >/dev/null
+record=$(state_path "$id")
+jq '.secret_bearing=true | .secret_cleanup="unsafe"' "$record" > "$record.tmp"
+mv "$record.tmp" "$record"
+MOCK_TART_DELETE_FAIL=1 expect_exit 2 exuvia cleanup --run-id "$id"
+expect_exit 2 exuvia down --run-id "$id" --keep-on-failure
+jq -e '.status == "cleanup_failed"' "$record" >/dev/null
+[[ $(<"$state/active/linux/owner") == "run:$id" ]]
+exuvia cleanup --run-id "$id" >/dev/null
+expect_exit 2 exuvia report --run-id "$id" --status PASS --summary Unsafe
+
+# The old Mac and Linux namespaces overlapped. Both historical records are
+# plausible owners of the same Tart VM. Neither can claim it for deletion.
+vm=maclab-linux-worker
+print -r -- "$vm" >> "$mock_root/vms"
+for platform in macos linux; do
+  if [[ "$platform" == macos ]]; then
+    id=linux-worker; label=com.maclab.vm.linux-worker
+  else
+    id=worker; label=com.maclab.vm.linux.worker
+  fi
+  new_run_for "$platform" "$id" >/dev/null
+  record=$(state_path "$id")
+  jq --arg vm "$vm" --arg label "$label" 'del(.identity_schema) | .status="running" |
+      .ready_at=.started_at | .vm_name=$vm | .launch_label=$label' "$record" > "$record.tmp"
+  mv "$record.tmp" "$record"
+  mock_platform_owner "$platform" "$id"
+done
+: > "$mock_root/tart-commands"
+expect_exit 2 exuvia cleanup --run-id linux-worker
+expect_exit 2 exuvia cleanup --run-id worker
+[[ ! -s "$mock_root/tart-commands" && -e "$state/active/linux" && -e "$state/active/macos" ]]
+/usr/bin/grep -Fxq "$vm" "$mock_root/vms"
 
 print -r -- 'PASS: strict controller state, exclusive writers, evidence loss and interrupted output'

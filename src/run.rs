@@ -15,6 +15,22 @@ use crate::{
     identity, now, pins, read_json, safe_name, safe_relative, timeline, write_json,
 };
 
+pub(crate) fn directory_id(metadata: &fs::Metadata) -> Value {
+    // Keep inode numbers exact even when a shell release updates the record.
+    json!({"dev": metadata.dev().to_string(), "ino": metadata.ino().to_string()})
+}
+
+/// Shell controllers recorded a start time only *after* a successful clone.
+/// A preflight lock or a failed rollback alone grants no deletion authority.
+pub(crate) fn legacy_clone_confirmation(record: &Value) -> bool {
+    record.get("start_requested_at").is_none()
+        && record
+            .get("vm_start_at")
+            .or_else(|| record.get("ready_at"))
+            .and_then(Value::as_str)
+            .is_some_and(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok())
+}
+
 #[derive(Debug)]
 pub struct Run {
     pub id: String,
@@ -26,6 +42,7 @@ pub struct Run {
     pub host: String,
     pub linux_x64: bool,
     unavailable_result: Option<PathBuf>,
+    result_identity: Option<Value>,
     directory: File,
     writer: Mutex<()>,
 }
@@ -148,7 +165,7 @@ impl Run {
     pub fn recover(cfg: &Config, id: &str) -> Result<Self> {
         let file = Self::path(cfg, id)?;
         // Lock the stable directory inode, never state.json which changes
-        // inode on each commit. Child commands don't inherit this descriptor.
+        // inode on each commit. Only local VM mutations share this lock.
         let directory = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -156,15 +173,27 @@ impl Run {
         directory
             .try_lock()
             .map_err(|e| Error::blocked(format!("cannot claim run {id} for this command: {e}")))?;
-        let (target, linux_x64, mut result) = Header::parse(&read_json(&file)?, id)?;
+        let record = read_json(&file)?;
+        let (target, linux_x64, mut result) = Header::parse(&record, id)?;
         if target.backend == Backend::Fusion {
             cfg.validate_state_root()?;
         }
-        let unavailable_result = if result.is_dir()
-            && result
-                .canonicalize()
-                .is_ok_and(|canonical| canonical.as_os_str() == result.as_os_str())
-        {
+        let result_identity = result
+            .symlink_metadata()
+            .ok()
+            .filter(|m| m.is_dir())
+            .filter(|_| {
+                result
+                    .canonicalize()
+                    .is_ok_and(|p| p.as_os_str() == result.as_os_str())
+            })
+            .map(|m| directory_id(&m))
+            .filter(|id| {
+                record
+                    .get("result_directory")
+                    .is_none_or(|saved| id == saved)
+            });
+        let unavailable_result = if result_identity.is_some() {
             None
         } else {
             Some(std::mem::replace(
@@ -179,6 +208,7 @@ impl Run {
             directory,
             result,
             unavailable_result,
+            result_identity,
             platform: target.platform,
             backend: target.backend,
             host: target.host,
@@ -188,7 +218,18 @@ impl Run {
     }
 
     pub fn has_results(&self) -> bool {
-        self.unavailable_result.is_none()
+        self.result_identity.as_ref().is_some_and(|id| {
+            self.result
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir() && *id == directory_id(&m))
+        })
+    }
+
+    /// Noninteractive hypervisor tools never read stdin. Give them a duplicate
+    /// of the locked descriptor there so that, even if this controller is killed,
+    /// another command cannot certify absence while the child is still cloning.
+    pub fn mutation_stdin(&self) -> Result<std::process::Stdio> {
+        Ok(self.directory.try_clone()?.into())
     }
 
     fn validate(&self, record: &Value) -> Result<()> {
@@ -224,6 +265,13 @@ impl Run {
             .lock()
             .map_err(|_| Error::blocked("run state writer failed"))?;
         let mut record = self.state()?;
+        // A shell-created record lacks this field. Pin its original evidence
+        // on the first update, without ever adopting a replacement on recovery.
+        if record.get("result_directory").is_none()
+            && let Some(id) = &self.result_identity
+        {
+            record["result_directory"] = id.clone();
+        }
         edit(&mut record)?;
         self.validate(&record)?;
         write_json(&self.file, &record)
@@ -275,7 +323,44 @@ impl Run {
                 self.id
             )));
         }
-        checked_identity(&record, self.platform, &self.id, cleanup)
+        let identity = checked_identity(&record, self.platform, &self.id, cleanup)?;
+        if self.backend == Backend::Tart && record["identity_schema"] != 2 {
+            self.check_legacy_collision(&identity.vm)?;
+        }
+        Ok(identity)
+    }
+
+    // Both "linux-X" on old macOS and "X" on old Ubuntu named their Tart
+    // clone maclab-linux-X. Check the only possible competing record before
+    // touching a legacy clone, even if its owner also lost its lock.
+    fn check_legacy_collision(&self, name: &str) -> Result<()> {
+        let (platform, id) = match self.platform {
+            Platform::Macos => {
+                let Some(id) = self.id.strip_prefix("linux-") else {
+                    return Ok(());
+                };
+                (Platform::Linux, id.to_owned())
+            }
+            Platform::Linux => (Platform::Macos, format!("linux-{}", self.id)),
+            _ => return Ok(()),
+        };
+        if !safe_name(&id, 128) {
+            return Ok(());
+        }
+        let path = safe_relative(&self.config.state, &format!("runs/{id}/state.json"))?;
+        let owned = crate::lock::reserved(&self.config, platform, &id)?;
+        let conflict = if path.try_exists()? {
+            let other = read_json(&path)?;
+            other["vm_name"] == name && (owned || other["status"] != "deleted")
+        } else {
+            owned
+        };
+        if conflict {
+            return Err(Error::blocked(
+                "another historical run may own this Tart VM",
+            ));
+        }
+        Ok(())
     }
 
     pub fn begin_with(&self, mut extra: Value) -> Result<()> {
@@ -316,7 +401,20 @@ pub fn secret_bearing(state: &Value) -> Result<bool> {
         None => false,
         _ => return Err(invalid()),
     };
-    if !flag && (history || state["video"]["status"] == "omitted") {
+    let pending = match state.get("secret_pending_fields") {
+        None => false,
+        Some(Value::Array(fields))
+            if fields
+                .iter()
+                .all(|field| field.as_str().is_some_and(crate::lowercase_sha256)) =>
+        {
+            !fields.is_empty()
+        }
+        _ => return Err(invalid()),
+    };
+    if (!flag && (history || pending || state["video"]["status"] == "omitted"))
+        || (pending && state["secret_cleanup"] == "safe")
+    {
         return Err(invalid());
     }
     Ok(flag)
