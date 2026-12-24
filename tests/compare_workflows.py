@@ -13,7 +13,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PLATFORMS = ("macos", "linux", "windows")
+PROFILES = ("macos", "linux", "windows", "linux-x64", "windows-x64")
 STAGES = ("create", "start", "observe", "timeline", "finish", "total", "report")
 
 
@@ -37,13 +37,13 @@ def checkout(work, name, tree):
 
 
 def sample(tree, env, count=False):
-    command = ["/bin/zsh", str(ROOT / "tests/benchmark_workflow.zsh")]
+    command = ["/bin/zsh", str(ROOT / "tests/benchmark_workflow.zsh"), "--include-x64"]
     if count:
         command.append("--count-jq")
     data = subprocess.check_output([*command, str(tree)], env=env, text=True)
     rows = list(csv.DictReader(data.splitlines(), delimiter="\t"))
     if [(row["platform"], row["stage"]) for row in rows] != [
-            (platform, stage) for platform in PLATFORMS for stage in STAGES]:
+            (platform, stage) for platform in PROFILES for stage in STAGES]:
         raise ValueError(f"{tree.name} did not complete all benchmark stages")
     return rows
 
@@ -96,11 +96,11 @@ def main():
     if args.json:
         print(json.dumps(rows, indent=2))
         return
-    print("platform  stage       old ms    new ms  speedup   jq old/new  ssh old/new  scp old/new")
+    print("profile      stage       old ms    new ms  speedup   jq old/new  ssh old/new  scp old/new")
     for row in rows:
         a, b = row["before"], row["after"]
         counts = "  ".join(f"{a[key]:>6}/{b[key]:<4}" for key in ("jq", "ssh", "scp"))
-        print(f"{row['platform']:9} {row['stage']:9} {a['median_ms']:8.1f} {b['median_ms']:9.1f}"
+        print(f"{row['platform']:12} {row['stage']:9} {a['median_ms']:8.1f} {b['median_ms']:9.1f}"
               f" {row['speedup']:7.2f}x {counts}")
 
 
