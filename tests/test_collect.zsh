@@ -36,6 +36,11 @@ case "$*" in
     [[ ${DROP_SESSION_PROBE:-0} != 1 ]] || exit 255 ;;
   *'/usr/bin/journalctl --user-unit '*)
     # This last read must finish before the adapter marks evidence collected.
+    if [[ -n ${swap_logs:-} ]]; then
+      mv "$log_dir" "$bank/previous"
+      if [[ "$swap_logs" == link ]]; then ln -s "$bank/other" "$log_dir"
+      else mv "$bank/other" "$log_dir"; fi
+    fi
     /bin/sleep 0.1
     /usr/bin/jq -e '.status == "running" and .collected_at == null' "$record" >/dev/null
     print -r -- 'unit log complete'
@@ -87,6 +92,22 @@ for platform in macos linux windows; do
       done
       jq -e '.success' "$logs/interactive-bridge.json" >/dev/null ;;
   esac
+done
+
+# Move the log directory while the final SSH command is in flight.
+# A regular replacement must be rejected just as a symlink would be.
+for swap in link directory; do
+  id=$(new_run_for linux "moved-logs-$swap")
+  mock_platform_owner linux "$id"
+  export bank="$temp/$id" record=$(state_path "$id") mock=ssh-linux
+  jq '.status="running" | .ready_at=.started_at | .ip="192.0.2.10"' "$record" > "$record.tmp"
+  mv "$record.tmp" "$record"
+  mkdir -p "$bank/other"
+  print original > "$bank/other/app-unit.log"
+  logs="$(result_for "$id")/logs"
+  log_dir="$logs" swap_logs="$swap" expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Redirected
+  [[ -d "$bank/previous" && $(<"$logs/app-unit.log") == original && ! -e "$state/active/linux" ]]
+  jq -e '.collected_at == null and .status == "deleted" and .outcome == "BLOCKED"' "$record" >/dev/null
 done
 
 # A stale successful timestamp, one dropped SSH call, or a failed archive

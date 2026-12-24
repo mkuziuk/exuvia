@@ -564,6 +564,25 @@ exe_output=$(exuvia install --run-id "$install_id" --artifact "$exe" --app-name 
   "$(state_path "$install_id")" >/dev/null
 # A portable EXE runs no Windows Installer transaction and therefore has no log.
 [[ ! -e "$(result_for "$install_id")/install/msiexec.log" ]]
+# A hard kill after the MSI log arrives can leave a hidden staging file.
+# A successful retry must not hide that file from the credential purge.
+cat > "$temp/interrupted-msi" <<'MOCK'
+#!/bin/zsh
+set -eu
+if [[ "${@[-2]}" == *'/install/msiexec.log' ]]; then
+  [[ $PPID == "$MOCK_CONTROLLER_PID" ]] || exit 1
+  print 'interrupted-msi-diagnostic' > "${@[-1]}"
+  kill -KILL "$MOCK_CONTROLLER_PID"
+  exit 0
+fi
+exec "$MACLAB_HOME/tests/mocks/scp-recording" "$@"
+MOCK
+chmod +x "$temp/interrupted-msi"
+rc=0
+MACLAB_SCP_BIN="$temp/interrupted-msi" /bin/zsh -c 'export MOCK_CONTROLLER_PID=$$; exec "$@"' test \
+  "$MACLAB_HOME/bin/exuvia" install --run-id "$install_id" --artifact "$msi" >/dev/null || rc=$?
+[[ $rc == 137 ]]
+grep -RFq interrupted-msi-diagnostic "$(result_for "$install_id")/crashes"
 : > "$mock_root/windows-argv-lines"
 : > "$mock_root/scp-commands"
 msi_output=$(exuvia install --run-id "$install_id" --artifact "$msi")
@@ -676,6 +695,7 @@ print -r -- "$sentinel" | /usr/bin/shasum -a 256 | /usr/bin/cmp -s - "$mock_root
 expect_exit 1 /usr/bin/grep -Fq -- "$sentinel" "$mock_root/windows-secret-argv"
 expect_exit 1 /usr/bin/grep -Fq -- "$sentinel" "$mock_root/windows-bridge-requests"
 [[ $(/usr/bin/jq -r .secret_bearing "$(state_path "$install_id")") == true ]]
+expect_exit 1 /usr/bin/grep -RFq interrupted-msi-diagnostic "$secret_result"
 for relative in logs/windows-application-events.json logs/windows-error-reporting.json \
   logs/windows-application-events.stderr.log logs/windows-error-reporting.stderr.log \
   logs/app-events.json logs/process-command-lines.json crashes install/msiexec.log; do

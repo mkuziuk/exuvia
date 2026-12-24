@@ -1,15 +1,17 @@
 //! Independent, read-only diagnostics can overlap locally. Every remote
 //! operation may renew a shared KVM lease, so those reads stay serial.
 use crate::{
-    Backend, Error, Outcome, Platform, Result, Run, atomic_file, atomic_file_in, atomic_write,
-    check_interrupted, now, safe_relative, tart, transport, windows, write_json,
+    Backend, Error, Outcome, Platform, Result, Run, check_interrupted, now, safe_relative, tart,
+    transport, windows,
 };
 use serde_json::json;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
+use tempfile::NamedTempFile;
 
 /// The same policy runs before credential delivery and on later collection.
 /// Never follow a guest-provided link when removing previous diagnostics.
@@ -52,6 +54,82 @@ pub fn purge(run: &Run) -> Result<()> {
     Ok(())
 }
 
+/// Keep the actual directory open across SSH. A pathname check alone
+/// cannot bind the eventual rename to the directory that we checked.
+struct Directory<'a> {
+    run: &'a Run,
+    name: &'static str,
+    fd: File,
+}
+
+impl<'a> Directory<'a> {
+    fn open(run: &'a Run, name: &'static str) -> Result<Self> {
+        let path = safe_relative(run.results()?, name)?;
+        fs::create_dir_all(&path)?;
+        let fd = File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)?;
+        Ok(Self { run, name, fd })
+    }
+
+    fn path(&self) -> Result<PathBuf> {
+        let path = safe_relative(self.run.results()?, self.name)?;
+        let current = path.symlink_metadata()?;
+        let original = self.fd.metadata()?;
+        if (current.dev(), current.ino()) != (original.dev(), original.ino()) {
+            return Err(Error::blocked("diagnostic directory was replaced"));
+        }
+        Ok(path)
+    }
+
+    fn publish(&self, stage: &Self, mut temp: NamedTempFile, name: &str) -> Result<()> {
+        check_interrupted()?;
+        stage.path()?;
+        let dest = safe_relative(&self.path()?, name)?;
+        let source = temp.path().symlink_metadata()?;
+        let original = temp.as_file().metadata()?;
+        if !source.is_file()
+            || source.nlink() != 1
+            || (source.dev(), source.ino()) != (original.dev(), original.ino())
+        {
+            return Err(Error::blocked("diagnostic staging file was replaced"));
+        }
+        rustix::fs::renameat(
+            &stage.fd,
+            temp.path().file_name().unwrap(),
+            &self.fd,
+            dest.file_name().unwrap(),
+        )
+        .map_err(io::Error::from)?;
+        temp.disable_cleanup(true);
+        self.path()?;
+        Ok(())
+    }
+
+    fn pull(&self, stage: &Self, remote: &str, name: &str, required: bool) -> Result<()> {
+        let pending = NamedTempFile::new_in(stage.path()?)?;
+        transport::pull(self.run, remote, pending.path())?;
+        if required && pending.as_file().metadata()?.len() == 0 {
+            return Err(Error::blocked(
+                "guest diagnostic archive was not transferred",
+            ));
+        }
+        self.publish(stage, pending, name)
+    }
+}
+
+pub fn msi_log(run: &Run, remote: &str) -> Result<()> {
+    // A hard kill can leave a partial installer log. Purge removes this
+    // staging tree as well as the published log before credential lookup.
+    Directory::open(run, "install")?.pull(
+        &Directory::open(run, "crashes")?,
+        remote,
+        "msiexec.log",
+        false,
+    )
+}
+
 pub fn collect(run: &Run, app: &str, bundle_id: &str) -> Result<()> {
     // Invalidate prior success before even preparing the destination. A
     // later report must see a failed retry or an interrupted collection.
@@ -60,16 +138,15 @@ pub fn collect(run: &Run, app: &str, bundle_id: &str) -> Result<()> {
     run.check_guest()?;
     let state = run.state()?;
     let sensitive = crate::run::secret_bearing(&state)?;
-    let dir = safe_relative(run.results()?, "logs")?;
-    fs::create_dir_all(&dir)?;
     if sensitive {
         purge(run)?;
-    } else {
-        fs::create_dir_all(safe_relative(run.results()?, "crashes")?)?;
     }
     let diagnostics = Diagnostics {
         run,
-        dir,
+        logs: Directory::open(run, "logs")?,
+        crashes: (!sensitive)
+            .then(|| Directory::open(run, "crashes"))
+            .transpose()?,
         sensitive,
         parallel: matches!(run.backend, Backend::Tart | Backend::Fusion)
             && state.get("hypervisor").is_some(),
@@ -85,6 +162,10 @@ pub fn collect(run: &Run, app: &str, bundle_id: &str) -> Result<()> {
         Platform::Windows => diagnostics.windows()?,
     };
     check_interrupted()?;
+    diagnostics.logs.path()?;
+    if let Some(dir) = &diagnostics.crashes {
+        dir.path()?;
+    }
     let title = if sensitive {
         "Safe diagnostics collected"
     } else {
@@ -96,7 +177,8 @@ pub fn collect(run: &Run, app: &str, bundle_id: &str) -> Result<()> {
 
 struct Diagnostics<'a> {
     run: &'a Run,
-    dir: PathBuf,
+    logs: Directory<'a>,
+    crashes: Option<Directory<'a>>,
     sensitive: bool,
     parallel: bool,
 }
@@ -118,37 +200,32 @@ impl Diagnostics<'_> {
         }
     }
 
+    fn write<T>(&self, name: &str, write: impl FnOnce(&mut File) -> Result<T>) -> Result<T> {
+        // SIGKILL skips tempfile cleanup. Keep pre-credential streams inside
+        // the disposable crash directory so purge removes unfinished probes.
+        let stage = self.crashes.as_ref().unwrap_or(&self.logs);
+        let mut file = NamedTempFile::new_in(stage.path()?)?;
+        let result = write(file.as_file_mut())?;
+        self.logs.publish(stage, file, name)?;
+        Ok(result)
+    }
+
     fn omitted(&self, message: &str) -> Result<()> {
-        atomic_write(
-            &self.dir.join("sensitive-evidence-skipped.txt"),
-            message.as_bytes(),
-        )
+        self.write("sensitive-evidence-skipped.txt", |out| {
+            Ok(out.write_all(message.as_bytes())?)
+        })
     }
 
     fn probe(&self, name: &str, args: &[&str]) -> Result<()> {
         check_interrupted()?;
-        let path = self.dir.join(name);
         let mut command = transport::command(self.run, args)?;
         let timeout = self.timeout()?;
-        // Stream large logs straight to private files. A nonzero probe exit
-        // is useful evidence. Keep CLIXML and other stderr out of JSON.
-        // SIGKILL skips tempfile cleanup. Stage pre-credential streams in
-        // the run's disposable crash directory so purge removes unfinished
-        // probes too, without guessing which hidden files in logs we own.
-        let stage = if self.sensitive {
-            self.dir.clone()
-        } else {
-            safe_relative(self.run.results()?, "crashes")?
-        };
-        let status = atomic_file_in(&stage, &path, |out| {
+        let status = self.write(name, |out| {
             command.stdout(out.try_clone()?);
-            let mut capture = |err: &mut File| {
-                let status = transport::status(command.stderr(err.try_clone()?), None, timeout)?;
-                self.run.results()?;
-                Ok(status)
-            };
-            if name.ends_with(".json") {
-                atomic_file_in(&stage, &path.with_extension("stderr.log"), capture)
+            let mut capture =
+                |err: &mut File| transport::status(command.stderr(err.try_clone()?), None, timeout);
+            if let Some(stem) = name.strip_suffix(".json") {
+                self.write(&format!("{stem}.stderr.log"), capture)
             } else {
                 capture(out)
             }
@@ -283,17 +360,11 @@ impl Diagnostics<'_> {
                 "Collected guest version, process, network, permission and log evidence. The guest had no diagnostic archive available.",
             );
         }
-        let target = safe_relative(run.results()?, "crashes/diagnostic-reports.tar.gz")?;
-        let pending = tempfile::NamedTempFile::new_in(target.parent().unwrap())?;
-        transport::with_timeout(self.timeout()?, || {
-            transport::pull(run, archive, pending.path())
-        })?;
-        if pending.as_file().metadata()?.len() == 0 {
-            return Err(Error::blocked(
-                "guest diagnostic archive was not transferred",
-            ));
-        }
-        pending.persist(target).map_err(|e| e.error)?;
+        let crashes = self
+            .crashes
+            .as_ref()
+            .ok_or_else(|| Error::blocked("missing crash directory"))?;
+        crashes.pull(crashes, archive, "diagnostic-reports.tar.gz", true)?;
         Ok("Collected guest version, process, network, permission, log, and crash evidence.")
     }
 
@@ -339,7 +410,7 @@ impl Diagnostics<'_> {
         }
         let install = safe_relative(run.results()?, "install/install.txt")?;
         if install.is_file() {
-            atomic_file(&self.dir.join("installed-package.txt"), |out| {
+            self.write("installed-package.txt", |out| {
                 io::copy(&mut File::open(install)?, out)?;
                 Ok(())
             })?;
@@ -420,7 +491,10 @@ impl Diagnostics<'_> {
             ),
         ])?;
         let health = transport::with_timeout(self.timeout()?, || windows::health(self.run, 15))?;
-        write_json(&self.dir.join("interactive-bridge.json"), &health)?;
+        self.write("interactive-bridge.json", |out| {
+            serde_json::to_writer_pretty(&mut *out, &health)?;
+            Ok(writeln!(out)?)
+        })?;
         if self.sensitive {
             self.omitted("Windows event logs, WER/crash artifacts, application logs, process command lines, and the verbose Windows Installer log were omitted because this run entered a Keychain credential.\n")?;
             return Ok(
