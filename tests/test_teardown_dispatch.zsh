@@ -424,6 +424,41 @@ for protected_vm in "${protected_templates[@]}"; do
   /bin/rmdir "$state/active/macos"
 done
 
+# If a competing destination appears during clone, neither automatic rollback
+# nor explicit cleanup can claim it. Retain the lock until it disappears.
+new_run_for linux clone-race >/dev/null
+race_vm=maclab2-run-linux-clone-race
+/bin/cp "$mock_root/vms" "$temp/pre-race"
+: > "$mock_root/tart-commands"
+: > "$mock_root/launchctl-commands"
+MOCK_TART_CLONE_RACE=1 expect_exit 2 exuvia up --run-id clone-race
+jq -e '.status == "cleanup_failed" and .tart_clone_confirmed == false' "$(state_path clone-race)" >/dev/null
+expect_exit 2 exuvia cleanup --run-id clone-race
+[[ $(<"$state/active/linux/owner") == run:clone-race && ! -s "$mock_root/launchctl-commands" ]]
+/usr/bin/grep -Fxq "$race_vm" "$mock_root/vms"
+expect_exit 1 /usr/bin/grep -Eq '^(stop|delete) ' "$mock_root/tart-commands"
+/bin/mv "$temp/pre-race" "$mock_root/vms"
+exuvia cleanup --run-id clone-race >/dev/null
+[[ ! -e "$state/active/linux" ]]
+
+# Interrupt the controller while Tart is waiting for an IP. The IP process
+# must be cancelled and the confirmed clone cleaned up before the CLI exits.
+new_run_for linux ip-interrupted >/dev/null
+MOCK_TART_HOLD_IP=1 MACLAB_VM_TIMEOUT_SECONDS=30 \
+  "$MACLAB_HOME/bin/exuvia" up --run-id ip-interrupted >"$temp/interrupted.log" 2>&1 &
+controller=$!
+for attempt in {1..250}; do
+  [[ ! -e "$mock_root/ip-started" ]] || break
+  /bin/sleep 0.02
+done
+[[ -e "$mock_root/ip-started" ]]
+kill -TERM "$controller"
+rc=0
+wait "$controller" || rc=$?
+[[ $rc == 143 && ! -e "$mock_root/ip-completed" && ! -e "$state/active/linux" ]]
+jq -e '.status == "deleted" and .tart_clone_confirmed' "$(state_path ip-interrupted)" >/dev/null
+expect_exit 1 /usr/bin/grep -Fxq maclab2-run-linux-ip-interrupted "$mock_root/vms"
+
 # Tart inventory failures are unverifiable cleanup, never absence. Linux keeps
 # its owner until a later retry can prove the VM was deleted.
 linux_id=linux-inventory-failure
@@ -447,6 +482,13 @@ print -r -- "$json_vm" >> "$mock_root/vms"
 mkdir -p "$state/active/linux"
 print -r -- "run:$json_id" > "$state/active/linux/owner"
 expect_exit 2 env MOCK_TART_INVALID_JSON=1 "$MACLAB_HOME/bin/exuvia" down --run-id "$json_id" --keep-on-failure
+# Destructive cleanup requires both readable inventory and proof of shutdown,
+# even if the stop command reports success.
+: > "$mock_root/tart-commands"
+MOCK_TART_INVALID_JSON=1 expect_exit 2 exuvia cleanup --run-id "$json_id"
+MOCK_TART_RUNNING_VM="$json_vm" expect_exit 2 exuvia cleanup --run-id "$json_id"
+assert_file_contains "$mock_root/tart-commands" "stop $json_vm"
+expect_exit 1 /usr/bin/grep -Fq "delete $json_vm" "$mock_root/tart-commands"
 [[ $(/usr/bin/jq -r .status "$(state_path "$json_id")") == cleanup_failed ]]
 [[ $(<"$state/active/linux/owner") == "run:$json_id" ]]
 /usr/bin/grep -Fxq "$json_vm" "$mock_root/vms"

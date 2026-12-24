@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """VM-free contract tests for Windows UI execution and normalization.
 
-The suite exercises only deterministic host helpers.  It does not require
-Fusion, Windows, PowerShell, WinApp, or a GUI session.
+Controller tests use the public CLI with a temporary run and a fake SSH
+endpoint. No hypervisor, PowerShell, WinApp, or GUI session is required.
 """
 
 from __future__ import annotations
@@ -22,7 +22,6 @@ sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = ROOT / "bin" / "exuvia"
-WINDOWS_ADAPTER = ROOT / "libexec" / "platform" / "windows.zsh"
 WINDOWS_BRIDGE_CLIENT = ROOT / "libexec" / "guest" / "windows" / "bridge-client.ps1"
 WINDOWS_INTERACTIVE_RUNNER = (
     ROOT / "libexec" / "guest" / "windows" / "interactive-runner.ps1"
@@ -47,75 +46,106 @@ WINDOWS_FIXTURE_BUILD = ROOT / "tests" / "create-windows-acceptance-fixture.ps1"
 class WindowsUiContractTests(unittest.TestCase):
     maxDiff = None
 
-    def run_runner_function(
-        self, function: str, *args: str
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.argv = self.root / "argv"
+        self.state = self.root / "state/runs/fixture-run/state.json"
+        repo = self.root / "repo"
+        repo.mkdir()
+        (self.root / "config").mkdir()
+        (self.root / "config/id_ed25519").touch(mode=0o600)
+        ssh = self.root / "ssh"
+        ssh.write_text(r"""#!/bin/sh
+set -eu
+printf '%s\n' "$@" > "$MOCK_MACLAB_ROOT/argv"
+cat "$MOCK_MACLAB_ROOT/reply"
+exit "$MOCK_BRIDGE_STATUS"
+""")
+        ssh.chmod(0o700)
+        self.env = dict(
+            HOME=str(self.root),
+            PATH=os.environ["PATH"],
+            LANG="en_US.UTF-8",
+            MACLAB_HOME=str(ROOT),
+            MACLAB_TARGETS_FILE=str(ROOT / "config/targets.local.json"),
+            MACLAB_STATE_DIR=str(self.root / "state"),
+            MACLAB_RESULTS_DIR=str(self.root / "results"),
+            MACLAB_CONFIG_DIR=str(self.root / "config"),
+            MACLAB_SSH_BIN=str(ssh),
+            MACLAB_SCP_BIN=str(ROOT / "tests/mocks/scp-recording"),
+            MACLAB_VMCLI_BIN=str(ROOT / "tests/mocks/vmcli"),
+            MACLAB_VMRUN_BIN=str(ROOT / "tests/mocks/vmrun"),
+            MACLAB_SECURITY_BIN=str(ROOT / "tests/mocks/security"),
+            MOCK_MACLAB_ROOT=str(self.root),
+        )
+        result = self.cli("new-run", "--repo", str(repo), "--platform", "windows")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record = json.loads(self.state.read_text())
+        self.result = Path(record["result_dir"])
+        record.update(ip="192.0.2.20", status="running")
+        self.state.write_text(json.dumps(record))
+
+    def cli(
+        self, command: str, *args: str, reply: str = "", status: int = 0
     ) -> subprocess.CompletedProcess[str]:
-        """Load Exuvia without its final main call, then invoke one helper."""
-        with tempfile.TemporaryDirectory() as directory:
-            temporary = Path(directory)
-            env = os.environ.copy()
-            env.update(
-                {
-                    "MACLAB_HOME": str(ROOT),
-                    "MACLAB_STATE_DIR": str(temporary / "state"),
-                    "MACLAB_RESULTS_DIR": str(temporary / "results"),
-                    "MACLAB_CONFIG_DIR": str(temporary / "config"),
-                    "MACLAB_TEST_RUNNER": str(RUNNER),
-                }
-            )
-            script = r'''
-eval "$(/usr/bin/sed '$d' "$MACLAB_TEST_RUNNER")"
-"$@"
-'''
-            return subprocess.run(
-                ["/bin/zsh", "-c", script, "maclab-test", function, *args],
-                cwd=ROOT,
-                env=env,
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                check=False,
-            )
+        (self.root / "reply").write_text(reply)
+        return subprocess.run(
+            [RUNNER, command, "--run-id", "fixture-run", *args],
+            cwd=ROOT,
+            env=dict(self.env, MOCK_BRIDGE_STATUS=str(status)),
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+
+    @staticmethod
+    def bridge_reply(output: object, success: bool = True) -> dict:
+        return {
+            "success": success,
+            "exitCode": 0 if success else 1,
+            "session": {"sessionId": 1, "activeConsoleSessionId": 1,
+                        "pid": 4242, "user": r"DESKTOP\admin"},
+            "output": output,
+        }
 
     def run_normalizer(
         self, command: str, payload: object, success: bool = True
     ) -> subprocess.CompletedProcess[str]:
-        env = os.environ.copy()
-        env.update(
-            {
-                "MACLAB_JQ_BIN": "/usr/bin/jq",
-                "MACLAB_STATE_DIR": "/tmp/maclab-windows-ui-contract-state",
-                "MACLAB_TEST_WINDOWS_ADAPTER": str(WINDOWS_ADAPTER),
-            }
-        )
-        script = r'''
-source "$MACLAB_TEST_WINDOWS_ADAPTER"
-_windows_normalize_winapp fixture-run "$1" "$2"
-'''
-        return subprocess.run(
-            ["/bin/zsh", "-c", script, "windows-normalize", command, str(success).lower()],
-            cwd=ROOT,
-            env=env,
-            input=json.dumps(payload, separators=(",", ":")),
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
+        args = [command]
+        if command == "see":
+            path = r"C:\Windows\Temp\fixture.png"
+            args.extend(["--app", "Fixture", "--path", path])
+            window = payload["windows"][0]
+            shot = dict(hwnd=window["hwnd"], windowTitle=window["title"],
+                        filePath=path, width=800, height=600)
+            payload = dict(hwnd=window["hwnd"], title=window["title"],
+                           inspect=json.dumps(payload), screenshot=json.dumps(shot))
+        return self.cli(
+            "ui", "--", *args, "--json",
+            reply=json.dumps(self.bridge_reply(payload, success)), status=0 if success else 1,
         )
 
     def normalized(self, command: str, payload: object, success: bool = True) -> dict:
         result = self.run_normalizer(command, payload, success)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 0 if success else 1, result.stderr)
         return json.loads(result.stdout)
 
-    def decode_powershell_payload(self, encoded: str) -> str:
+    def powershell_payload(self) -> str:
+        args = self.argv.read_text().splitlines()
+        encoded = args[args.index("-EncodedCommand") + 1]
         return base64.b64decode(encoded).decode("utf-16le")
 
     def encoded_argv_from_payload(self, payload: str) -> list[str]:
-        match = re.search(r"\$encoded = @\((.*?)\);", payload)
+        match = re.search(r"\$encoded = @\((.*?)\)", payload)
         self.assertIsNotNone(match, payload)
         encoded_values = re.findall(r"'([A-Za-z0-9+/=]*)'", match.group(1))
         return [base64.b64decode(value).decode("utf-8") for value in encoded_values]
+
+    def bridge_request(self) -> dict:
+        args = self.encoded_argv_from_payload(self.powershell_payload())
+        return json.loads(base64.b64decode(args[args.index("-RequestBase64") + 1]))
 
     def test_powershell_argv_round_trips_without_interpolation(self) -> None:
         sentinel = "'; Write-Output MACLAB_INJECTION_SENTINEL; #"
@@ -130,9 +160,9 @@ _windows_normalize_winapp fixture-run "$1" "$2"
             "$env:USERPROFILE",
             "line one\nline two",
         ]
-        result = self.run_runner_function("windows_powershell_encoded_argv", *argv)
+        result = self.cli("exec", "--", *argv)
         self.assertEqual(result.returncode, 0, result.stderr)
-        payload = self.decode_powershell_payload(result.stdout.strip())
+        payload = self.powershell_payload()
         self.assertEqual(self.encoded_argv_from_payload(payload), argv)
         self.assertNotIn(sentinel, payload)
         self.assertNotIn("MACLAB_INJECTION_SENTINEL", payload)
@@ -141,9 +171,10 @@ _windows_normalize_winapp fixture-run "$1" "$2"
         self.assertIn("& $exe @rest", payload)
 
     def test_powershell_argv_requires_a_command(self) -> None:
-        result = self.run_runner_function("windows_powershell_encoded_argv")
+        result = self.cli("exec", "--")
         self.assertEqual(result.returncode, 64)
-        self.assertIn("requires a command", result.stderr)
+        self.assertFalse(self.argv.exists())
+        self.assertTrue(result.stderr)
         self.assertEqual(result.stdout, "")
 
     def test_inspect_normalizes_v05_nested_elements_without_losing_raw_shape(self) -> None:
@@ -281,13 +312,43 @@ _windows_normalize_winapp fixture-run "$1" "$2"
                 {"hwnd": 2, "title": "Two", "elements": []},
             ]
         }
+        ambiguous = self.run_normalizer("inspect", payload)
+        self.assertEqual(ambiguous.returncode, 2)
+        self.assertEqual(ambiguous.stdout, "")
+        self.assertIsNone(json.loads(self.state.read_text()).get("windows_hwnd"))
+        payload["windows"].pop()
         result = self.normalized("inspect", payload)
         element = result["data"]["ui_elements"][0]
         self.assertEqual(element["selector"], "")
         self.assertEqual(element["id"], "")
         self.assertIs(element["is_actionable"], False)
         self.assertNotEqual(element["role_description"], "secure text field")
-        self.assertEqual(result["data"]["window_title"], "")
+        self.assertEqual(result["data"]["window_title"], "One")
+
+    def test_password_role_cannot_be_asserted_by_a_control_label(self) -> None:
+        field = dict(selector="password", automationId="password", isPassword=True,
+                     controlType="Secure Text Field", width=120, height=20)
+        nodes = [dict(field, isPassword=False), dict(field, selector="other"), field]
+        tree = {"windows": [{"hwnd": 42, "title": "Fixture", "elements": nodes}]}
+        elements = self.normalized("inspect", tree)["data"]["ui_elements"]
+        self.assertEqual([e["role_description"] == "secure text field" for e in elements],
+                         [False, False, True])
+
+    def test_inspected_window_is_bound_once_for_subsequent_actions(self) -> None:
+        self.normalized("inspect", {"windows": [{"hwnd": 42, "title": "Fixture"}]})
+        self.argv.unlink()
+        for target in (("-a", "Other"), ("--app=Other",), ("-w", "43"), ("--window:43",),
+                       ("-w", "42", "--window", "42"), ("--",)):
+            with self.subTest(target=target):
+                result = self.cli("ui", "--", "invoke", "Save", *target)
+                self.assertEqual(result.returncode, 2)
+                self.assertFalse(self.argv.exists())
+        for target in ((), ("-w", "42")):
+            result = self.cli("ui", "--", "invoke", "Save", *target,
+                              reply=json.dumps(self.bridge_reply({"invoked": True})))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.bridge_request()["arguments"],
+                             ["invoke", "Save", "-w", "42", "--json"])
 
     def test_v05_command_schemas_remain_under_normalized_data(self) -> None:
         cases = {
@@ -336,49 +397,49 @@ _windows_normalize_winapp fixture-run "$1" "$2"
         self.assertIn("-WaitForWindow -Probes $probes", launch)
         self.assertIn("$window.processId -ne $process.Id", launch)
         self.assertNotIn(".Kill(", launch)
-        with tempfile.TemporaryDirectory() as directory:
-            script = r'''
-set -uo pipefail
-export MACLAB_STATE_DIR="$2/state"
-export MACLAB_HOME="${1:A:h:h:h}"
-source "$1"
-export MACLAB_JQ_BIN=/usr/bin/jq
-export MACLAB_TEST_RESULT="$2"
-state_get() { print -r -- "$MACLAB_TEST_RESULT"; }
-state_set() { :; }
-fail() { print -u2 -r -- "$1"; exit "${2:-2}"; }
-_windows_bridge_call() {
-  [[ "$3" == launch && $2 == 60 ]] || return 1
-  print -r -- '{"success":true,"exitCode":0,"session":{"sessionId":1,"activeConsoleSessionId":1},
-    "output":{"processId":5150,"filePath":"C:\\ProgramData\\maclab\\runs\\fixture\\apps\\Fixture.exe",
-    "probes":[{"timeout_seconds":30,"bridge_status":0,"window_count":0},
-              {"timeout_seconds":30,"bridge_status":0,"window_count":1,"title":"omit me"}],
-    "window":{"hwnd":42,"processId":5150,"title":"Fixture"}}}'
-}
-platform_ui fixture 60 app launch 'C:\ProgramData\maclab\runs\fixture\apps\Fixture.exe' --wait-until-ready --json
-'''
-            completed = subprocess.run(
-                ["/bin/zsh", "-c", script, "test", str(WINDOWS_ADAPTER), directory],
-                text=True, capture_output=True, timeout=5,
-            )
-            self.assertEqual(completed.returncode, 0, completed.stderr)
-            self.assertEqual(json.loads(completed.stdout)["data"]["hwnd"], "42")
-            probes = [json.loads(line) for line in
-                      (Path(directory) / "windows-launch-probes.jsonl").read_text().splitlines()]
-            self.assertEqual(probes, [
-                {"process_id": 5150, "timeout_seconds": 30, "bridge_status": 0, "window_count": count}
-                for count in (0, 1)
-            ])
+        token = r"C:\ProgramData\maclab\runs\fixture-run\apps\Fixture.exe"
+        probes = [
+            {"timeout_seconds": 30, "bridge_status": 0, "window_count": count}
+            for count in (0, 1)
+        ]
+        output = {
+            "processId": 5150, "filePath": token,
+            "probes": [probes[0], dict(probes[1], title="omit me")],
+            "window": {"hwnd": 42, "processId": 5150, "title": "Fixture"},
+        }
+        completed = self.cli(
+            "ui", "--timeout", "60", "--", "app", "launch", token,
+            "--wait-until-ready", "--json", reply=json.dumps(self.bridge_reply(output)),
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(json.loads(completed.stdout)["data"]["hwnd"], "42")
+        args = self.encoded_argv_from_payload(self.powershell_payload())
+        self.assertEqual(args[args.index("-TimeoutMs") + 1], "60000")
+        request = self.bridge_request()
+        self.assertEqual(request["action"], "launch")
+        self.assertEqual(request["arguments"], [token])
+        lines = (self.result / "windows-launch-probes.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(line) for line in lines],
+                         [dict(probe, process_id=5150) for probe in probes])
+
+    def test_failed_launch_records_only_numeric_probes_and_no_window(self) -> None:
+        probe = {"timeout_seconds": 10, "bridge_status": 1, "window_count": 0}
+        output = {"processId": 5150, "probes": [dict(probe, title="omit me"),
+                                                dict(probe, window_count="omit me")]}
+        result = self.cli(
+            "ui", "--", "app", "launch", r"C:\Program Files\Fixture.exe",
+            "--wait-until-ready", "--json",
+            reply=json.dumps(self.bridge_reply(output, success=False)), status=1,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertNotIn("omit me", result.stdout + result.stderr)
+        self.assertIsNone(json.loads(self.state.read_text()).get("windows_hwnd"))
+        log = (self.result / "windows-launch-probes.jsonl").read_text()
+        self.assertEqual(json.loads(log), dict(probe, process_id=5150))
 
     def test_value_wrapper_rejects_inconsistent_counts(self) -> None:
         for payload in ({"value": [], "Count": 1}, {"value": [1], "Count": "1"}):
-            completed = subprocess.run(
-                ["/bin/zsh", "-c",
-                 'MACLAB_HOME="${1:A:h:h:h}"; MACLAB_STATE_DIR=/tmp; source "$1"; '
-                 'MACLAB_JQ_BIN=/usr/bin/jq; _windows_unwrap_winapp_output',
-                 "test", str(WINDOWS_ADAPTER)],
-                input=json.dumps(payload), text=True, capture_output=True,
-            )
+            completed = self.run_normalizer("list-windows", payload)
             self.assertNotEqual(completed.returncode, 0)
             self.assertEqual(completed.stdout, "")
             self.assertRegex(completed.stderr, "(inconsistent WinApp value wrapper|invalid WinApp Count)")
@@ -394,26 +455,10 @@ platform_ui fixture 60 app launch 'C:\ProgramData\maclab\runs\fixture\apps\Fixtu
         self.assertNotEqual(invalid_schema.returncode, 0)
         self.assertEqual(invalid_schema.stdout, "")
 
-        env = os.environ.copy()
-        env.update(
-            {
-                "MACLAB_JQ_BIN": "/usr/bin/jq",
-                "MACLAB_STATE_DIR": "/tmp/maclab-windows-ui-contract-state",
-                "MACLAB_TEST_WINDOWS_ADAPTER": str(WINDOWS_ADAPTER),
-            }
-        )
-        malformed = subprocess.run(
-            ["/bin/zsh", "-c", 'source "$MACLAB_TEST_WINDOWS_ADAPTER"; _windows_normalize_winapp run inspect true'],
-            cwd=ROOT,
-            env=env,
-            input="{not-json",
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
-        self.assertNotEqual(malformed.returncode, 0)
-        self.assertEqual(malformed.stdout, "")
+        for reply, status in (("{not-json", 0), ("17", 1), ("[]", 1)):
+            malformed = self.cli("ui", "--", "inspect", reply=reply, status=status)
+            self.assertEqual(malformed.returncode, 2)
+            self.assertEqual(malformed.stdout, "")
 
     def test_typed_action_output_omits_values(self) -> None:
         sentinel = "WINDOWS-TYPED-SENTINEL-83f52"
@@ -427,37 +472,51 @@ platform_ui fixture 60 app launch 'C:\ProgramData\maclab\runs\fixture\apps\Fixtu
                 self.assertNotIn(sentinel, rendered)
                 self.assertEqual(result["data"].get("value_omitted"), True)
 
-    def test_platform_ui_rejects_missing_and_unknown_commands_before_bridge(self) -> None:
-        env = os.environ.copy()
-        env.update(
-            {
-                "MACLAB_JQ_BIN": "/usr/bin/jq",
-                "MACLAB_STATE_DIR": "/tmp/maclab-windows-ui-contract-state",
-                "MACLAB_TEST_WINDOWS_ADAPTER": str(WINDOWS_ADAPTER),
-            }
-        )
-        script = r'''
-fail() { print -u2 -r -- "$1"; exit ${2:-1}; }
-source "$MACLAB_TEST_WINDOWS_ADAPTER"
-platform_ui fixture-run 15 "$@"
-'''
-        for args, expected_status, message in (
-            ((), 64, "command is required"),
-            (("not-a-winapp-command",), 2, "unsupported WinApp UI command"),
-        ):
-            with self.subTest(args=args):
-                result = subprocess.run(
-                    ["/bin/zsh", "-c", script, "windows-ui", *args],
-                    cwd=ROOT,
-                    env=env,
-                    text=True,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    check=False,
+                failure = self.normalized(
+                    command, {"error": {"message": sentinel}, "text": sentinel}, success=False,
                 )
-                self.assertEqual(result.returncode, expected_status)
-                self.assertIn(message, result.stderr)
+                self.assertNotIn(sentinel, json.dumps(failure))
+                self.assertIs(failure["data"]["value_omitted"], True)
 
+    def test_platform_ui_rejects_missing_and_unknown_commands_before_bridge(self) -> None:
+        for args, status in (((), 64), (("not-a-winapp-command",), 2)):
+            with self.subTest(args=args):
+                result = self.cli("ui", "--", *args)
+                self.assertEqual(result.returncode, status)
+                self.assertTrue(result.stderr)
+                self.assertFalse(self.argv.exists())
+
+    def test_bridge_requires_the_actual_active_user_and_a_successful_exit(self) -> None:
+        for changes in ({"user": r"DESKTOP\other"}, {"pid": 0}, {"sessionId": 2}):
+            reply = self.bridge_reply({"invoked": True})
+            reply["session"].update(changes)
+            self.assertEqual(self.cli("ui", "--", "invoke", reply=json.dumps(reply)).returncode, 2)
+        for changes in ({"success": False}, {"exitCode": 12}, {"error": {"code": "failed"}}):
+            reply = dict(self.bridge_reply({"invoked": True}), **changes)
+            self.assertEqual(self.cli("ui", "--", "invoke", reply=json.dumps(reply)).returncode, 2)
+
+    def test_blocked_installs_retain_msi_log_until_secret_use(self) -> None:
+        self.env.update(MACLAB_SSH_BIN=str(ROOT / "tests/mocks/ssh-windows"),
+                        MOCK_WINDOWS_PE_ARCH="invalid")
+        artifact = self.root / "fixture.msi"
+        artifact.write_bytes(b"mock MSI")
+        blocked = self.cli("install", "--artifact", str(artifact))
+        self.assertEqual(blocked.returncode, 2, blocked.stderr)
+        log = self.result / "install/msiexec.log"
+        self.assertTrue(log.is_file())
+        self.assertIn("C:/ProgramData/maclab/runs/fixture-run/install/msiexec.log",
+                      (self.root / "scp-commands").read_text())
+        record = json.loads(self.state.read_text())
+        record["secret_bearing"] = True
+        self.state.write_text(json.dumps(record))
+        collected = self.cli("collect", "--app", "Fixture")
+        self.assertEqual(collected.returncode, 0, collected.stderr)
+        self.assertFalse(log.exists())
+        self.assertEqual(self.cli("install", "--artifact", str(artifact)).returncode, 2)
+        self.assertFalse(log.exists())
+
+
+class WindowsGuestContractTests(unittest.TestCase):
     def test_readiness_owns_the_fixed_fixture_and_checks_it_before_input(self) -> None:
         runner = WINDOWS_INTERACTIVE_RUNNER.read_text(encoding="utf-8")
         proof = runner.split("        'readiness' {", 1)[1].split("        'see' {", 1)[0]
@@ -581,7 +640,6 @@ platform_ui fixture-run 15 "$@"
 
     def test_msi_install_captures_a_verbose_windows_installer_log(self) -> None:
         installer = WINDOWS_INSTALLER.read_text(encoding="utf-8")
-        adapter = WINDOWS_ADAPTER.read_text(encoding="utf-8")
         runner_doc = (ROOT / "docs" / "runner.md").read_text(encoding="utf-8")
         # The fixed contract keeps /i /qn /norestart in that order and adds only
         # the logging flag; anything else would be an inferred install switch.
@@ -609,19 +667,6 @@ platform_ui fixture-run 15 "$@"
             r"(?i)Join-Path\s+\$env:ProgramData\s+\"maclab\\runs\\\$Id\\install\"",
         )
         self.assertIn('[Console]::Out.WriteLine("MSI_LOG=$installLog")', installer)
-        # The log is evidence for the blocked path, so the host must retain it
-        # before platform_install fails out.
-        self.assertIn(
-            r"""remote_install_log='C:\ProgramData\maclab\runs\'"$run_id"'\install\msiexec.log'""",
-            adapter,
-        )
-        pull_index = adapter.index('platform_pull "$run_id" "$remote_install_log"')
-        fail_index = adapter.index('(( code == 0 )) || fail "$output" "$code"')
-        self.assertLess(pull_index, fail_index)
-        # A secret-bearing run must not retain it, exactly like the other
-        # Windows evidence collect already suppresses.
-        purge = adapter.split("_windows_purge_sensitive_evidence() {", 1)[1].split("}", 1)[0]
-        self.assertIn('"$result/install/msiexec.log"', purge)
         self.assertIn("msiexec /i <artifact> /qn /norestart /l*v <run-owned log path>", runner_doc)
 
     def test_blocked_msi_resolution_reports_registration_and_a_bounded_search(self) -> None:
@@ -761,13 +806,9 @@ platform_ui fixture-run 15 "$@"
             "-File C:/Windows/Temp/maclab-verify-template.ps1",
             bootstrap,
         )
-        platform = WINDOWS_ADAPTER.read_text(encoding="utf-8")
         image_proof = (
             ROOT / "libexec" / "guest" / "windows" / "prove-image.ps1"
         ).read_text(encoding="utf-8")
-        self.assertIn("libexec/guest/windows/prove-image.ps1", platform)
-        self.assertIn('-File "$proof_script"', platform)
-        self.assertIn("windows-pixel-variance.stderr.log", platform)
         for required in (
             "FileAttributes]::ReparsePoint",
             "System.Drawing",
@@ -874,28 +915,14 @@ platform_ui fixture-run 15 "$@"
         """No vTPM means no Fusion encryption, which means no password at all."""
         fusion = (ROOT / "libexec" / "windows-fusion.zsh").read_text(encoding="utf-8")
         pins = (ROOT / "config" / "pins.zsh").read_text(encoding="utf-8")
-        adapter = WINDOWS_ADAPTER.read_text(encoding="utf-8")
         self.assertNotIn("keychain_secret_stream", fusion)
         self.assertNotIn("MACLAB_WINDOWS_FUSION_PASSWORD_ALIAS", pins)
-        self.assertNotIn("fusion.vm-password", adapter)
-        self.assertNotIn("encryption_authorization", adapter)
         # Fusion is gated on a floor plus a live capability probe, never on one
         # exact build that an auto-update would invalidate.
         self.assertIn("MACLAB_FUSION_MIN_BUNDLE_VERSION", pins)
         self.assertNotIn("MACLAB_FUSION_BUILD", pins)
         self.assertIn("windows_fusion_capabilities", fusion)
         self.assertIn("windows_fusion_version_at_least", fusion)
-
-    def test_clone_start_registers_with_the_fusion_service(self) -> None:
-        """A clone started without --soft is invisible to its own teardown proof.
-
-        vmcli spawns a vmware-vmx the Fusion service never registers, so
-        Power query reports it off and vmrun list omits it. Two of the three
-        deletion proofs would then pass on a guest that is still running.
-        """
-        adapter = WINDOWS_ADAPTER.read_text(encoding="utf-8")
-        self.assertIn('Power Start --soft', adapter)
-        self.assertNotRegex(adapter, r'Power Start(?! --soft)')
 
     def test_template_preparation_covers_public_ssh_and_classic_notepad_resources(self) -> None:
         prepare = WINDOWS_TEMPLATE_PREPARE.read_text(encoding="utf-8")

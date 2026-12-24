@@ -44,7 +44,7 @@ git clone https://github.com/mkuziuk/exuvia.git ~/Projects/exuvia &&
   bin/install-skill
 ```
 
-Codex already discovers the skill inside the Exuvia checkout. Restart Codex if `$exuvia` is missing, then [prepare your first guest](docs/install.md).
+Codex already discovers the skill inside the Exuvia checkout. Restart Codex if `$exuvia` is missing. Before running a test, [build the Rust controller](docs/install.md#build-the-controller) and [prepare your first guest](docs/install.md#3-prepare-ubuntu-for-x64-apps).
 
 ## Does the plot survive closing the book?
 

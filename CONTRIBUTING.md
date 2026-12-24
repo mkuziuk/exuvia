@@ -4,11 +4,13 @@ Small changes with a reproducible check are welcome. For a bug, describe the hos
 
 ## Check a change
 
-Run the same host checks as [CI](.github/workflows/host-tests.yml) from the repository root on an Apple silicon Mac with macOS 26, Git, Python 3.9 or later, system `jq`, FFmpeg with `libx264` and `ffprobe`.
+Run the same host checks as [CI](.github/workflows/host-tests.yml) from the repository root on an Apple silicon Mac with macOS 26, Git, Rust 1.89 or later with Cargo, Python 3.9 or later, system `jq`, FFmpeg with `libx264` and `ffprobe`.
 
 ```sh
 zsh tests/run-host-tests.zsh
 ```
+
+The runner builds the release controller and its unit tests from `Cargo.lock`, then runs both against isolated fixtures. For a faster development cycle use `cargo test --locked`. Before submitting Rust changes run `cargo fmt --all -- --check` and `cargo clippy --locked --all-targets -- -D warnings`. Rebuild with `cargo build --locked --release --target-dir target` before using individual shell suites or benchmarking.
 
 The suites use temporary state, simulated hypervisors and a version-only Codex stub. The final check [replays the public screenshots](docs/example/replay.py) with FFmpeg. They require no guest images, personal keys or Codex account. Add a regression test that fails before your fix. Keep live guest and Keychain checks out of CI.
 
@@ -25,9 +27,9 @@ After pushing reviewed changes to `mkuziuk/exuvia` main, the repository owner ru
 bin/check-host
 ```
 
-Use the configured Apple silicon host with an authenticated `gh` owner session, Xcode command line tools, Homebrew FFmpeg under `/opt/homebrew` and a [verified macOS template](docs/template-setup.md). The command gives GitHub two minutes from job creation to assign a Mac. Set `--wait-seconds` to 0–840 to change that window. Use `--run-id` to select a specific push of the current commit.
+Use the configured Apple silicon host with an authenticated `gh` owner session, Xcode command line tools, a [built controller](docs/install.md#build-the-controller), Cargo, Homebrew FFmpeg under `/opt/homebrew` and a [verified macOS template](docs/template-setup.md). The command gives GitHub two minutes from job creation to assign a Mac. Set `--wait-seconds` to 0–840 to change that window. Use `--run-id` to select a specific push of the current commit.
 
-If GitHub assigns a runner, its result stands. Otherwise Exuvia prepares a disposable Mac and verifies the commit archive and media tools before requesting cancellation. A busy VM slot leaves the hosted job alone. The fallback runs the same suite only after GitHub confirms the job never started. It can also recover GitHub's explicit runner acquisition timeout. Failed tests and manual cancellations stop the check.
+If GitHub assigns a runner, its result stands. Otherwise the host builds the controller and Rust unit tests from the exact reviewed commit archive. Exuvia sends that archive, both executables and the media tools to the disposable Mac. It checks both archive digests and probes the executables there before requesting cancellation. The guest runs the same tests without installing a compiler. A busy VM slot leaves the hosted job alone. The fallback runs the same suite only after GitHub confirms the job never started. It can also recover GitHub's explicit runner acquisition timeout. Failed tests and manual cancellations stop the check.
 
 GitHub credentials stay on the host. After the suite passes and the VM is gone, the owner posts **Exuvia / Local Mac** on the commit. A separate [Actions run](.github/workflows/host-tests.yml) verifies that result against the unassigned job and commit. The original job keeps its cancellation or capacity failure. Pull requests always use GitHub-hosted runners.
 

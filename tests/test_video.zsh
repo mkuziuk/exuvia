@@ -237,8 +237,16 @@ done
 new_case linux credential --record-video
 start_capture
 "$MACLAB_HOME/tests/mocks/linux-ui" see > "$result/evidence/login-form.json"
-exuvia secret type --run-id "$id" --name fixture.password --app 'Maclab Fixture' \
-  --snapshot evidence/login-form.json --element-id atspi:0/1/4 >/dev/null
+type_args=(secret type --run-id "$id" --name fixture.password --app 'Maclab Fixture'
+  --snapshot evidence/login-form.json --element-id atspi:0/1/4)
+# A failed lookup cannot undo omission or restart recording. Allow a retry
+# only after proving the stopped stream again, without recording a false use.
+/bin/rm -f "$mock_root/security-args" "$mock_root/secret-stdin"
+MOCK_SECURITY_FAIL=1 expect_exit 2 exuvia "${type_args[@]}"
+[[ -s "$mock_root/security-args" && ! -e "$mock_root/secret-stdin" ]]
+jq -e '.secret_bearing and .video == {"status":"omitted"} and .secret_uses == []' "$MOCK_VIDEO_RECORD" >/dev/null
+assert_no_media
+exuvia "${type_args[@]}" >/dev/null
 [[ -s "$mock_root/secret-stdin" && ! -e "$MOCK_VIDEO_DIR/unsafe" ]]
 assert_no_media
 jq -e '.secret_bearing == true and .video.status == "omitted"' "$MOCK_VIDEO_RECORD" >/dev/null

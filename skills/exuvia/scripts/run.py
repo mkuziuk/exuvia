@@ -313,6 +313,9 @@ def main():
     if args.dry_run:
         print(json.dumps({**request, 'prompt': prompt, 'generated_protocol': generated}, indent=2))
         return 0
+    controller = harness / 'target/release/exuvia'
+    if (harness / 'Cargo.toml').is_file() and not (controller.is_file() and os.access(controller, os.X_OK)):
+        parser.error(f'Build the controller in {harness} with cargo build --locked --release --target-dir target')
     os.umask(0o077)
     directory.mkdir(parents=True, exist_ok=False)
     if generated:

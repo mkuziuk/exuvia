@@ -69,7 +69,7 @@ if [[ -n "$request_base64" ]]; then
         --argjson interactive "$interactive" --argjson explorer "$explorer" \
         --argjson capture "$capture" --argjson input "$input" --argjson winapp "$winapp" \
         --argjson nonblank "$nonblank" \
-        '{success:true,session:{pid:4242,sessionId:$session,activeConsoleSessionId:$active,user:$user},
+        '{success:true,exitCode:0,session:{pid:4242,sessionId:$session,activeConsoleSessionId:$active,user:$user},
           output:{interactive:$interactive,explorer:$explorer,winapp:$winapp,winappVersion:"WinApp 0.5.0",capture:$capture,input:$input,
             display:{width:1440,height:900},nonblankPixelProof:$nonblank,
             fixtureInspect:true,fixtureInput:$input,
@@ -122,7 +122,9 @@ if [[ -n "$request_base64" ]]; then
       shot=$("$MACLAB_HOME/tests/mocks/winapp" screenshot -w 0x00123456 --output "$image" --json \
         | jq -c --arg image "$image" --arg hwnd "${MOCK_SHOT_HWND:-0x00123456}" '.filePath = $image | .hwnd = $hwnd')
       jq -cn --arg shot "$shot" --arg tree "$tree" \
-        '{success:true,exitCode:0,output:{title:"Maclab Fixture",hwnd:"0x00123456",inspect:$tree,screenshot:$shot}}'
+        --argjson session "$session_id" --argjson active "$active_session" --arg user "$user" \
+        '{success:true,exitCode:0,session:{pid:4242,sessionId:$session,activeConsoleSessionId:$active,user:$user},
+          output:{title:"Maclab Fixture",hwnd:"0x00123456",inspect:$tree,screenshot:$shot}}'
       ;;
     winapp)
       typeset -a winapp_args
@@ -151,19 +153,21 @@ if [[ -n "$request_base64" ]]; then
         '{success:$success,exitCode:(if $success then 0 else 1 end),session:{pid:4242,sessionId:$session,activeConsoleSessionId:$active,user:$user},output:$output}'
       exit "$code"
       ;;
-    secret-type)
-      # Prove the exact byte stream without keeping the test value in logs.
-      /usr/bin/shasum -a 256 > "$root/windows-secret-stdin.sha256"
-      print -r -- "$joined" > "$root/windows-secret-argv"
-      [[ ${MOCK_WINDOWS_SECRET_TYPE_FAIL:-0} != 1 ]] || exit 70
+    secret-type|secret-clear)
+      if [[ "$action" == secret-type ]]; then
+        # Prove the exact byte stream without keeping the test value in logs.
+        /usr/bin/shasum -a 256 > "$root/windows-secret-stdin.sha256"
+        print -r -- "$joined" > "$root/windows-secret-argv"
+        [[ ${MOCK_WINDOWS_SECRET_TYPE_FAIL:-0} != 1 ]] || exit 70
+        [[ ${MOCK_WINDOWS_WRONG_SECRET_ACK:-0} != 1 ]] || action=secret-clear
+      else
+        print -r -- "$joined" >> "$root/windows-secret-clear-argv"
+        [[ ${MOCK_WINDOWS_SECRET_CLEAR_FAIL:-0} != 1 ]] || exit 71
+      fi
       /usr/bin/jq -cn --argjson session "$session_id" --argjson active "$active_session" --arg user "$user" \
-        '{success:true,session:{pid:4242,sessionId:$session,activeConsoleSessionId:$active,user:$user},output:{typed:true,method:"UIA ValuePattern",valueOmitted:true}}'
-      ;;
-    secret-clear)
-      print -r -- "$joined" >> "$root/windows-secret-clear-argv"
-      [[ ${MOCK_WINDOWS_SECRET_CLEAR_FAIL:-0} != 1 ]] || exit 71
-      /usr/bin/jq -cn --argjson session "$session_id" --argjson active "$active_session" --arg user "$user" \
-        '{success:true,session:{pid:4242,sessionId:$session,activeConsoleSessionId:$active,user:$user},output:{cleared:true,method:"UIA ValuePattern"}}'
+        --arg action "$action" \
+        '{success:true,exitCode:0,session:{pid:4242,sessionId:$session,activeConsoleSessionId:$active,user:$user},
+          output:{action:$action,valueOmitted:true}}'
       ;;
     *)
       print -r -- '{"success":false,"error":{"code":"unsupported_action","message":"unsupported bridge action"}}'
@@ -219,6 +223,13 @@ elif [[ "$semantic" == *'install-artifact.ps1'* ]]; then
   fi
   MOCK_WINDOWS_PE_ARCH=${MOCK_WINDOWS_PE_ARCH:-arm64} \
     "$MACLAB_HOME/tests/mocks/windows-installer" "$artifact" 'MaclabFixture'
+elif [[ "$semantic" == *'PROCESSOR_ARCHITECTURE'* ]]; then
+  print -r -- "${MOCK_WINDOWS_CPU:-ARM64}"
+elif [[ "$semantic" == *'SoftwareLicensingProduct'* ]]; then
+  /usr/bin/jq -cn --argjson license "${MOCK_WINDOWS_LICENSE:-1}" \
+    '{LicenseStatus:$license,GracePeriodRemaining:0}'
+elif [[ "$semantic" == *'Get-CimInstance Win32_OperatingSystem).Caption'* ]]; then
+  print -r -- 'Microsoft Windows 11 Pro'
 elif [[ "$semantic" == *'Win32_OperatingSystem'* && "$semantic" == *'Win32_Processor'* ]]; then
   [[ ${MOCK_WINDOWS_FAIL_SYSTEM:-0} != 1 && "$semantic" == *vmtoolsd.exe*'VersionInfo.FileVersion'* ]] || exit 1
   architecture=arm64

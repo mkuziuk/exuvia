@@ -4,7 +4,6 @@ set -euo pipefail
 typeset -gr MACLAB_HOME=${MACLAB_HOME:-${0:A:h:h:h:h}}
 source "$MACLAB_HOME/config/pins.zsh"
 : ${MACLAB_JQ_BIN:=/usr/bin/jq}
-source "$MACLAB_HOME/libexec/windows-provision.zsh"
 source "$MACLAB_HOME/libexec/windows-fusion.zsh"
 
 action=${1:-}
@@ -230,10 +229,6 @@ validate_template_vmx() {
     exit 2
   }
   [[ -f "$template_vmx" ]] || { print -u2 -r -- "BLOCKED: Windows template VMX is missing: $template_vmx"; exit 2; }
-}
-
-snapshot_exists() {
-  windows_fusion_snapshot_uid "$template_vmx" "$MACLAB_WINDOWS_TEMPLATE_SNAPSHOT" >/dev/null
 }
 
 template_is_running() {

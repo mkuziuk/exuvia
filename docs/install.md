@@ -8,11 +8,13 @@ Start with **one guest**. The walkthrough uses an Ubuntu desktop running an x64 
 
 Use a logged-in macOS desktop session with an internet connection. Allow space for the downloads, a reusable VM image and a disposable clone. Each standard guest is configured with 8 GiB of RAM. Use your normal user account.
 
-Install Git and Python 3.9 or newer, then [install the Codex CLI and sign in](https://developers.openai.com/codex/cli/). Run these checks in Terminal with zsh.
+Install Git, Python 3.9 or newer and Rust 1.89 or newer with Cargo, then [install the Codex CLI and sign in](https://developers.openai.com/codex/cli/). Run these checks in Terminal with zsh.
 
 ```zsh
 uname -sm
 git --version
+rustc --version
+cargo --version
 python3 --version
 /usr/bin/jq --version
 codex --version
@@ -33,6 +35,19 @@ git clone https://github.com/mkuziuk/exuvia.git ~/Projects/exuvia &&
 ```
 
 Run the remaining commands from the Exuvia repository root. Codex already discovers the [bundled skill](../skills/exuvia/SKILL.md) through `.agents/skills/exuvia` in this checkout. If you only use Exuvia here, you can skip the user-wide link.
+
+### Build the controller
+
+Build from the trusted Exuvia checkout before preparing templates or starting an executor. Repeat after pulling controller or configuration changes.
+
+```zsh
+cargo build --locked --release --target-dir target &&
+  bin/exuvia --version
+```
+
+The first build downloads the dependencies pinned in `Cargo.lock`. The launcher runs `target/release/exuvia` directly. Keep the binary with its checkout so it can find the templates and guest helpers. Cargo is only needed for building and testing. Template setup and some host tools still use system `jq`.
+
+An existing checkout keeps its state, verified templates and `bin/maclab` compatibility link. Finish any active work before updating. For an interrupted run, use the same state directory and follow the [recovery procedure](runner-reference.md#ownership-and-concurrency).
 
 ### Use the skill in other projects
 

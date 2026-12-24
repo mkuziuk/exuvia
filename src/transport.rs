@@ -1,0 +1,470 @@
+//! One validated transport for guest commands, file transfers and recording.
+//! Recheck the connection and (for KVM) the worker lease before each use.
+mod process;
+pub(crate) use process::{exchange, foreground, read_stdout, status};
+
+use crate::{
+    Backend, Error, Platform, Result, Run, atomic_write, check_interrupted, checked_path, kvm,
+    run::checked_identity, safe_name, safe_relative, signals, windows,
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::Value;
+use std::fs;
+use std::net::IpAddr;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub fn user<'a>(run: &'a Run, state: &'a Value) -> Result<&'a str> {
+    let user = match state.get("ssh_user") {
+        Some(name) => name.as_str(),
+        None => Some(run.config.ssh_user.as_str()),
+    };
+    user.filter(|s| safe_name(s, 64))
+        .ok_or_else(|| Error::blocked("unsafe SSH user in run state"))
+}
+
+// OpenSSH parses -o arguments as config lines, even when passed in one argv
+// slot. Keep spaces inside the filename and prevent token expansion.
+fn known_hosts_option(path: &str) -> Result<String> {
+    if path.is_empty() || path.contains(['\n', '\r', '\0']) || path.contains("${") {
+        return Err(Error::blocked("unsafe SSH known_hosts path"));
+    }
+    let path = path.replace('%', "%%");
+    if path.contains([' ', '\t', '\\', '\'', '"', '#']) {
+        let quoted = path.replace('\\', "\\\\").replace('"', "\\\"");
+        Ok(format!("UserKnownHostsFile=\"{quoted}\""))
+    } else {
+        Ok(format!("UserKnownHostsFile={path}"))
+    }
+}
+
+fn known_hosts(run: &Run, state: &Value) -> Result<String> {
+    let path = match state.get("known_hosts") {
+        None if state["identity_schema"] != 2 => checked_path(&run.config.known_hosts)?,
+        Some(Value::String(path)) => path.as_str(),
+        _ => return Err(Error::blocked("missing SSH known_hosts in run state")),
+    };
+    if state["identity_schema"] == 2 {
+        let expected = run.result.join("known_hosts");
+        let meta = fs::symlink_metadata(&expected)?;
+        if path != checked_path(&expected)?
+            || !meta.is_file()
+            || meta.nlink() != 1
+            || meta.mode() & 0o077 != 0
+        {
+            return Err(Error::blocked("invalid run-owned known_hosts file"));
+        }
+    }
+    known_hosts_option(path)
+}
+
+struct Connection {
+    options: Vec<String>,
+    destination: String,
+    windows_shell: Option<String>,
+}
+
+impl Connection {
+    fn load(run: &Run, deadline: Option<Instant>) -> Result<Self> {
+        check_interrupted()?;
+        if deadline.is_some_and(|end| end <= Instant::now()) {
+            return Err(Error::new(124, "guest command timed out"));
+        }
+        let state = run.state()?;
+        checked_identity(&state, run.platform, &run.id, signals::cleaning())?;
+        // If -i names a missing file, OpenSSH can fall back to default keys.
+        if !run.config.ssh_key.is_file() {
+            return Err(Error::blocked("dedicated guest SSH key is missing"));
+        }
+        let user = user(run, &state)?;
+        let ip = state["ip"]
+            .as_str()
+            .filter(|s| s.parse::<IpAddr>().is_ok())
+            .ok_or_else(|| Error::blocked("invalid guest address"))?;
+        let windows_shell = if run.platform == Platform::Windows {
+            let shell = match state.get("remote_shell") {
+                None => "powershell.exe",
+                Some(Value::String(s)) if matches!(s.as_str(), "powershell.exe" | "pwsh.exe") => s,
+                _ => return Err(Error::blocked("unsafe Windows remote shell in run state")),
+            };
+            Some(shell.to_owned())
+        } else {
+            if state.get("remote_shell").is_some_and(|s| s != "posix") {
+                return Err(Error::blocked("unsafe remote shell in run state"));
+            }
+            None
+        };
+        // Bypass the host's own SSH aliases, multiplexed sockets and proxy
+        // settings for this disposable address. The runner alias is separate.
+        let mut options = vec![
+            "-F".into(),
+            "/dev/null".into(),
+            "-i".into(),
+            checked_path(&run.config.ssh_key)?.to_owned(),
+        ];
+        for option in [
+            "IdentitiesOnly=yes",
+            "IdentityAgent=none",
+            "PreferredAuthentications=publickey",
+            "BatchMode=yes",
+            "ConnectTimeout=8",
+            "ServerAliveInterval=15",
+            "ServerAliveCountMax=2",
+            "StrictHostKeyChecking=accept-new",
+            "GlobalKnownHostsFile=/dev/null",
+        ] {
+            options.push("-o".into());
+            options.push(option.into());
+        }
+        options.extend(["-o".into(), known_hosts(run, &state)?]);
+        if run.backend == Backend::Kvm {
+            options.extend(["-o".into(), kvm::proxy(run, &state, ip, deadline)?]);
+        }
+        Ok(Self {
+            options,
+            destination: format!("{user}@{ip}"),
+            windows_shell,
+        })
+    }
+
+    fn ssh(&self, run: &Run) -> Command {
+        let mut ssh = Command::new(&run.config.ssh_bin);
+        ssh.args(&self.options)
+            .arg(&self.destination)
+            .stdin(Stdio::null());
+        ssh
+    }
+}
+
+pub fn video_args(run: &Run) -> Result<Vec<String>> {
+    let guest = Connection::load(run, None)?;
+    let mut args = vec![run.config.ssh_bin.clone(), "-T".to_owned()];
+    args.extend(guest.options);
+    args.push(guest.destination);
+    Ok(args)
+}
+
+// SSH joins command argv into a single string for the guest login shell.
+// Keep simple arguments readable in traces and quote every other word.
+fn posix(args: &[&str]) -> String {
+    let mut command = String::new();
+    for &arg in args {
+        // zsh expands a leading =program to its absolute path. At command
+        // position, a name=value pair would instead assign a shell variable.
+        if !arg.is_empty()
+            && !arg.starts_with('=')
+            && !(command.is_empty() && arg.contains('='))
+            && arg
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_@%+=:,./-".contains(&c))
+        {
+            command.push_str(arg);
+        } else {
+            command.push('\'');
+            command.push_str(&arg.replace('\'', r"'\''"));
+            command.push('\'');
+        }
+        command.push(' ');
+    }
+    command
+}
+
+// Windows OpenSSH invokes a shell too. Only the base64 alphabet crosses the
+// outer shell. Inside the fixed PowerShell program each word decodes to a
+// separate UTF-8 argument, including empty strings and embedded metacharacters.
+fn powershell(args: &[&str]) -> String {
+    let mut script = String::from("$encoded = @(");
+    for (i, arg) in args.iter().enumerate() {
+        if i != 0 {
+            script.push(',');
+        }
+        script.push('\'');
+        STANDARD.encode_string(arg.as_bytes(), &mut script);
+        script.push('\'');
+    }
+    script.push_str(r#")
+$utf8 = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = $utf8; $OutputEncoding = $utf8
+$argv = @($encoded | ForEach-Object { $utf8.GetString([Convert]::FromBase64String($_)) })
+$exe = $argv[0]; $rest = @(); if ($argv.Count -gt 1) { $rest = @($argv[1..($argv.Count - 1)]) }
+$global:LASTEXITCODE = 0
+$commandIndexes = @()
+if ($exe -ieq "powershell.exe" -or $exe -ieq "pwsh.exe") {
+    for ($i = 0; $i -lt $rest.Count; $i++) {
+        if ($rest[$i] -ieq "-Command") { $commandIndexes += $i }
+    }
+}
+if ($commandIndexes.Count -eq 1) {
+    $commandIndex = $commandIndexes[0]
+    if ($commandIndex + 1 -ge $rest.Count) { exit 64 }
+    for ($i = 0; $i -lt $commandIndex; $i++) {
+        if ($rest[$i] -notin @("-NoLogo", "-NoProfile", "-NonInteractive")) { exit 64 }
+    }
+    $source = $rest[$commandIndex + 1]
+    $scriptArgs = @(); if ($commandIndex + 2 -lt $rest.Count) { $scriptArgs = @($rest[($commandIndex + 2)..($rest.Count - 1)]) }
+    & ([ScriptBlock]::Create($source)) @scriptArgs
+} else { & $exe @rest }
+$ok = $?; $code = $LASTEXITCODE
+if (-not $ok -and $code -eq 0) { exit 1 }
+exit $code"#);
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    STANDARD.encode(bytes)
+}
+
+pub fn command(run: &Run, args: &[&str]) -> Result<Command> {
+    guest_command(run, args, None)
+}
+
+fn guest_command(run: &Run, args: &[&str], deadline: Option<Instant>) -> Result<Command> {
+    if args.is_empty() || args[0].is_empty() || args.iter().any(|arg| arg.contains('\0')) {
+        return Err(Error::usage("expected a valid guest command"));
+    }
+    let guest = Connection::load(run, deadline)?;
+    let mut ssh = guest.ssh(run);
+    match guest.windows_shell {
+        Some(shell) => ssh
+            .arg(shell)
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-EncodedCommand",
+            ])
+            .arg(powershell(args)),
+        None => ssh.arg(posix(args)),
+    };
+    Ok(ssh)
+}
+
+pub fn output_with_input(
+    run: &Run,
+    args: &[&str],
+    timeout: Option<u64>,
+    input: Option<&[u8]>,
+) -> Result<Output> {
+    if timeout.is_some_and(|s| !(1..=999).contains(&s)) {
+        return Err(Error::usage("invalid guest command timeout"));
+    }
+    let deadline = timeout.map(|s| Instant::now() + Duration::from_secs(s));
+    output_until(run, args, deadline, input)
+}
+
+// A lease refresh and the guest request consume one wall-clock allowance.
+pub(crate) fn output_until(
+    run: &Run,
+    args: &[&str],
+    deadline: Option<Instant>,
+    input: Option<&[u8]>,
+) -> Result<Output> {
+    let mut ssh = guest_command(run, args, deadline)?;
+    let remaining = deadline.map(|end| end.saturating_duration_since(Instant::now()));
+    exchange(&mut ssh, input, remaining)
+}
+
+pub fn output(run: &Run, args: &[&str], timeout: Option<u64>) -> Result<Output> {
+    output_with_input(run, args, timeout, None)
+}
+
+pub fn remote(run: &Run, args: &[&str]) -> Result<String> {
+    let result = output(run, args, None)?;
+    if !result.status.success() {
+        return Err(
+            Error::new(result.status.code().unwrap_or(1), "guest command failed")
+                .with_stdout(result.stdout),
+        );
+    }
+    let text = String::from_utf8(result.stdout)
+        .map_err(|_| Error::blocked("invalid guest command output"))?;
+    Ok(text.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+pub fn wait(run: &Run) -> Result<()> {
+    let timeout = Duration::from_secs(run.config.ssh_timeout);
+    let start = Instant::now();
+    let diagnostic = run.result.join("ssh-last-error.txt");
+    while start.elapsed() < timeout {
+        let guest = Connection::load(run, Some(start + timeout))?;
+        let probe = if guest.windows_shell.is_some() {
+            "cmd.exe /d /c exit 0"
+        } else {
+            "/usr/bin/true"
+        };
+        let mut ssh = guest.ssh(run);
+        ssh.arg(probe);
+        let attempt = exchange(
+            &mut ssh,
+            None,
+            Some(timeout.saturating_sub(start.elapsed())),
+        );
+        let result = match attempt {
+            Err(error) if error.code == 124 => {
+                if !diagnostic.try_exists()? {
+                    atomic_write(&diagnostic, b"SSH connection attempt timed out\n")?;
+                }
+                break;
+            }
+            other => other?,
+        };
+        atomic_write(&diagnostic, &result.stderr)?;
+        if result.status.success() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_secs(2).min(timeout.saturating_sub(start.elapsed())));
+    }
+    Err(Error::blocked(format!(
+        "SSH did not become ready within {} seconds (see ssh-last-error.txt)",
+        run.config.ssh_timeout
+    )))
+}
+
+enum Direction {
+    Push,
+    Pull,
+}
+
+fn transfer(run: &Run, local: &Path, remote: &str, direction: Direction) -> Result<()> {
+    let remote = match run.platform {
+        Platform::Windows => windows::scp_path(remote)?,
+        _ if remote.is_empty() || remote.contains(['\r', '\n', '\0']) => {
+            return Err(Error::usage("invalid guest path"));
+        }
+        _ => remote.to_owned(),
+    };
+    let guest = Connection::load(run, None)?;
+    let mut scp = Command::new(&run.config.scp_bin);
+    scp.args(&guest.options);
+    if matches!(direction, Direction::Pull) || local.is_dir() {
+        scp.arg("-r");
+    }
+    let destination = if guest.destination.contains(':') {
+        guest.destination.replace('@', "@[") + "]"
+    } else {
+        guest.destination
+    };
+    let target = format!("{destination}:{remote}");
+    scp.arg("--");
+    match direction {
+        Direction::Push => scp.arg(local).arg(target),
+        Direction::Pull => scp.arg(target).arg(local),
+    };
+    let output = exchange(&mut scp, None, None)?;
+    if !output.status.success() {
+        return Err(Error::blocked("guest file transfer failed"));
+    }
+    Ok(())
+}
+
+pub fn push(run: &Run, local: &Path, remote: &str) -> Result<()> {
+    let local = local
+        .canonicalize()
+        .map_err(|_| Error::usage("local path does not exist"))?;
+    transfer(run, &local, remote, Direction::Push)
+}
+
+pub fn pull(run: &Run, remote: &str, destination: &Path) -> Result<()> {
+    let relative = destination
+        .strip_prefix(&run.result)
+        .map_err(|_| Error::usage("result destination must stay inside the run directory"))?;
+    let destination = safe_relative(&run.result, checked_path(relative)?)?;
+    // Compare inodes so a different spelling on case-insensitive volumes
+    // cannot turn the next SSH trust decision into guest-controlled input.
+    match destination.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+        Ok(meta) if meta.is_dir() => (),
+        Ok(meta) if meta.is_file() && meta.nlink() == 1 => {
+            let trust = run.result.join("known_hosts").symlink_metadata()?;
+            if (meta.dev(), meta.ino()) == (trust.dev(), trust.ino()) {
+                return Err(Error::blocked("cannot replace the run's SSH trust file"));
+            }
+        }
+        _ => return Err(Error::blocked("unsafe guest transfer destination")),
+    }
+    fs::create_dir_all(destination.parent().unwrap())?;
+    transfer(run, &destination, remote, Direction::Pull)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guest_word_boundaries_survive_posix_shells() {
+        let words = [
+            "plain",
+            "space space",
+            "O'Keefe",
+            "`hostname`",
+            "$(true)",
+            "a\tb\nc",
+            "snow 雪",
+            "#",
+            "",
+            "a\\",
+            "&&;",
+            "$0",
+            "*",
+            "--",
+            "=true",
+        ];
+        let command = format!(r#"printf '%s\000' {}"#, posix(&words));
+        let run = |shell: &str, flags: &str| {
+            let result = Command::new(shell)
+                .args([flags, &command])
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+            assert_eq!(result.stdout, format!("{}\0", words.join("\0")).as_bytes());
+        };
+        run("/bin/sh", "-c");
+        #[cfg(target_os = "macos")]
+        run("/bin/zsh", "-fc");
+        assert_eq!(posix(&["NAME=value"]), "'NAME=value' ");
+    }
+
+    #[test]
+    fn powershell_command_contains_only_encoded_words() {
+        let words = [
+            r"C:\Program Files\Test.exe",
+            "",
+            "'@;$_(東)",
+            "some\r\ntext",
+        ];
+        let bytes = STANDARD.decode(powershell(&words)).unwrap();
+        let utf16: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|p| u16::from_le_bytes([p[0], p[1]]))
+            .collect();
+        let script = String::from_utf16(&utf16).unwrap();
+        let payload = script
+            .split_once("@(")
+            .unwrap()
+            .1
+            .split_once(')')
+            .unwrap()
+            .0;
+        let decoded: Vec<_> = payload
+            .split(',')
+            .map(|word| {
+                let raw = STANDARD.decode(word.trim_matches('\'')).unwrap();
+                String::from_utf8(raw).unwrap()
+            })
+            .collect();
+        assert_eq!(decoded, words);
+        assert!(!script.contains(words[2]));
+    }
+
+    #[test]
+    fn known_hosts_is_one_literal_option() {
+        assert_eq!(
+            known_hosts_option("/test/a b/%h").unwrap(),
+            "UserKnownHostsFile=\"/test/a b/%%h\""
+        );
+        for name in ["", "/tmp/bad\nline", "/tmp/truncated\0here", "/tmp/${HOME}"] {
+            assert!(known_hosts_option(name).is_err());
+        }
+    }
+}

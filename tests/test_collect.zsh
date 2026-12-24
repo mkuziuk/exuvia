@@ -14,6 +14,10 @@ cat > "$MACLAB_SSH_BIN" <<'MOCK'
 #!/bin/zsh
 set -eu
 if read -r line; then touch "$bank/read-stdin"; fi
+if [[ "$mock" == held ]]; then
+  print -r -- $$ > "$bank/child.$$"
+  exec /bin/sleep 10
+fi
 if mkdir "$bank/first" 2>/dev/null; then
   for attempt in {1..100}; do
     [[ -e "$bank/peer" ]] && break
@@ -80,26 +84,103 @@ for platform in macos linux windows; do
   esac
 done
 
-# A bad omission flag must not turn a failed state read into permission to
-# collect sensitive logs. Finish still owns teardown after that failure.
-id=$(new_run_for linux invalid-omissions)
-export record=$(state_path "$id") bank="$temp/invalid"
+# A malformed flag or a contradiction with other credential evidence must
+# block collection without guest calls. Finish still owns teardown.
+for problem in malformed missing reset omitted; do
+  id=$(new_run_for linux "invalid-omissions-$problem")
+  export record=$(state_path "$id") bank="$temp/$problem"
+  mkdir "$bank"
+  jq --arg problem "$problem" '
+      .ip = "192.0.2.20" | .status = "running" |
+      if $problem == "malformed" then .secret_bearing = "false"
+      elif $problem == "omitted" then .video = {status:"omitted"}
+      else .secret_uses = [{alias:"fixture.password",used_at:.started_at}] |
+        if $problem == "missing" then del(.secret_bearing) else .secret_bearing = false end
+      end' "$record" > "$record.tmp"
+  mv "$record.tmp" "$record"
+  expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Done
+  [[ ! -e "$bank/first" && ! -e "$bank/peer" ]]
+  jq -e '.status == "deleted" and .outcome == "BLOCKED" and .collected_at == null' "$record" >/dev/null
+done
+
+# Interrupt finish during overlapping probes. Every child must be reaped
+# and every partial log removed before finish reports the blocked result.
+id=$(new_run_for linux interrupted-collection)
+export record=$(state_path "$id") bank="$temp/interrupted" mock=held
 mkdir "$bank"
-jq '.ip = "192.0.2.20" | .status = "running" | .secret_bearing = "false"' "$record" > "$record.tmp"
+jq '.ip = "192.0.2.20" | .status = "running"' "$record" > "$record.tmp"
 mv "$record.tmp" "$record"
-expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Done
-[[ ! -e "$bank/first" && ! -e "$bank/peer" ]]
+"$MACLAB_HOME/bin/exuvia" finish --run-id "$id" --status PASS --summary Interrupted >/dev/null 2>&1 &
+controller=$!
+for attempt in {1..250}; do
+  children=("$bank"/child.*(N))
+  (( ${#children} < 2 )) || break
+  /bin/sleep 0.02
+done
+(( ${#children} >= 2 ))
+kill -TERM "$controller"
+rc=0
+wait "$controller" || rc=$?
+[[ $rc == 143 ]]
+for child in "$bank"/child.*; do
+  if kill -0 "$(<"$child")" 2>/dev/null; then
+    print -u2 'Diagnostic child survived an interrupted finish'
+    exit 1
+  fi
+done
+partial=("$(result_for "$id")"/logs/*(ND))
+(( ${#partial} == 0 ))
 jq -e '.status == "deleted" and .outcome == "BLOCKED" and .collected_at == null' "$record" >/dev/null
 
-# Remote reads must run in this shell so two requests cannot renew the same
-# lease together. A background child cannot change this caller's counter.
-source "$MACLAB_HOME/libexec/workflow.zsh"
-typeset -i requests=0
-remote_exec() { (( ++requests )); }
-MACLAB_SELECTED_BACKEND=kvm
-collect_log remote "$temp/output" test
-(( requests == 1 ))
-unset MACLAB_SELECTED_BACKEND
-collect_log legacy "$temp/output" test
-(( requests == 2 ))
+# KVM probes share the worker's lease. Exercise the public command after a
+# target change, and require a single renewal and serial calls through its
+# tunnel. Older records with no explicit backend also stay serial.
+export MACLAB_RUNNER_SSH_BIN="$temp/runner-ssh" MACLAB_SSH_BIN="$temp/serial-ssh"
+cat > "$MACLAB_RUNNER_SSH_BIN" <<'MOCK'
+#!/bin/zsh
+set -eu
+print -r -- "$*" >> "$bank/renewals"
+jq -ce 'select(.protocol == 1 and .action == "state") |
+  {protocol:1, success:true, result:{owner, run_id, platform, status:"running", ip:"192.0.2.10"}}'
+MOCK
+cat > "$MACLAB_SSH_BIN" <<'MOCK'
+#!/bin/zsh
+set -eu
+if read -r line; then touch "$bank/read-stdin"; fi
+mkdir "$bank/in-flight" || { touch "$bank/parallel"; exit 1; }
+trap 'rmdir "$bank/in-flight"' EXIT
+print -r -- "$*" >> "$bank/calls"
+/bin/sleep 0.02
+"$MACLAB_HOME/tests/mocks/ssh-linux" "$@"
+MOCK
+chmod +x "$MACLAB_RUNNER_SSH_BIN" "$MACLAB_SSH_BIN"
+for mode in kvm legacy; do
+  export bank="$temp/$mode"
+  mkdir "$bank"
+  if [[ "$mode" == kvm ]]; then
+    export MACLAB_TARGETS_FILE="$temp/kvm.json"
+    print -r -- '{"linux":{"host":"mock-runner.invalid","hypervisor":"kvm","architecture":"x86_64"}}' > "$MACLAB_TARGETS_FILE"
+  fi
+  id=$(new_run_for linux "collect-$mode")
+  unset MACLAB_TARGETS_FILE
+  record=$(state_path "$id")
+  jq '.ip = "192.0.2.10" | .status = "running" |
+      if .hypervisor == "kvm" then .runner_lease_at = 0
+      else del(.hypervisor,.execution_host,.secret_bearing,.secret_uses) end' "$record" > "$record.tmp"
+  mv "$record.tmp" "$record"
+  exuvia collect --run-id "$id" <<< 'must not reach a guest' >/dev/null
+  [[ ! -e "$bank/parallel" && ! -e "$bank/in-flight" && ! -e "$bank/read-stdin" ]]
+  assert_file_contains "$bank/calls" '/usr/bin/uname -a'
+  assert_file_contains "$bank/calls" '/usr/bin/journalctl --user-unit'
+  jq -e '.collected_at and .status == "running"' "$record" >/dev/null
+  if [[ "$mode" == kvm ]]; then
+    (( $(wc -l < "$bank/renewals") == 1 ))
+    assert_file_contains "$bank/renewals" 'mock-runner.invalid'
+    assert_file_contains "$bank/calls" "maclab-tunnel $id $(jq -r .runner_owner "$record")"
+    expect_exit 1 grep -vFq 'ProxyCommand=' "$bank/calls"
+  else
+    [[ ! -e "$bank/renewals" ]]
+    expect_exit 1 grep -Fq 'ProxyCommand=' "$bank/calls"
+  fi
+done
 print -r -- 'PASS: overlapping local diagnostics, evidence, and serial remote collection'

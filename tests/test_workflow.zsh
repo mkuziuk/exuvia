@@ -8,15 +8,6 @@ source "$MACLAB_HOME/tests/platform_test_helpers.zsh"
 platform_test_setup
 export MACLAB_UI_TIMEOUT_SECONDS=5 MACLAB_SSH_TIMEOUT_SECONDS=5
 touch "$temp/fixture.zip"
-summary=$(jq -c --arg app "Fixture" --arg base ready -f "$MACLAB_HOME/libexec/observe.jq" <<'JSON'
-{"data":{"ui_elements":[
-  {"id":"field","raw":{"value":"accepted"}},
-  {"id":"secure","raw":{"value":"omit-me","isPassword":true}},
-  {"id":"mac","role_description":"secure text field","value":"omit-me"}
-]}}
-JSON
-)
-jq -e '.controls[0].value == "accepted" and (.controls[1:] | all(has("value") | not))' <<< "$summary" >/dev/null
 for arch in all amd64; do
   print -r -- "Architecture: $arch" > "$temp/control"
   /usr/bin/tar -czf "$temp/control.tar.gz" -C "$temp" control
@@ -30,8 +21,12 @@ done
 
 id=$(new_run_for linux local-linux)
 [[ $(jq -r '.hypervisor' "$(state_path "$id")") == tart ]]
+expect_exit 2 exuvia ui --run-id "$id" -- windows --json
+expect_exit 2 exuvia observe --run-id "$id" --name early --app Demo
 expect_exit 2 exuvia start --run-id "$id" --artifact "$temp/fixture.zip"
 expect_exit 2 exuvia start --run-id "$id" --artifact "$temp/amd64.deb"
+ln -s "$temp/all.deb" "$temp/alias.deb"
+expect_exit 2 exuvia start --run-id "$id" --artifact "$temp/alias.deb"
 [[ $(jq -r '.status' "$(state_path "$id")") == created ]]
 exuvia start --run-id "$id" --artifact "$temp/all.deb" >/dev/null
 result=$(result_for "$id")
@@ -40,6 +35,27 @@ summary=$(exuvia observe --run-id "$id" --name ready --window-title 'Maclab Fixt
 jq -e '.window_id == "atspi:0/1" and .controls[0].id == "atspi:0/1/4" and .remaining == 0' <<< "$summary" >/dev/null
 [[ -s "$result/evidence/ready.png" && -s "$result/evidence/ready.json" ]]
 [[ $(grep -c '/usr/bin/id -u admin' "$mock_root/ssh-commands") == 1 ]]
+
+# Exercise the public summary against a mixed accessibility tree. Keep the
+# full guest response on disk and omit password values from the working set.
+cat > "$temp/controls-ssh" <<'MOCK'
+#!/bin/zsh
+set -euo pipefail
+"$MACLAB_HOME/tests/mocks/ssh-linux" "$@" | jq -c '.data.ui_elements = [
+  {id:"menu-skip",label:"Menu"},
+  {id:"field",raw:{value:"accepted"}},
+  {id:"secure",raw:{value:"omit-me",isPassword:true}},
+  {id:"mac",role_description:"secure text field",value:"omit-me"},
+  {id:"linux",role:"password text",role_description:"text",value:"omit-me"},
+  (range(32) | {id:("item-" + tostring)})
+]'
+MOCK
+chmod +x "$temp/controls-ssh"
+summary=$(MACLAB_SSH_BIN="$temp/controls-ssh" exuvia observe --run-id "$id" --name controls --window-id atspi:0/1)
+jq -e '(.controls | length) == 32 and .remaining == 4 and .controls[0].value == "accepted"
+  and (.controls[1:4] | all(has("value") | not))' <<< "$summary" >/dev/null
+[[ "$summary" != *omit-me* ]]
+assert_file_contains "$result/evidence/controls.json" omit-me
 expect_exit 2 exuvia observe --run-id "$id" --name ready
 expect_exit 64 exuvia observe --run-id "$id" --name ../escape
 expect_exit 2 exuvia observe --run-id "$id" --name wrong --window-title 'Another app'
@@ -47,6 +63,16 @@ MOCK_FAIL_PULL=1 expect_exit 2 exuvia observe --run-id "$id" --name failed-pull
 ln -s "$temp/not-ours" "$result/evidence/unsafe.json"
 expect_exit 2 exuvia observe --run-id "$id" --name unsafe
 [[ ! -e "$temp/not-ours" ]]
+
+# A truncated transfer is never published as a usable checkpoint. Retain the
+# matching accessibility evidence for diagnosing the failure.
+cat > "$temp/partial-scp" <<'MOCK'
+#!/bin/zsh
+printf '\211PNG\r\n\032\n' > "${@[-1]}"
+MOCK
+chmod +x "$temp/partial-scp"
+MACLAB_SCP_BIN="$temp/partial-scp" expect_exit 2 exuvia observe --run-id "$id" --name partial
+[[ ! -e "$result/evidence/partial.png" && -s "$result/evidence/partial.json" ]]
 exuvia timeline add --run-id "$id" --name ready --title 'Ready [1]' --description 'Proved *visible* <ready>' --status PASS >/dev/null
 assert_file_contains "$result/timeline.md" '![Ready \[1\]](./evidence/ready.png)'
 assert_file_contains "$result/timeline.md" 'Proved \*visible\* \<ready\>'
@@ -55,11 +81,46 @@ assert_file_contains "$mock_root/tart-commands" "stop maclab2-run-linux-$id --ti
 jq -e '.status == "deleted" and .outcome == "PASS" and .collected_at' "$(state_path "$id")" >/dev/null
 expect_exit 2 exuvia observe --run-id "$id" --name late
 
-# Cleanup must still happen if the caller supplied a bad report path.
+# A zero exit from SSH with a negative JSON reply cannot mark the app
+# launched. Leave an ordinary launch failure available for inspection.
 id=$(new_run_for linux missing-details)
-exuvia up --run-id "$id" >/dev/null
+cat > "$temp/start-ssh" <<'MOCK'
+#!/bin/zsh
+set -euo pipefail
+if [[ ${MOCK_INTERRUPT_AT:-} == install && "$*" == *'install-artifact.sh '* ||
+      ${MOCK_INTERRUPT_AT:-} == launch && "$*" == *' app launch '* ]]; then
+  # This is the controller's direct SSH subprocess.
+  kill -s "$MOCK_INTERRUPT_SIGNAL" "$PPID"
+  exit 1
+elif [[ "$*" == *' app launch '* ]]; then
+  print -r -- '{"success":false,"error":{"message":"launch refused"}}'
+else
+  exec "$MACLAB_HOME/tests/mocks/ssh-linux" "$@"
+fi
+MOCK
+chmod +x "$temp/start-ssh"
+MACLAB_SSH_BIN="$temp/start-ssh" expect_exit 2 exuvia start --run-id "$id" --artifact "$temp/all.deb"
+jq -e '.status == "running" and .installed_app and (.app_launched | not) and (.app_launched_at | not)' "$(state_path "$id")" >/dev/null
+assert_file_contains "$(result_for "$id")/evidence/launch.json" 'launch refused'
+# Cleanup must still happen if the caller supplied a bad report path.
 expect_exit 64 exuvia finish --run-id "$id" --status BLOCKED --summary Missing --details-file "$temp/missing"
 [[ $(jq -r '.status' "$(state_path "$id")") == deleted && ! -e "$state/active/linux" ]]
+
+# A signal while installing or launching must tear down the acquired guest.
+# Preserve the signal status even when deletion fails and requires recovery.
+for stage signal code in install TERM 143 launch INT 130 launch HUP 129; do
+  id=$(new_run_for linux "interrupted-$signal")
+  fail_delete=0
+  [[ $signal != HUP ]] || fail_delete=1
+  MOCK_INTERRUPT_AT="$stage" MOCK_INTERRUPT_SIGNAL="$signal" MOCK_TART_DELETE_FAIL="$fail_delete" \
+    MACLAB_SSH_BIN="$temp/start-ssh" expect_exit "$code" exuvia start --run-id "$id" --artifact "$temp/all.deb"
+  if (( fail_delete )); then
+    [[ $(jq -r '.status' "$(state_path "$id")") == cleanup_failed && $(<"$state/active/linux/owner") == "run:$id" ]]
+    exuvia cleanup --run-id "$id" >/dev/null
+  fi
+  jq -e '.status == "deleted" and (.app_launched | not)' "$(state_path "$id")" >/dev/null
+  [[ ! -e "$state/active/linux" ]]
+done
 
 # A failed deletion must never leave a successful report or release ownership.
 id=$(new_run_for linux retry-delete)
@@ -140,9 +201,35 @@ exuvia finish --run-id "$id" --status PASS --summary Done >/dev/null
 id=$(new_run_for macos late-click)
 MOCK_CONSENT=none exuvia start --run-id "$id" --artifact "$temp/fixture.zip" >/dev/null
 MOCK_CONSENT=none exuvia observe --run-id "$id" --name ready --window-title 'Maclab Fixture' >/dev/null
+# A reused checkpoint must be refused before it can interact with the guest.
+MOCK_CONSENT=known expect_exit 2 exuvia observe --run-id "$id" --name ready
+[[ ! -e "$mock_root/consent-clicked" ]]
 MOCK_CONSENT=known exuvia ui --run-id "$id" -- click --on elem_2 "${flags[@]}" >/dev/null
 [[ -s "$(result_for "$id")/evidence/reactivate.json" && -e "$mock_root/consent-clicked" ]]
 exuvia finish --run-id "$id" --status PASS --summary Done >/dev/null
+
+# A late renewal must not redirect a pending click or a focus retry to
+# a replacement window, even if it appeared before the first focus probe.
+cat > "$temp/replaced-window" <<'MOCK'
+#!/bin/zsh
+set -euo pipefail
+if [[ "$*" == *'peekaboo list windows '* && -e "$MOCK_MACLAB_ROOT/consent-clicked" ]]; then
+  "$MACLAB_HOME/tests/mocks/ssh" "$@" | jq -c '(.data.windows[] | select(.window_id == 49).window_id) = 50'
+else
+  exec "$MACLAB_HOME/tests/mocks/ssh" "$@"
+fi
+MOCK
+chmod +x "$temp/replaced-window"
+/bin/rm "$mock_root/consent-clicked"
+id=$(new_run_for macos late-replacement)
+MOCK_CONSENT=none exuvia start --run-id "$id" --artifact "$temp/fixture.zip" >/dev/null
+touch "$mock_root/activation-attempted"
+MACLAB_SSH_BIN="$temp/replaced-window" MOCK_CONSENT=activation MOCK_MACOS_BACKGROUND=1 \
+  expect_exit 2 exuvia ui --run-id "$id" -- click --on elem_2 "${flags[@]}"
+result=$(result_for "$id")
+[[ -s "$result/evidence/reactivate.json" && ! -e "$result/evidence/focus-retry.json" ]]
+exuvia finish --run-id "$id" --status BLOCKED --summary Replaced >/dev/null
+/bin/rm "$mock_root/activation-attempted"
 
 # A slower installation can leave the prompt in front of the first activation.
 # A transient Finder response requires positive proof that the app took focus.

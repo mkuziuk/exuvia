@@ -15,6 +15,11 @@ ffmpeg -nostdin -v error -f lavfi -i color=size=16x16 -frames:v 1 -c:v libx264 -
   print -u2 'Video tests require FFmpeg with libx264.'
   exit 2
 }
+case "$#:${1:-}" in
+  0:) zsh tests/build-controller.zsh ;;
+  1:--prebuilt) ;; # The disposable Mac verified both binaries before handoff.
+  *) print -u2 'usage: run-host-tests.zsh [--prebuilt]'; exit 64 ;;
+esac
 
 # Keep user credentials, Git preferences and harness overrides out of tests.
 # Only the version stub belongs on PATH. The suites select other mocks explicitly.
@@ -23,9 +28,14 @@ trap '/bin/rm -rf "$scratch"' EXIT
 mkdir "$scratch/home" "$scratch/bin"
 ln -s "$PWD/tests/mocks/codex" "$scratch/bin/codex"
 
+print -r -- 'Running Rust controller tests'
+/usr/bin/env -i HOME="$scratch/home" PATH="$scratch/bin:$PATH" LANG=en_US.UTF-8 \
+  target/release/exuvia-tests
+
 suites=(
   test_host_checks.py
   test_ci_guest.py
+  test_controller.zsh
   test_kvm_runner.py
   test_kvm_controller.zsh
   test_workflow.zsh

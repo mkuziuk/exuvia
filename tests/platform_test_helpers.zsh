@@ -80,7 +80,7 @@ platform_test_setup() {
     --arg winapp_sha256 "$MACLAB_WINAPP_ARM64_SHA256" \
     --arg provision_schema "$MACLAB_WINDOWS_PROVISION_SCHEMA" \
     --arg provision_sha256 "$(
-      source "$MACLAB_HOME/libexec/windows-provision.zsh"
+      source "$MACLAB_HOME/libexec/windows-fusion.zsh"
       windows_provision_payload_sha256
     )" '{
       platform:"windows",hypervisor:"fusion",template:$template,

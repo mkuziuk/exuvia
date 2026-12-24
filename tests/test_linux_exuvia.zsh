@@ -24,18 +24,18 @@ assert_file_contains "$MACLAB_HOME/libexec/guest/linux/provision-template.sh" \
   '/etc/systemd/system/display-manager.service'
 assert_file_contains "$MACLAB_HOME/libexec/guest/linux/provision-template.sh" \
   'as_root /usr/bin/sync'
-assert_file_contains "$MACLAB_HOME/libexec/platform/linux.zsh" \
+assert_file_contains "$MACLAB_HOME/libexec/template/linux/bootstrap-template.zsh" \
   'if linux_template_ssh "$ip" /usr/bin/true >/dev/null 2>&1; then'
-assert_file_contains "$MACLAB_HOME/libexec/platform/linux.zsh" \
+assert_file_contains "$MACLAB_HOME/libexec/template/linux/bootstrap-template.zsh" \
   'XDG_SESSION_TYPE=x11 XDG_RUNTIME_DIR="/run/user/$uid"'
-assert_file_contains "$MACLAB_HOME/libexec/platform/linux.zsh" \
+assert_file_contains "$MACLAB_HOME/libexec/template/linux/bootstrap-template.zsh" \
   'fixture=/usr/bin/gnome-text-editor app=gnome-text-editor'
 
 # The one-time askpass helper must emit the pinned base-image password as
 # data. A doubled format marker previously emitted literal `%s` and made every
 # live Linux template preparation wait until SSH timeout.
 (
-  source "$MACLAB_HOME/libexec/platform/linux.zsh"
+  source "$MACLAB_HOME/libexec/template/linux/bootstrap-template.zsh"
   tart_bin() { print -r -- "$MACLAB_TART_BIN"; }
   typeset -g MACLAB_JQ_BIN=/usr/bin/jq
   askpass_fixture="$temp/initial-askpass"
@@ -84,14 +84,6 @@ assert_file_contains "$MACLAB_HOME/libexec/platform/linux.zsh" \
 
 )
 
-update_state() {
-  local id=$1 filter=$2 file tmp
-  file=$(state_path "$id")
-  tmp="$file.tmp.test"
-  /usr/bin/jq "$filter" "$file" > "$tmp"
-  /bin/mv "$tmp" "$file"
-}
-
 # Every readiness dependency has a distinct injected failure. Each failed start
 # must delete only its fresh clone and release the Linux platform owner.
 typeset -A faults
@@ -136,9 +128,13 @@ for fault expected in ${(kv)faults}; do
   [[ ! -e "$state/active/linux" ]]
 done
 
-# Rollback loads the Linux adapter a second time in the same process. Immutable
-# adapter pins made that re-source abort partway, so the BLOCKED reason must
-# reach stderr alone rather than trailing a shell error.
+# A guest reporting a different CPU must fail readiness before app installation.
+new_run_for linux wrong-cpu >/dev/null
+MOCK_LINUX_ARCHITECTURE=x86_64 expect_exit 2 exuvia up --run-id wrong-cpu
+jq -e '.status == "deleted" and .ready_at == null' "$(state_path wrong-cpu)" >/dev/null
+[[ ! -e "$state/active/linux" ]]
+
+# Rollback must preserve the original readiness failure.
 reload_id=linux-adapter-reload
 new_run_for linux "$reload_id" >/dev/null
 set +e
@@ -212,7 +208,7 @@ mkdir "$artifact_dir"
 
 install_id=linux-install
 new_run_for linux "$install_id" >/dev/null
-update_state "$install_id" '.ip = "192.0.2.10" | .status = "running"'
+exuvia up --run-id "$install_id" >/dev/null
 deb_output=$(exuvia install --run-id "$install_id" --artifact "$deb" --app-name 'Maclab Fixture')
 [[ "$deb_output" == *'INSTALLED_APP=desktop:com.maclab.fixture.desktop'* ]]
 [[ -s "$(result_for "$install_id")/install/artifact.sha256" ]]
@@ -258,12 +254,19 @@ install_result=$(result_for "$install_id")
 /usr/bin/jq -e '.success == true and (.data.applications | length) == 1' \
   "$install_result/evidence/post-launch-blocked-1-windows.json" >/dev/null
 assert_file_contains "$install_result/timeline.md" 'best-effort desktop screenshot and fresh AT-SPI/X11 window inventory'
+# A failed screenshot transfer must not publish a partial file or suppress
+# the independent window inventory.
+expect_exit 1 env MOCK_LINUX_UI_FAIL_SEE=1 MOCK_FAIL_PULL=1 "$MACLAB_HOME/bin/exuvia" ui \
+  --run-id "$install_id" -- see --app 'Maclab Fixture' --json --path /tmp/blocked.png
+[[ ! -e "$install_result/evidence/post-launch-blocked-2.png" ]]
+/usr/bin/jq -e '.success == true' "$install_result/evidence/post-launch-blocked-2-windows.json" >/dev/null
+exuvia cleanup --run-id "$install_id" >/dev/null
 
 # Secret entry uses stdin only. Marking a Linux run secret-bearing immediately
 # purges any sensitive evidence collected before authentication.
 secret_id=linux-secret
 new_run_for linux "$secret_id" >/dev/null
-update_state "$secret_id" '.ip = "192.0.2.10" | .status = "running"'
+exuvia up --run-id "$secret_id" >/dev/null
 secret_result=$(result_for "$secret_id")
 "$MACLAB_HOME/tests/mocks/linux-ui" see > "$secret_result/evidence/login-form.json"
 mkdir -p "$secret_result/crashes"
@@ -271,10 +274,6 @@ for name in system-journal.txt user-journal.txt coredumps.txt xsession-errors.tx
   print -r -- sensitive-placeholder > "$secret_result/logs/$name"
 done
 print -r -- sensitive-placeholder > "$secret_result/crashes/core.fixture"
-secret_vm=$(/usr/bin/jq -r .vm_name "$(state_path "$secret_id")")
-print -r -- "$secret_vm" >> "$mock_root/vms"
-mkdir -p "$state/active/linux"
-print -r -- "run:$secret_id" > "$state/active/linux/owner"
 
 sentinel='linux secret snow-雪 $dollars "quotes"'
 set +e
@@ -347,22 +346,22 @@ for name in system-journal.txt user-journal.txt coredumps.txt xsession-errors.tx
   [[ ! -e "$secret_result/logs/$name" ]]
 done
 
+exuvia down --run-id "$secret_id" >/dev/null
+
 # Failure to clear after uncertain entry deletes the disposable Linux VM.
 unsafe_id=linux-secret-unsafe
 new_run_for linux "$unsafe_id" >/dev/null
-update_state "$unsafe_id" '.ip = "192.0.2.10" | .status = "running"'
+exuvia up --run-id "$unsafe_id" >/dev/null
 unsafe_result=$(result_for "$unsafe_id")
 /bin/cp "$secret_result/evidence/login-form.json" "$unsafe_result/evidence/login-form.json"
 unsafe_vm=$(/usr/bin/jq -r .vm_name "$(state_path "$unsafe_id")")
-print -r -- "$unsafe_vm" >> "$mock_root/vms"
 expect_exit 2 env MOCK_SECRET_TYPE_FAIL=1 MOCK_SECRET_CLEAR_FAIL=1 \
   "$MACLAB_HOME/bin/exuvia" secret type --run-id "$unsafe_id" --name fixture.password \
   --app 'Maclab Fixture' --snapshot evidence/login-form.json --element-id atspi:0/1/4
-[[ $(/usr/bin/jq -r .status "$(state_path "$unsafe_id")") == deleted ]]
+/usr/bin/jq -e '.status == "deleted" and .secret_cleanup == "unsafe"' "$(state_path "$unsafe_id")" >/dev/null
+[[ ! -e "$state/active/linux" ]]
 expect_exit 1 /usr/bin/grep -Fxq "$unsafe_vm" "$mock_root/vms"
 
-exuvia down --run-id "$secret_id" >/dev/null
-exuvia cleanup --run-id "$install_id" >/dev/null
 linux_report=$(exuvia report --run-id "$install_id" --status PASS --summary 'Mock Linux gate completed.')
 assert_file_contains "$linux_report" 'arm64 smoke gate only; this is not native x64 release coverage'
 assert_file_contains "$linux_report" "forced X11; Ubuntu's default Wayland path is not covered"

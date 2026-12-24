@@ -68,6 +68,11 @@ case "$module:$command" in
     [[ "$target" == "$vm_root"/*/*.vmx ]] || exit 64
     [[ "$name" == "${target:t:r}" ]] || exit 64
     [[ -d "${target:h}" && ! -L "${target:h}" ]] || exit 64
+    [[ ${MOCK_VMCLI_FAIL_BEFORE_CLONE:-0} != 1 ]] || exit 1
+    if [[ ${MOCK_VMCLI_FAIL_PARTIAL:-0} == 1 ]]; then
+      print -r -- keep > "${target:h}/unknown-file"
+      exit 1
+    fi
     if [[ ${MOCK_WINDOWS_FAIL_IP:-0} == 1 ]]; then
       print -r -- '.encoding = "UTF-8"' > "$target"
     elif [[ ${MOCK_WINDOWS_TEMPLATE_IDENTITY_REUSED:-0} == 1 ]]; then
@@ -100,12 +105,18 @@ case "$module:$command" in
     [[ ${MOCK_VMCLI_FAIL_START:-0} != 1 ]] || exit 1
     /usr/bin/grep -Fxq "$vmx" "$powered" || print -r -- "$vmx" >> "$powered"
     lease_started=$(/bin/date -u '+%Y/%m/%d %H:%M:%S')
+    if [[ ${MOCK_WINDOWS_FUTURE_LEASE:-0} == 1 ]]; then
+      lease_started=$(/bin/date -u -v+1d '+%Y/%m/%d %H:%M:%S')
+    fi
     print -r -- 'lease 192.0.2.20 { starts 1 2020/01/01 00:00:00; ends 1 2020/01/01 01:00:00; hardware ethernet 00:50:56:aa:bb:cc; binding state active; }' \
       > "${MACLAB_VMWARE_NAT_LEASES:?}"
     print -r -- 'lease 192.0.2.19 { starts 1 2020/01/01 00:00:00; ends never; hardware ethernet 00:50:56:aa:bb:01; binding state active; }' \
       >> "$MACLAB_VMWARE_NAT_LEASES"
     if [[ ${MOCK_WINDOWS_INACTIVE_LEASE:-0} == 1 ]]; then
       print -r -- "lease 192.0.2.20 { starts 1 $lease_started; ends never; hardware ethernet 00:50:56:aa:bb:cc; binding state backup; next binding state free; }" \
+        >> "$MACLAB_VMWARE_NAT_LEASES"
+    elif [[ ${MOCK_WINDOWS_DUPLICATE_LEASE_STATE:-0} == 1 ]]; then
+      print -r -- "lease 192.0.2.20 { starts 1 $lease_started; ends never; hardware ethernet 00:50:56:aa:bb:cc; binding state active; binding state backup; }" \
         >> "$MACLAB_VMWARE_NAT_LEASES"
     else
       print -r -- "lease 192.0.2.20 { starts 1 $lease_started; ends never; hardware ethernet 00:50:56:aa:bb:cc; }" \

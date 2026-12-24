@@ -99,6 +99,14 @@ class LauncherTests(unittest.TestCase):
         ], capture_output=True, text=True, timeout=10, check=True)
         return json.loads(result.stdout)
 
+    def test_unbuilt_controller_blocks_execution_but_allows_preview(self):
+        (self.harness / 'Cargo.toml').touch()
+        self.assertEqual(self.launch('--dry-run').returncode, 0)
+        result = self.launch()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('cargo build --locked --release', result.stderr)
+        self.assertFalse(self.output.exists())
+
     def test_repo_skill_and_launcher_use_their_own_checkout(self):
         skill = ROOT / '.agents/skills/exuvia'
         self.assertTrue(skill.is_symlink())

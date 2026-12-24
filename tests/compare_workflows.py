@@ -1,0 +1,108 @@
+"""Compare two trusted controller checkouts with identical VM-free fixtures."""
+
+import argparse
+import csv
+import json
+import os
+from pathlib import Path
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PLATFORMS = ("macos", "linux", "windows")
+STAGES = ("create", "start", "observe", "timeline", "finish", "total", "report")
+
+
+def checkout(work, name, tree):
+    # The controllers keep their own helpers and pins. Both see precisely
+    # the same fixture programs, version stub, input files and workflow.
+    path = work / name
+    path.mkdir()
+    for part in ("bin", "config", "libexec", "skills"):
+        if (tree / part).is_dir():
+            shutil.copytree(tree / part, path / part, symlinks=True,
+                            ignore=shutil.ignore_patterns("state-dir.local", "__pycache__"))
+    controller = tree / "target/release/exuvia"
+    if controller.is_file():
+        (path / "target/release").mkdir(parents=True)
+        shutil.copy2(controller, path / "target/release/exuvia")
+    (path / "tests").mkdir()
+    (path / "tests/mocks").symlink_to(ROOT / "tests/mocks")
+    shutil.copy2(tree / "tests/platform_test_helpers.zsh", path / "tests")
+    return path
+
+
+def sample(tree, env, count=False):
+    command = ["/bin/zsh", str(ROOT / "tests/benchmark_workflow.zsh")]
+    if count:
+        command.append("--count-jq")
+    data = subprocess.check_output([*command, str(tree)], env=env, text=True)
+    rows = list(csv.DictReader(data.splitlines(), delimiter="\t"))
+    if [(row["platform"], row["stage"]) for row in rows] != [
+            (platform, stage) for platform in PLATFORMS for stage in STAGES]:
+        raise ValueError(f"{tree.name} did not complete all benchmark stages")
+    return rows
+
+
+def compare(work, baseline, samples):
+    (work / "home").mkdir()
+    (work / "bin").mkdir()
+    (work / "bin/codex").symlink_to(ROOT / "tests/mocks/codex")
+    env = {"HOME": str(work / "home"), "PATH": f"{work}/bin:{os.environ['PATH']}",
+           "LANG": "en_US.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
+    trees = [checkout(work, "before", baseline), checkout(work, "after", ROOT)]
+    # Instrumented runs count controller jq processes and warm the cache.
+    # No counter, Git checkout or compilation is inside a timed interval.
+    counts = {tree.name: sample(tree, env, count=True) for tree in trees}
+    results = {tree.name: [] for tree in trees}
+    for index in range(samples):
+        print(f"Measuring pair {index + 1}/{samples}", file=sys.stderr)
+        for tree in trees:
+            trial = sample(tree, env)
+            for row, expected in zip(trial, counts[tree.name]):
+                if any(row[key] != expected[key] for key in ("ssh", "scp")):
+                    raise ValueError(f"Unstable transport counts in {tree.name}: {row}")
+            results[tree.name].append(trial)
+        trees.reverse()
+
+    for i, row in enumerate(counts["before"]):
+        result = {"platform": row["platform"], "stage": row["stage"]}
+        for name, trials in results.items():
+            times = [float(trial[i]["ms"]) for trial in trials]
+            q1, median, q3 = statistics.quantiles(times, n=4, method="inclusive")
+            result[name] = {key: int(float(counts[name][i][key])) for key in ("jq", "ssh", "scp")}
+            result[name].update(median_ms=median, p25_ms=q1, p75_ms=q3, samples_ms=times)
+        result["speedup"] = result["before"]["median_ms"] / result["after"]["median_ms"]
+        yield result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("baseline", type=Path, help="trusted, runnable previous checkout")
+    parser.add_argument("--samples", type=int, default=12, help="timed pairs, alternating order")
+    parser.add_argument("--json", action="store_true", help="include all timings in milliseconds")
+    args = parser.parse_args()
+    if args.samples < 2:
+        parser.error("quartiles require at least two samples")
+    for tree in (args.baseline, ROOT):
+        if not (tree / "bin/exuvia").is_file():
+            parser.error(f"not an Exuvia checkout: {tree}")
+    with tempfile.TemporaryDirectory(prefix="exuvia-compare-") as directory:
+        rows = list(compare(Path(directory).resolve(), args.baseline.resolve(), args.samples))
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return
+    print("platform  stage       old ms    new ms  speedup   jq old/new  ssh old/new  scp old/new")
+    for row in rows:
+        a, b = row["before"], row["after"]
+        counts = "  ".join(f"{a[key]:>6}/{b[key]:<4}" for key in ("jq", "ssh", "scp"))
+        print(f"{row['platform']:9} {row['stage']:9} {a['median_ms']:8.1f} {b['median_ms']:9.1f}"
+              f" {row['speedup']:7.2f}x {counts}")
+
+
+if __name__ == "__main__":
+    main()

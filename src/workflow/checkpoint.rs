@@ -1,0 +1,304 @@
+use super::{evidence, first, macos, saved_ui};
+use crate::{Error, Platform, Result, Run, Status, check_interrupted, safe_name, transport};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use std::fs::File;
+use std::io::{self, Read, Seek};
+use std::path::{Path, PathBuf};
+
+pub fn checkpoint_name(name: &str) -> Result<()> {
+    if !safe_name(name, 64) || name.contains('.') {
+        return Err(Error::usage(
+            "checkpoint name must be 1–64 letters, digits, _ or -, starting with a letter or digit",
+        ));
+    }
+    Ok(())
+}
+
+pub fn observe(run: &Run, name: &str, app: &str, title: &str, window: &str) -> Result<Value> {
+    // Reject a reused or unsafe destination before a focus check could
+    // trigger a permission renewal or otherwise change the guest desktop.
+    let checkpoint = Checkpoint::new(run, name)?;
+    if run.status()? != Status::Running {
+        return Err(Error::blocked("observe requires a running guest"));
+    }
+    let state = run.state()?;
+    let app = if app.is_empty() {
+        state["launched_app"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::usage("supply --app or use start first"))?
+    } else {
+        app
+    };
+    let mac_window;
+    let window = if run.platform == Platform::Macos {
+        mac_window = macos::prepare_target(run, app, title, window, "observe")?.to_string();
+        &mac_window
+    } else {
+        window
+    };
+
+    let mut args = vec!["--app", app];
+    if !title.is_empty() {
+        args.extend(["--window-title", title]);
+    }
+    if !window.is_empty() {
+        args.extend(["--window-id", window]);
+    }
+    let data = checkpoint.capture(&args)?;
+    let id = first([
+        &data.window_id,
+        &data.observation["target"]["window_id"],
+        &data.windows[0]["hwnd"],
+    ]);
+    if (!title.is_empty() && data.window_title.as_deref() != Some(title))
+        || (!window.is_empty() && !same_id(id, window))
+    {
+        return Err(Error::blocked("screenshot target did not match"));
+    }
+
+    let mut controls = data.ui_elements.iter().filter_map(control);
+    let shown: Vec<_> = controls.by_ref().take(32).collect();
+    let reported = data
+        .application_name
+        .or(data.app)
+        .unwrap_or_else(|| app.to_owned());
+    Ok(json!({
+        "app": reported, "window_title":data.window_title, "window_id":id,
+        "snapshot_id":data.snapshot_id, "screenshot":checkpoint.png,
+        "accessibility":checkpoint.png.with_extension("json"), "controls":shown, "remaining":controls.count()
+    }))
+}
+
+pub(super) fn same_id(value: &Value, id: &str) -> bool {
+    value == id || value.as_u64().is_some_and(|n| n.to_string() == id)
+}
+
+// Required fields are common to all three drivers. Keep vendor-specific
+// target and control data alongside them without imposing a shared shape.
+#[derive(Deserialize)]
+pub(super) struct Snapshot {
+    pub snapshot_id: String,
+    pub ui_elements: Vec<Value>,
+    pub application_name: Option<String>,
+    pub is_dialog: Option<bool>,
+    app: Option<String>,
+    window_title: Option<String>,
+    image_path: Option<String>,
+    screenshot_raw: Option<String>,
+    #[serde(default)]
+    screenshot: Value,
+    #[serde(default)]
+    window_id: Value,
+    #[serde(default)]
+    observation: Value,
+    #[serde(default)]
+    windows: Value,
+}
+
+impl Snapshot {
+    fn image(&self) -> Option<&str> {
+        self.screenshot_raw
+            .as_deref()
+            .or(self.image_path.as_deref())
+            .or_else(|| first([&self.screenshot["filePath"], &self.screenshot["path"]]).as_str())
+    }
+}
+
+pub(super) struct Checkpoint<'a> {
+    run: &'a Run,
+    name: &'a str,
+    png: PathBuf,
+}
+
+impl<'a> Checkpoint<'a> {
+    pub(super) fn new(run: &'a Run, name: &'a str) -> Result<Self> {
+        checkpoint_name(name)?;
+        let png = evidence(run, &format!("{name}.png"))?;
+        if png.try_exists()? || evidence(run, &format!("{name}.json"))?.try_exists()? {
+            return Err(Error::blocked(format!("unsafe or used checkpoint: {name}")));
+        }
+        Ok(Self { run, name, png })
+    }
+
+    pub(super) fn capture(&self, target: &[&str]) -> Result<Snapshot> {
+        let Self { run, name, png } = self;
+        let filename = format!("maclab-{}-{name}.png", run.id);
+        let remote = match run.platform {
+            Platform::Windows => format!(r"C:\Windows\Temp\{filename}"),
+            _ => format!("/tmp/{filename}"),
+        };
+        let mut args = vec!["see"];
+        args.extend_from_slice(target);
+        args.extend(["--json", "--path", &remote]);
+        let reply = saved_ui::<Snapshot>(run, name, run.config.ui_timeout, &args)?;
+        let data = reply
+            .data
+            .filter(|d| reply.success && !d.snapshot_id.is_empty() && d.image() == Some(&remote))
+            .ok_or_else(|| {
+                Error::blocked(format!(
+                    "incomplete capture; see {}",
+                    png.with_extension("json").display()
+                ))
+            })?;
+        pull_png(run, &remote, png)?;
+        Ok(data)
+    }
+}
+
+// Validate before publishing. A second writer cannot cause this pull to
+// overwrite a checkpoint that appeared after the initial existence test.
+pub fn pull_png(run: &Run, remote: &str, png: &Path) -> Result<()> {
+    check_interrupted()?;
+    let name = png
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| Error::blocked("expected a screenshot filename"))?;
+    if evidence(run, name)? != png || png.try_exists()? {
+        return Err(Error::blocked(format!(
+            "unsafe or used screenshot path: {name}"
+        )));
+    }
+    let staging = tempfile::Builder::new()
+        .suffix(".png")
+        .tempfile_in(run.result.join("evidence"))?;
+    transport::pull(run, remote, staging.path())
+        .map_err(|_| Error::blocked(format!("could not pull {name}")))?;
+    check_interrupted()?;
+    if !valid_png(staging.path()).unwrap_or(false) {
+        return Err(Error::blocked(format!("invalid PNG at {}", png.display())));
+    }
+    staging.persist_noclobber(png).map_err(|e| e.error)?;
+    Ok(())
+}
+
+// Require the PNG signature, nonzero dimensions, image data and the end
+// chunk. A truncated transfer with a correct file prefix is not evidence.
+fn valid_png(path: &Path) -> io::Result<bool> {
+    if !path.symlink_metadata()?.is_file() {
+        return Ok(false);
+    }
+    let mut file = File::open(path)?;
+    let mut header = [0; 33];
+    file.read_exact(&mut header)?;
+    if &header[..16] != b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"
+        || header[16..20] == [0; 4]
+        || header[20..24] == [0; 4]
+    {
+        return Ok(false);
+    }
+    let mut has_data = false;
+    loop {
+        let mut length = [0; 4];
+        let mut kind = [0; 4];
+        file.read_exact(&mut length)?;
+        file.read_exact(&mut kind)?;
+        let size = u32::from_be_bytes(length);
+        match &kind {
+            b"IDAT" if size > 0 => has_data = true,
+            b"IHDR" => return Ok(false),
+            b"IEND" => {
+                let mut crc = [0; 4];
+                file.read_exact(&mut crc)?;
+                return Ok(has_data && size == 0 && crc == [0xae, 0x42, 0x60, 0x82]);
+            }
+            _ => {}
+        }
+        file.seek_relative(i64::from(size) + 4)?;
+    }
+}
+
+// Guest drivers use different password indicators. Any positive indicator
+// wins even when a different driver field supplies the public role.
+fn secure(element: &Value) -> bool {
+    [element, &element["raw"]].into_iter().any(|e| {
+        ["is_password", "isPassword", "is_secure", "isSecure"]
+            .iter()
+            .any(|&key| !e[key].is_null() && e[key] != false)
+            || ["role", "role_description", "subrole", "controlType"]
+                .iter()
+                .any(|&key| {
+                    e[key].as_str().is_some_and(|role| {
+                        let role = role.to_ascii_lowercase();
+                        role.contains("secure") || role.contains("password")
+                    })
+                })
+    })
+}
+
+fn control(element: &Value) -> Option<Value> {
+    if element["id"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("menu"))
+    {
+        return None;
+    }
+    let mut fields = Map::new();
+    for (field, value) in [
+        ("id", &element["id"]),
+        (
+            "role",
+            first([&element["role_description"], &element["role"]]),
+        ),
+        (
+            "selector",
+            first([&element["automation_id"], &element["identifier"]]),
+        ),
+        (
+            "label",
+            first([&element["label"], &element["name"], &element["title"]]),
+        ),
+        (
+            "value",
+            first([&element["value"], &element["raw"]["value"]]),
+        ),
+    ] {
+        if value.is_null() || value == "" || (field == "value" && secure(element)) {
+            continue;
+        }
+        let value = match value {
+            Value::String(text) if matches!(field, "label" | "value") => {
+                Value::String(text.chars().take(140).collect())
+            }
+            Value::String(_) | Value::Number(_) | Value::Bool(_) => value.clone(),
+            _ => continue,
+        };
+        fields.insert(field.to_owned(), value);
+    }
+    fields
+        .keys()
+        .any(|key| key != "role")
+        .then_some(Value::Object(fields))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_safe_checkpoint_names_are_valid() {
+        for name in [
+            "",
+            "-leading",
+            "/absolute",
+            "a.b",
+            "a/../b",
+            &"a".repeat(65),
+        ] {
+            assert_eq!(checkpoint_name(name).unwrap_err().code, 64);
+        }
+        checkpoint_name(&"a".repeat(64)).unwrap();
+        checkpoint_name("a-1_b").unwrap();
+    }
+
+    #[test]
+    fn summaries_drop_menus_and_trim_unicode_without_splitting_ids() {
+        assert!(control(&json!({"id":"menu_main","name":"ignored"})).is_none());
+        let long = "雪".repeat(151);
+        let result = control(&json!({"id":long,"label":long,"raw":{"value":long}})).unwrap();
+        assert_eq!(result["id"], long);
+        assert_eq!(result["label"], "雪".repeat(140));
+        assert_eq!(result["value"], "雪".repeat(140));
+    }
+}

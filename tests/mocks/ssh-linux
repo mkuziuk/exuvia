@@ -109,11 +109,12 @@ elif [[ "$joined" == *'/etc/os-release'* ]]; then
     [[ ${MOCK_LINUX_FAIL_INPUT:-0} != 1 ]] || exit 17
     [[ ${MOCK_LINUX_FAIL_OS_RELEASE:-0} != 1 ]] || exit 18
   fi
+  [[ "$joined" != *'/usr/bin/uname'* ]] || print -r -- "${MOCK_LINUX_ARCHITECTURE:-aarch64}"
   print -r -- $'NAME="Ubuntu"\nVERSION_ID="24.04"\nID=ubuntu'
 elif [[ "$joined" == *'/usr/bin/uname'*'-r'* ]]; then
   print -r -- '6.8.0-maclab'
 elif [[ "$joined" == *'/usr/bin/uname'*'-m'* ]]; then
-  print -r -- aarch64
+  print -r -- "${MOCK_LINUX_ARCHITECTURE:-aarch64}"
 elif [[ "$joined" == *'/usr/bin/dpkg-query'* ]]; then
   print -r -- 'gdm3=46.2'
 elif [[ "$joined" == *'dpkg --print-architecture'* ]]; then

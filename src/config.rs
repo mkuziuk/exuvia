@@ -1,0 +1,210 @@
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+};
+
+use serde::Deserialize;
+
+use crate::{Backend, Error, Platform, Result, Target, checked_path, read_json, safe_relative};
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub home: PathBuf,
+    pub state: PathBuf,
+    pub state_input: PathBuf,
+    pub results: PathBuf,
+    pub ssh_user: String,
+    pub ssh_key: PathBuf,
+    pub known_hosts: PathBuf,
+    pub ssh_bin: String,
+    pub scp_bin: String,
+    pub launchctl: String,
+    pub security: String,
+    pub peekaboo: String,
+    pub bridge: String,
+    pub vm_timeout: u64,
+    pub ssh_timeout: u64,
+    pub session_timeout: u64,
+    pub bridge_timeout: u64,
+    pub ui_timeout: u64,
+}
+
+pub fn env_or(name: &str, fallback: &str) -> String {
+    env::var(name)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+fn path_or(name: &str, fallback: PathBuf) -> PathBuf {
+    env::var_os(name)
+        .filter(|s| !s.is_empty())
+        .map_or(fallback, PathBuf::from)
+}
+
+fn timeout(name: &str, default: u64) -> Result<u64> {
+    env_or(name, &default.to_string())
+        .parse()
+        .ok()
+        .filter(|s| {
+            *s > 0
+                && std::time::Instant::now()
+                    .checked_add(std::time::Duration::from_secs(*s))
+                    .is_some()
+        })
+        .ok_or_else(|| Error::usage(format!("{name} must be a positive number of seconds")))
+}
+
+pub fn checkout() -> Result<PathBuf> {
+    if let Some(home) = env::var_os("MACLAB_HOME").filter(|p| !p.is_empty()) {
+        return Ok(fs::canonicalize(home)?);
+    }
+    let exe = env::current_exe()?;
+    exe.ancestors()
+        .skip(1)
+        .find(|p| p.join("bin/exuvia").is_file() && p.join("config/pins.zsh").is_file())
+        .map(Path::to_owned)
+        .ok_or_else(|| Error::blocked("cannot locate the Exuvia checkout. Set MACLAB_HOME"))
+}
+
+/// The checkout launcher and template tools share this selection. Resolve it
+/// here as well when the compiled binary is invoked directly.
+pub fn state_dir(home: &Path) -> Result<PathBuf> {
+    if let Some(path) = env::var_os("MACLAB_STATE_DIR").filter(|p| !p.is_empty()) {
+        return Ok(path.into());
+    }
+    let file = home.join("config/state-dir.local");
+    match file.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(home.join(".state")),
+        Ok(m) if m.is_file() => {}
+        _ => {
+            return Err(Error::blocked(
+                "config/state-dir.local must be a readable regular file",
+            ));
+        }
+    }
+    let text = fs::read_to_string(&file)?;
+    let path = PathBuf::from(text.trim_end_matches('\n'));
+    if !path.is_absolute()
+        || path.parent().is_none()
+        || !path.is_dir()
+        || path.canonicalize()?.as_os_str() != path.as_os_str()
+    {
+        return Err(Error::blocked(
+            "config/state-dir.local must name an existing absolute, non-symlink state directory",
+        ));
+    }
+    checked_path(&path)?;
+    Ok(path)
+}
+
+impl Config {
+    pub fn ssh_public_key(&self) -> PathBuf {
+        let mut path = self.ssh_key.as_os_str().to_os_string();
+        path.push(".pub");
+        path.into()
+    }
+
+    pub fn require_keys(&self) -> Result<()> {
+        if !self.ssh_key.is_file() || !self.ssh_public_key().is_file() {
+            return Err(Error::blocked(
+                "dedicated SSH key is missing; run bin/bootstrap-host",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn load(home: PathBuf, state_input: PathBuf) -> Result<Self> {
+        let state = match state_input.canonicalize() {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => std::path::absolute(&state_input)?,
+            Err(e) => return Err(e.into()),
+        };
+        checked_path(&state)?;
+        let config_dir = path_or(
+            "MACLAB_CONFIG_DIR",
+            PathBuf::from(env::var_os("HOME").ok_or_else(|| Error::blocked("HOME is unset"))?)
+                .join(".config/maclab"),
+        );
+        let ssh_user = env_or("MACLAB_SSH_USER", "admin");
+        Ok(Self {
+            state,
+            state_input,
+            results: path_or("MACLAB_RESULTS_DIR", home.join("results")),
+            ssh_bin: env_or("MACLAB_SSH_BIN", "/usr/bin/ssh"),
+            scp_bin: env_or("MACLAB_SCP_BIN", "/usr/bin/scp"),
+            launchctl: env_or("MACLAB_LAUNCHCTL_BIN", "/bin/launchctl"),
+            security: env_or("MACLAB_SECURITY_BIN", "/usr/bin/security"),
+            ssh_key: path_or("MACLAB_SSH_KEY", config_dir.join("id_ed25519")),
+            known_hosts: path_or("MACLAB_KNOWN_HOSTS", config_dir.join("known_hosts")),
+            peekaboo: env_or("MACLAB_REMOTE_PEEKABOO", "/usr/local/bin/peekaboo"),
+            bridge: env_or(
+                "MACLAB_REMOTE_BRIDGE",
+                &format!("/Users/{ssh_user}/Library/Application Support/Peekaboo/bridge.sock"),
+            ),
+            vm_timeout: timeout("MACLAB_VM_TIMEOUT_SECONDS", 300)?,
+            ssh_timeout: timeout("MACLAB_SSH_TIMEOUT_SECONDS", 300)?,
+            session_timeout: timeout("MACLAB_SESSION_TIMEOUT_SECONDS", 180)?,
+            bridge_timeout: timeout("MACLAB_BRIDGE_TIMEOUT_SECONDS", 60)?,
+            ui_timeout: timeout("MACLAB_UI_TIMEOUT_SECONDS", 15)?,
+            ssh_user,
+            home,
+        })
+    }
+
+    /// Check the *original* path as well as the resolved path. The stable
+    /// system spellings /tmp and /var on macOS point into /private.
+    pub fn validate_state_root(&self) -> Result<()> {
+        let raw = &self.state_input;
+        if !raw.is_absolute() || raw.parent().is_none() {
+            return Err(Error::blocked(
+                "expected an absolute, non-root Windows state directory",
+            ));
+        }
+        let base = ["/tmp", "/var"]
+            .into_iter()
+            .map(Path::new)
+            .find(|p| cfg!(target_os = "macos") && raw.starts_with(p) && raw != p)
+            .unwrap_or(Path::new("/"));
+        let relative = checked_path(raw.strip_prefix(base).expect("absolute state path"))?;
+        safe_relative(base, relative).map_err(|_| Error::blocked("unsafe Windows state root"))?;
+        Ok(())
+    }
+
+    /// Only creation needs a writable results root. In-flight runs use their
+    /// persisted directories even if this checkout's defaults have changed.
+    pub fn prepare(&mut self) -> Result<()> {
+        let runs = safe_relative(&self.state, "runs")?;
+        fs::create_dir_all(runs)?;
+        self.state = self.state.canonicalize()?;
+        fs::create_dir_all(&self.results)?;
+        self.results = self.results.canonicalize()?;
+        checked_path(&self.results)?;
+        Ok(())
+    }
+
+    pub fn target(&self, platform: Platform) -> Result<Target> {
+        #[derive(Deserialize)]
+        struct Entry {
+            host: String,
+            hypervisor: Backend,
+            architecture: String,
+        }
+        let file = path_or("MACLAB_TARGETS_FILE", self.home.join("config/targets.json"));
+        let invalid = || {
+            Error::blocked(format!(
+                "missing or invalid {platform} execution target in {}",
+                file.display()
+            ))
+        };
+        let mut map = read_json(&file)?;
+        let entry: Entry =
+            serde_json::from_value(map.get_mut(platform.as_str()).ok_or_else(invalid)?.take())
+                .map_err(|_| invalid())?;
+        let target = Target::validated(platform, entry.hypervisor, entry.host)?;
+        if entry.architecture != target.architecture {
+            return Err(invalid());
+        }
+        Ok(target)
+    }
+}

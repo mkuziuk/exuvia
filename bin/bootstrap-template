@@ -158,13 +158,6 @@ key_ssh() {
   /usr/bin/ssh "${options[@]}" "admin@$ip" "$quoted"
 }
 
-key_scp_to() {
-  local ip=$1 local_path=$2 remote_path=$3
-  local -a options
-  options=("${(@f)$(key_options)}")
-  /usr/bin/scp "${options[@]}" -- "$local_path" "admin@$ip:$remote_path"
-}
-
 password_options() {
   printf '%s\n' -o PreferredAuthentications=password -o PubkeyAuthentication=no \
     -o NumberOfPasswordPrompts=1 -o ConnectTimeout=8 \

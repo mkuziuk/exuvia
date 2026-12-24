@@ -34,17 +34,91 @@ prepare_mock_windows_vm() {
   print -r -- "run:$id" > "$state/active/windows/owner"
 }
 
+# The VMX path and executable must both match, including spaces in either.
+# A failed ps cannot be mistaken for an empty inventory by a shell caller.
+(
+  source "$MACLAB_HOME/libexec/windows-fusion.zsh"
+  MACLAB_FUSION_APP='/Volumes/External SSD/VMware Fusion.app'
+  vmx='/test #1/clone.vmx'
+  executable="$MACLAB_FUSION_APP/Contents/Library/vmware-vmx"
+  function /bin/ps {
+    print -r -- "  101 $executable -s option $vmx"
+    print -r -- "  102 /Applications/VMware Fusion.app/Contents/Library/vmware-vmx $vmx"
+    print -r -- "  103 /bin/zsh -c $executable $vmx"
+    print -r -- "  104 $executable $vmx.old"
+    print -r -- "  105 $executable /other/clone.vmx"
+  }
+  [[ $(windows_fusion_vmx_processes "$vmx") == $'101\n102' ]]
+  unsetopt pipefail
+  function /bin/ps { return 1; }
+  expect_exit 1 windows_fusion_vmx_processes "$vmx"
+)
+
+# Keep signals and time entirely inside this subshell. A stopped process
+# that survives TERM may receive KILL only after the same proof is repeated.
+(
+  source "$MACLAB_HOME/libexec/windows-fusion.zsh"
+  windows_fusion_vmcli() { print -r -- "$fake_power"; }
+  windows_fusion_app_running() { [[ "$service" == running ]]; }
+  windows_fusion_vmx_processes() { print -r -- "$fake_pid"; }
+  function /bin/kill {
+    print -r -- "$*" >> "$temp/signals"
+    [[ $1 != -KILL ]] || fake_pid=""
+  }
+  function /bin/sleep {
+    (( SECONDS += $1 ))
+    case "$change" in
+      pid) fake_pid=90000002 ;;
+      power) fake_power='PowerState: on' ;;
+      ambiguous) fake_power=$'PowerState: off\nPowerState: unknown' ;;
+      closed) service=closed ;;
+    esac
+  }
+  for change in pid power ambiguous closed unchanged; do
+    fake_pid=90000001
+    fake_power='PowerState: off'
+    service=running
+    : > "$temp/signals"
+    if [[ $change == unchanged ]]; then
+      windows_fusion_clear_stopped_process /mock.vmx 1
+      [[ $(<"$temp/signals") == $'-TERM 90000001\n-KILL 90000001' ]]
+    else
+      expect_exit 2 windows_fusion_clear_stopped_process /mock.vmx 1
+      [[ $(<"$temp/signals") == '-TERM 90000001' ]]
+    fi
+  done
+)
+
+# Lease statements can wrap lines. A contradictory second field must not
+# validate a stale or unrelated lease just because the first field matches.
+(
+  source "$MACLAB_HOME/libexec/windows-fusion.zsh"
+  MACLAB_VMWARE_NAT_LEASES="$temp/isolated.leases"
+  mac=00:50:56:aa:bb:cc
+  started=$(/bin/date -u +%s)
+  stamp=$(/bin/date -u '+%Y/%m/%d %H:%M:%S')
+  fields="starts 1 $stamp; ends never; hardware ethernet $mac;"
+  print -r -- "lease 192.0.2.20 { $fields binding state active; next binding state free; }" > "$MACLAB_VMWARE_NAT_LEASES"
+  [[ $(windows_fusion_lease_ip "$mac" "$started") == 192.0.2.20 ]]
+  for field in 'starts 1 1999/01/01 00:01:00;' 'ends 1 1999/01/01 00:01:00;' \
+      'hardware ethernet 01:23:45:67:89:ab;' $'binding\nstate backup;'; do
+    print -r -- "lease 192.0.2.20 { $fields $field }" > "$MACLAB_VMWARE_NAT_LEASES"
+    expect_exit 1 windows_fusion_lease_ip "$mac" "$started"
+  done
+)
+
 # Doctor consumes the verified golden-template manifest and resolves the exact
-# snapshot UID through vmcli. Encrypted VM operations receive the repository-
-# scoped Fusion password only on stdin; clone creation is fixed to full.
+# snapshot UID through vmcli. Only unencrypted full clones are supported.
 doctor_id=windows-doctor
 new_run_for windows "$doctor_id" >/dev/null
-# With no configured vmcli and no discoverable Fusion installation, Windows
-# doctor fails closed instead of silently selecting another hypervisor.
-if [[ ! -x '/Applications/VMware Fusion.app/Contents/Library/vmcli' ]] \
-  && ! command -v vmcli >/dev/null 2>&1; then
-  expect_exit 2 env -u MACLAB_VMCLI_BIN "$MACLAB_HOME/bin/exuvia" doctor --run-id "$doctor_id" --host-only
-fi
+# A partial or broken override must never fall back to a real installation.
+expect_exit 2 env -u MACLAB_VMCLI_BIN "$MACLAB_HOME/bin/exuvia" doctor --run-id "$doctor_id" --host-only
+expect_exit 2 env -u MACLAB_VMRUN_BIN "$MACLAB_HOME/bin/exuvia" doctor --run-id "$doctor_id" --host-only
+expect_exit 2 env MACLAB_VMCLI_BIN="$temp/missing" "$MACLAB_HOME/bin/exuvia" doctor --run-id "$doctor_id" --host-only
+ln -s "${MACLAB_WINDOWS_TEMPLATE_VMX:h}" "$temp/template-link"
+expect_exit 2 env MACLAB_WINDOWS_TEMPLATE_VMX="${temp:A}/template-link/${MACLAB_WINDOWS_TEMPLATE_VMX:t}" \
+  "$MACLAB_HOME/bin/exuvia" doctor --run-id "$doctor_id"
+[[ ! -s "$mock_root/vmcli-commands" && ! -s "$mock_root/vmrun-commands" ]]
 doctor=$(exuvia doctor --run-id "$doctor_id")
 [[ "$doctor" == *'HYPERVISOR=VMware Fusion'* ]]
 [[ "$doctor" == *'WINAPP_VERSION=0.5.0'* ]]
@@ -92,15 +166,64 @@ expect_exit 2 exuvia doctor --run-id "$doctor_id"
 # aliases are unaffected and still checked by `exuvia secret`.
 env MOCK_SECURITY_FAIL=1 "$MACLAB_HOME/bin/exuvia" doctor --run-id "$doctor_id" >/dev/null
 
+# A destination collision never conveys ownership, even on repeated explicit
+# cleanup. A refused start must not become a cleanup_failed clone on retry.
+conflict_id=windows-existing-destination
+new_run_for windows "$conflict_id" >/dev/null
+conflict_vmx=$(jq -er .vmx_path "$(state_path "$conflict_id")")
+mkdir -p "${conflict_vmx:h}"
+print -r -- keep > "$conflict_vmx"
+: > "$mock_root/vmcli-commands"
+expect_exit 2 exuvia up --run-id "$conflict_id"
+expect_exit 2 exuvia cleanup --run-id "$conflict_id"
+expect_exit 2 exuvia cleanup --run-id "$conflict_id"
+[[ $(<"$conflict_vmx") == keep && ! -e "$state/active/windows" ]]
+jq -e '.status == "created"' "$(state_path "$conflict_id")" >/dev/null
+expect_exit 1 /usr/bin/grep -Fq -- "$conflict_vmx" "$mock_root/vmcli-commands"
+
+# Before a VMX exists, only a verified empty reservation can be removed.
+partial_id=windows-reserved-partial
+new_run_for windows "$partial_id" >/dev/null
+partial_dir=$(jq -er .vm_dir "$(state_path "$partial_id")")
+expect_exit 2 env MOCK_VMCLI_FAIL_PARTIAL=1 "$MACLAB_HOME/bin/exuvia" up --run-id "$partial_id"
+expect_exit 2 exuvia cleanup --run-id "$partial_id"
+[[ $(<"$partial_dir/unknown-file") == keep && $(<"$state/active/windows/owner") == "run:$partial_id" ]]
+mv "$partial_dir/unknown-file" "$temp/unknown-file"
+exuvia cleanup --run-id "$partial_id" >/dev/null
+[[ ! -e "$partial_dir" && ! -e "$state/active/windows" ]]
+
+# Interrupt a powered clone while it waits for DHCP. The controller must
+# finish its own cleanup before it reports termination to the caller.
+interrupted_id=windows-interrupted
+new_run_for windows "$interrupted_id" >/dev/null
+interrupted_vmx=$(jq -er .vmx_path "$(state_path "$interrupted_id")")
+MOCK_WINDOWS_FAIL_IP=1 MACLAB_VM_TIMEOUT_SECONDS=30 \
+  "$MACLAB_HOME/bin/exuvia" up --run-id "$interrupted_id" > "$temp/interrupted.log" 2>&1 &
+controller=$!
+for attempt in {1..250}; do
+  [[ $(<"$mock_root/vmcli-powered") == "$interrupted_vmx" ]] && break
+  /bin/sleep 0.02
+done
+observed_powered=$(<"$mock_root/vmcli-powered")
+kill -TERM "$controller"
+rc=0
+wait "$controller" || rc=$?
+[[ $observed_powered == "$interrupted_vmx" && $rc == 143 ]]
+[[ ! -e "${interrupted_vmx:h}" && ! -e "$state/active/windows" ]]
+jq -e '.status == "deleted"' "$(state_path "$interrupted_id")" >/dev/null
+
 # Failed starts must remove their partial run-owned clone, mark the run
 # deleted, and release only the Windows platform lock.
 typeset -A faults
 faults=(
   MOCK_VMCLI_FAIL_CLONE clone
+  MOCK_VMCLI_FAIL_BEFORE_CLONE clone
   MOCK_VMCLI_FAIL_START start
   MOCK_WINDOWS_FAIL_IP IP
   MOCK_WINDOWS_AMBIGUOUS_IP IP
   MOCK_WINDOWS_INACTIVE_LEASE IP
+  MOCK_WINDOWS_DUPLICATE_LEASE_STATE IP
+  MOCK_WINDOWS_FUTURE_LEASE IP
   MOCK_WINDOWS_TEMPLATE_IDENTITY_REUSED IP
   MOCK_WINDOWS_SSH_FAIL OpenSSH
   MOCK_WINDOWS_FAIL_BRIDGE InteractiveToken
@@ -110,6 +233,7 @@ faults=(
   MOCK_WINDOWS_FAIL_SYSTEM readiness
   MOCK_WINDOWS_UNSUPPORTED_GUEST_ARCH ARM64
   MOCK_WINDOWS_DROP_TYPED_TEXT per-clone
+  MOCK_WINDOWS_FAIL_VARIANCE per-clone
   MOCK_READINESS_BAD_PID per-clone
   MOCK_READINESS_BAD_VALUE per-clone
   MOCK_READINESS_LAUNCH_FAIL per-clone
@@ -121,11 +245,14 @@ for fault expected in ${(kv)faults}; do
   id="windows-fault-${fault:l}"
   new_run_for windows "$id" >/dev/null
   : > "$mock_root/windows-bridge-requests"
+  : > "$mock_root/ssh-windows-commands"
   expect_exit 2 env MACLAB_SESSION_TIMEOUT_SECONDS=1 "$fault=1" "$MACLAB_HOME/bin/exuvia" up --run-id "$id"
   file=$(state_path "$id")
   [[ $(/usr/bin/jq -r .status "$file") == deleted ]]
   [[ $(/usr/bin/jq -r .blocked_reason "$file") == *"$expected"* ]]
-  if [[ "$expected" == helpers ]]; then
+  if [[ "$expected" == IP ]]; then
+    [[ ! -s "$mock_root/ssh-windows-commands" ]]
+  elif [[ "$expected" == helpers ]]; then
     [[ ! -s "$mock_root/windows-bridge-requests" && ! -e "$(result_for "$id")/windows-helpers-ready.json" ]]
     /usr/bin/jq -e '.windows_runtime_helpers == null' "$file" >/dev/null
   elif [[ "$fault" == MOCK_WINDOWS_FAIL_BRIDGE ]]; then
@@ -222,6 +349,10 @@ done
 expect_exit 1 /usr/bin/grep -Eq 'C:/ProgramData/maclab/[A-Za-z-]+\.ps1' "$mock_root/scp-commands"
 ready_file=$(state_path "$ready_id")
 ready_result=$(result_for "$ready_id")
+assert_file_contains "$mock_root/scp-commands" "$MACLAB_HOME/libexec/guest/windows/prove-image.ps1"
+proof_script="C:\\ProgramData\\maclab\\runs\\$ready_id\\prove-image.ps1"
+[[ $(<"$mock_root/windows-argv-lines") == *$'\n-File\n'"$proof_script"$'\n'* ]]
+[[ -f "$ready_result/windows-pixel-variance.stderr.log" ]]
 /usr/bin/jq -e '
   .status == "running" and .clone_type == "full" and .architecture == "arm64"
   and .guest_session == "interactive-console" and .ui_driver_version == "0.5.0"
@@ -266,11 +397,34 @@ assert_file_contains "$mock_root/vmrun-commands" \
   '-T fusion list'
 assert_file_contains "$mock_root/vmcli-commands" \
   "$MACLAB_WINDOWS_TEMPLATE_VMX Snapshot Clone 42 $ready_vmx $ready_vm"
+assert_file_contains "$mock_root/vmcli-commands" "$ready_vmx Power Start --soft"
 expect_exit 1 /usr/bin/grep -Eq -- '(^| )(-l|--linked)( |$)' "$mock_root/vmcli-commands"
+expect_exit 1 /usr/bin/grep -Eq -- '(^| )-(vp|gu|gp)( |$)' "$mock_root/vmcli-commands"
 expect_exit 1 /usr/bin/grep -Fq -- 'available-secret' "$mock_root/vmcli-commands"
 expect_exit 1 /usr/bin/grep -Eqv -- '^-T fusion list$' "$mock_root/vmrun-commands"
+[[ ! -e "$mock_root/security-args" ]]
 [[ $(<"$state/active/windows/owner") == "run:$ready_id" ]]
+
+# Replacing the clone directory with a same-named one does not transfer
+# ownership. Refuse even a power query until the original is restored.
+directory_id=$(jq -ce .fusion_directory "$ready_file")
+update_state "$ready_id" 'del(.fusion_directory)'
+expect_exit 2 exuvia down --run-id "$ready_id"
+update_state "$ready_id" ".fusion_directory = $directory_id"
+mv "${ready_vmx:h}" "$temp/held-vm"
+mkdir "${ready_vmx:h}"
+print -r -- replacement > "$ready_vmx"
+expect_exit 2 exuvia down --run-id "$ready_id"
+expect_exit 1 /usr/bin/grep -Fq -- "$ready_vmx Power query" "$mock_root/vmcli-commands"
+[[ $(<"$ready_vmx") == replacement && $(<"$state/active/windows/owner") == "run:$ready_id" ]]
+mv "${ready_vmx:h}" "$temp/refused-vm"
+mv "$temp/held-vm" "${ready_vmx:h}"
+
+# A bad diagnostics destination cannot redirect output or strand a guest.
+print -r -- unchanged > "$temp/foreign-log"
+ln -s "$temp/foreign-log" "$ready_result/cleanup.log"
 exuvia down --run-id "$ready_id" >/dev/null
+[[ $(<"$temp/foreign-log") == unchanged ]]
 [[ $(/usr/bin/jq -r .status "$ready_file") == deleted ]]
 [[ ! -e "${ready_vmx:h}" && ! -e "$state/active/windows" ]]
 assert_file_contains "$mock_root/vmcli-commands" \
@@ -414,6 +568,15 @@ exuvia secret clear --run-id "$install_id" --app MaclabFixture \
   --snapshot evidence/login-form.json --element-id PasswordInput >/dev/null
 [[ $(/usr/bin/jq -r .secret_cleanup "$(state_path "$install_id")") == safe ]]
 
+# A successful bridge response for the wrong action cannot prove entry.
+# The controller must clear the same field on that uncertain result.
+: > "$mock_root/windows-secret-clear-argv"
+MOCK_WINDOWS_WRONG_SECRET_ACK=1 expect_exit 2 exuvia secret type \
+  --run-id "$install_id" --name fixture.password --app MaclabFixture \
+  --snapshot evidence/login-form.json --element-id PasswordInput
+[[ -s "$mock_root/windows-secret-clear-argv" ]]
+jq -e '.secret_bearing and .secret_cleanup == "safe"' "$(state_path "$install_id")" >/dev/null
+
 : > "$mock_root/ssh-windows-commands"
 exuvia collect --run-id "$install_id" --app MaclabFixture >/dev/null
 [[ -f "$secret_result/logs/sensitive-evidence-skipped.txt" ]]
@@ -507,10 +670,11 @@ expect_exit 1 /usr/bin/grep -Fq 'keychain_secret_stream' "$MACLAB_HOME/libexec/w
 expect_exit 1 /usr/bin/grep -Fq 'MACLAB_WINDOWS_FUSION_PASSWORD_ALIAS' "$MACLAB_HOME/config/pins.zsh"
 expect_exit 1 /usr/bin/grep -R -Fq -- 'available-secret' "$temp"
 expect_exit 1 /usr/bin/grep -R -Fq -- "$sentinel" "$temp"
+[[ ! -e "$mock_root/vmrun-forbidden" ]]
 
 # Fusion is gated on a floor plus a capability probe, never an exact build.
 expect_exit 1 /usr/bin/grep -Fq 'MACLAB_FUSION_BUILD' "$MACLAB_HOME/bin/bootstrap-host"
-expect_exit 1 /usr/bin/grep -Fq 'MACLAB_FUSION_BUILD' "$MACLAB_HOME/libexec/platform/windows.zsh"
+expect_exit 1 /usr/bin/grep -Fq 'MACLAB_FUSION_BUILD' "$MACLAB_HOME/src/fusion.rs"
 assert_file_contains "$MACLAB_HOME/config/pins.zsh" 'MACLAB_FUSION_MIN_BUNDLE_VERSION'
 assert_file_contains "$MACLAB_HOME/libexec/windows-fusion.zsh" 'windows_fusion_capabilities'
 

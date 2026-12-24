@@ -91,7 +91,7 @@ expect_exit 64 exuvia template prepare --platform windows --fresh-staging
 (
   typeset -g MACLAB_SELECTED_LINUX_X64=true MACLAB_JQ_BIN=/usr/bin/jq
   tart_bin() { print -r -- "$MACLAB_TART_BIN"; }
-  source "$MACLAB_HOME/libexec/platform/linux.zsh"
+  source "$MACLAB_HOME/libexec/template/linux/bootstrap-template.zsh"
   stage=$LINUX_TEMPLATE_STAGING_NAME
   print -r -- "$stage" >> "$mock_root/vms"
   linux_template_claim_lock

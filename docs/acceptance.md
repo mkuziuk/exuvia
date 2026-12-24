@@ -4,17 +4,17 @@ For the first live run on a new Mac, follow the [installation guide](install.md)
 
 ## Host checks
 
-On an Apple Silicon Mac running macOS 26, make sure Git, Python 3.9 or newer, `/usr/bin/jq`, FFmpeg with `libx264` and `ffprobe` are available. Run the suite from the repository root.
+On an Apple Silicon Mac running macOS 26, make sure Git, Rust 1.89 or newer with Cargo, Python 3.9 or newer, `/usr/bin/jq`, FFmpeg with `libx264` and `ffprobe` are available. Run the suite from the repository root.
 
 ```sh
 zsh tests/run-host-tests.zsh
 ```
 
-This suite uses temporary directories, a Codex stub and simulated guests. It checks run ownership, platform selection, installation, UI targeting, recording, credential handling, diagnostic collection, reporting and teardown. It exercises failure paths such as conflicting clone destinations, ambiguous windows and missing proof of deletion. It runs without a VM, template, Keychain login or Codex account.
+The runner builds the Rust controller and runs its unit tests. The host suites use temporary directories, a Codex stub and simulated guests. They check run ownership, platform selection, installation, UI targeting, recording, credential handling, diagnostic collection, reporting and teardown. They exercise failure paths such as conflicting clone destinations, ambiguous windows and missing proof of deletion. They run without a VM, template, Keychain login or Codex account.
 
 ## Live results
 
-On December 24, 2026, separate executors ran the following checks one at a time on a single Apple Silicon Mac. Each used a fresh guest and verified deletion. Ready, launched and deleted times start at run creation. The recording column gives the length of the silent guest video.
+These live results were collected with the previous shell controller. On December 24, 2026, separate executors ran the following checks one at a time on a single Apple Silicon Mac. Each used a fresh guest and verified deletion. Ready, launched and deleted times start at run creation. The recording column gives the length of the silent guest video.
 
 | Guest | Application | Ready | Launched | Deleted | Recording | Result |
 | --- | --- | ---: | ---: | ---: | ---: | --- |

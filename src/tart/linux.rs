@@ -1,0 +1,432 @@
+//! Ubuntu desktop checks and post-launch evidence, shared by Tart and KVM.
+
+use serde_json::{Value, json};
+
+use super::{Deadline, poll};
+use crate::{
+    Error, Outcome, Result, Run, atomic_write, env_or, pins, safe_relative, timeline, workflow,
+    write_json,
+};
+
+const ID: &[&str] = &["/usr/bin/id", "-u", "admin"];
+
+pub fn linux_ui() -> String {
+    env_or("MACLAB_LINUX_UI", "/usr/local/bin/maclab-linux-ui")
+}
+
+fn checked_uid(value: Option<u64>) -> Result<u64> {
+    value
+        .filter(|u| (1..=999_999).contains(u))
+        .ok_or_else(|| Error::blocked("could not resolve Linux desktop user"))
+}
+
+fn desktop_uid(run: &Run) -> Result<u64> {
+    let (status, raw) = Deadline::new(run.config.session_timeout).probe(run, ID)?;
+    checked_uid(raw.parse().ok().filter(|_| status == 0))
+}
+
+fn session_env(uid: u64) -> Vec<String> {
+    vec![
+        "/usr/bin/env".into(),
+        "DISPLAY=:0".into(),
+        "XAUTHORITY=/home/admin/.Xauthority".into(),
+        "XDG_SESSION_TYPE=x11".into(),
+        format!("XDG_RUNTIME_DIR=/run/user/{uid}"),
+        format!("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus"),
+    ]
+}
+
+pub fn linux_env(run: &Run) -> Result<Vec<String>> {
+    let uid = match run.state()?.get("desktop_uid") {
+        Some(id) => checked_uid(id.as_u64())?,
+        None => desktop_uid(run)?,
+    };
+    Ok(session_env(uid))
+}
+
+fn with_env<'a>(env: &'a [String], args: &[&'a str]) -> Vec<&'a str> {
+    env.iter()
+        .map(String::as_str)
+        .chain(args.iter().copied())
+        .collect()
+}
+
+fn admin_session(listing: &str, uid: u64) -> Option<&str> {
+    let mut matched = listing.lines().filter_map(|line| {
+        let mut fields = line.split_whitespace();
+        let id = fields.next()?;
+        let user = fields.next()?;
+        (fields.next()? == "admin" && fields.next()? == "seat0").then_some((id, user))
+    });
+    let (id, user) = matched.next()?;
+    (matched.next().is_none()
+        && user.parse::<u64>().ok()? == uid
+        && id.bytes().all(|c| c.is_ascii_alphanumeric()))
+    .then_some(id)
+}
+
+fn session_valid(properties: &str) -> bool {
+    const REQUIRED: [&str; 6] = [
+        "Name=admin",
+        "Seat=seat0",
+        "Active=yes",
+        "Remote=no",
+        "State=active",
+        "Type=x11",
+    ];
+    let lines: Vec<_> = properties.lines().collect();
+    lines.len() == REQUIRED.len() && REQUIRED.iter().all(|field| lines.contains(field))
+}
+
+fn session(run: &Run, uid: u64) -> Result<()> {
+    let seconds = run.config.session_timeout;
+    let mut probe = String::new();
+    let mut properties = String::new();
+    let ready = poll(seconds, |deadline| {
+        let (code, output) = deadline.probe(run, &["/bin/sh", "-c",
+            "/usr/bin/systemctl is-active gdm3 && /usr/bin/loginctl list-sessions --no-legend --no-pager"])?;
+        probe = output;
+        properties.clear();
+        let Some(listing) = probe.strip_prefix("active\n").filter(|_| code == 0) else {
+            return Ok(false);
+        };
+        let Some(id) = admin_session(listing, uid) else {
+            return Ok(false);
+        };
+        let (code, output) = deadline.probe(
+            run,
+            &[
+                "/usr/bin/loginctl",
+                "show-session",
+                id,
+                "--property=Name",
+                "--property=Seat",
+                "--property=Active",
+                "--property=Remote",
+                "--property=State",
+                "--property=Type",
+            ],
+        )?;
+        properties = output;
+        Ok(code == 0 && session_valid(&properties))
+    })?;
+
+    let (gdm, listing) = probe.split_once('\n').unwrap_or((&probe, ""));
+    let id = admin_session(listing, uid);
+    if !ready {
+        let note = format!(
+            "waited {seconds}s for the admin seat0 X11 session\nsystemctl is-active gdm3: {}\nloginctl list-sessions:\n{}\nloginctl show-session {}:\n{}\n",
+            or_none(gdm),
+            or_none(listing),
+            id.unwrap_or("<none matched admin/seat0>"),
+            if properties.is_empty() {
+                "<not queried>"
+            } else {
+                &properties
+            }
+        );
+        atomic_write(
+            &run.result.join("linux-session-blocked.txt"),
+            note.as_bytes(),
+        )?;
+        return Err(Error::blocked(if gdm == "active" {
+            "the local admin X11 session was not active on seat0"
+        } else {
+            "GDM did not become active"
+        }));
+    }
+    write_json(
+        &run.result.join("linux-session-ready.json"),
+        &json!({
+            "session_id":id, "user":"admin", "uid":uid, "seat":"seat0",
+            "active":true, "remote":false, "state":"active", "type":"x11"
+        }),
+    )?;
+    run.update(json!({"desktop_uid":uid}))
+}
+
+fn or_none(text: &str) -> &str {
+    if text.is_empty() { "<no answer>" } else { text }
+}
+
+fn healthy(raw: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    let data = &value["data"];
+    value["success"] == true
+        && data["session_type"] == "x11"
+        && data["display"] == ":0"
+        && data["atspi"] == true
+        && data["capture"] == true
+        && data["input"] == true
+        && data["resolution"] == pins::LINUX_DISPLAY
+}
+
+fn stack(run: &Run, env: &[String]) -> Result<()> {
+    let ui = linux_ui();
+    // Keep the command outside the shell source. Its path may contain spaces.
+    let argv = with_env(
+        env,
+        &[
+            "/bin/sh",
+            "-c",
+            r#"/usr/bin/test -S "$XDG_RUNTIME_DIR/bus" || exit 13; /usr/bin/xdpyinfo >/dev/null || exit 14; "$@" || exit 15"#,
+            "sh",
+            &ui,
+            "health",
+            "--json",
+        ],
+    );
+    let seconds = run.config.session_timeout;
+    let mut health = String::new();
+    let mut stage = 13;
+    let ready = poll(seconds, |deadline| {
+        let (status, response) = deadline.probe(run, &argv)?;
+        match status {
+            0 | 15 => {
+                health = response;
+                stage = 15;
+                Ok(status == 0 && healthy(&health))
+            }
+            _ => {
+                // Transport errors leave even the first check unproved.
+                stage = if status == 14 { 14 } else { 13 };
+                Ok(false)
+            }
+        }
+    })?;
+    if !health.is_empty() {
+        atomic_write(&run.result.join("linux-ui-ready.json"), health.as_bytes())?;
+    }
+    if !ready {
+        let note = format!(
+            "waited {seconds}s for the session bus, X display and AT-SPI stack\nlast failing stage: {stage} (13=D-Bus, 14=X11, 15=AT-SPI UI health)\nlast UI health answer:\n{}\n",
+            or_none(&health)
+        );
+        atomic_write(&run.result.join("linux-stack-blocked.txt"), note.as_bytes())?;
+        return Err(Error::blocked(match stage {
+            13 => "the admin D-Bus session bus was unavailable",
+            14 => "the X11 display could not be queried",
+            _ => "AT-SPI UI health did not pass",
+        }));
+    }
+    Ok(())
+}
+
+fn capture_proof(stats: &str) -> Option<Value> {
+    let mut fields = stats.split_ascii_whitespace();
+    let resolution = fields.next()?;
+    let colors: u64 = fields.next()?.parse().ok()?;
+    let variance: f64 = fields.next()?.parse().ok()?;
+    if resolution != pins::LINUX_DISPLAY
+        || colors < 2
+        || !variance.is_finite()
+        || variance <= 0.000001
+        || fields.next().is_some()
+        || stats.contains(['\n', '\r'])
+    {
+        return None;
+    }
+    Some(
+        json!({"resolution":resolution,"colors":colors,"standard_deviation":variance,"nonblank":true}),
+    )
+}
+
+fn capture(run: &Run, env: &[String]) -> Result<()> {
+    let argv = with_env(
+        env,
+        &[
+            "/bin/sh",
+            "-c",
+            r#"/usr/bin/scrot --overwrite "$1" >/dev/null && /usr/bin/identify -format "$2" "$1""#,
+            "sh",
+            "/tmp/maclab-readiness.png",
+            "%wx%h %k %[fx:standard_deviation]",
+        ],
+    );
+    let seconds = run.config.session_timeout;
+    let mut stats = String::new();
+    if !poll(seconds, |deadline| {
+        let (code, output) = deadline.probe(run, &argv)?;
+        stats = output;
+        if code == 0
+            && let Some(proof) = capture_proof(&stats)
+        {
+            write_json(&run.result.join("linux-capture-ready.json"), &proof)?;
+            return Ok(true);
+        }
+        Ok(false)
+    })? {
+        let note = format!(
+            "waited {seconds}s for a nonblank {} capture\nlast identify output: {}\n",
+            pins::LINUX_DISPLAY,
+            or_none(&stats)
+        );
+        atomic_write(
+            &run.result.join("linux-capture-blocked.txt"),
+            note.as_bytes(),
+        )?;
+        return Err(Error::blocked(
+            "the nonblank fixed-resolution X11 capture gate did not pass",
+        ));
+    }
+    Ok(())
+}
+
+fn os_version(raw: &str) -> String {
+    // os-release is guest data. Never source it in a host shell.
+    let field = |key| {
+        raw.lines()
+            .find_map(|s| s.strip_prefix(key))
+            .map(|s| s.trim_matches('"'))
+    };
+    match (field("PRETTY_NAME="), field("NAME="), field("VERSION_ID=")) {
+        (Some(name), _, _) => name.into(),
+        (_, Some(name), Some(version)) => format!("{name} {version}"),
+        _ => "unknown".into(),
+    }
+}
+
+pub fn linux_readiness(run: &Run) -> Result<String> {
+    if run.linux_x64 {
+        let probe = Deadline::new(run.config.session_timeout)
+            .output(run, &["/usr/local/libexec/maclab/check-linux-x64"])?;
+        atomic_write(&run.result.join("linux-x64-ready.txt"), &probe.stdout)?;
+        atomic_write(&run.result.join("linux-x64.stderr.log"), &probe.stderr)?;
+        let token = probe.stdout.strip_suffix(b"\n").unwrap_or(&probe.stdout);
+        if !probe.status.success() || token != b"maclab-rosetta-x86_64" {
+            return Err(Error::blocked(
+                "Linux x64 runtime did not execute the translated loader",
+            ));
+        }
+    }
+    let uid = desktop_uid(run)?;
+    let env = session_env(uid);
+    session(run, uid)?;
+    stack(run, &env)?;
+    capture(run, &env)?;
+    let output = Deadline::new(run.config.session_timeout).output(
+        run,
+        &with_env(
+            &env,
+            &[
+                "/bin/sh",
+                "-c",
+                "/usr/bin/xdotool mousemove_relative --sync 0 0 >/dev/null 2>&1 || exit 17; /usr/bin/uname -m && /usr/bin/cat /etc/os-release || exit 18",
+            ],
+        ),
+    )?;
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let (architecture, release) = raw.split_once('\n').unwrap_or_default();
+    atomic_write(&run.result.join("guest-os-release.txt"), release.as_bytes())?;
+    if !output.status.success() {
+        return Err(Error::blocked(if output.status.code() == Some(17) {
+            "the X11 input gate did not pass"
+        } else {
+            "Linux guest readiness could not be established"
+        }));
+    }
+    let expected = run.target()?.architecture;
+    if architecture != expected {
+        return Err(Error::blocked(format!(
+            "Linux guest architecture was not {expected}"
+        )));
+    }
+    Ok(os_version(release))
+}
+
+pub fn blocked_evidence(run: &Run, index: u64) -> Result<()> {
+    if run.secret_bearing()? {
+        return Err(Error::blocked(
+            "post-launch evidence requires a non-secret run",
+        ));
+    }
+    let env = linux_env(run)?;
+    let remote = format!("/tmp/maclab-post-launch-blocked-{index}.png");
+    let screenshot = format!("evidence/post-launch-blocked-{index}.png");
+    let windows = format!("evidence/post-launch-blocked-{index}-windows.json");
+    let png = safe_relative(&run.result, &screenshot)?;
+    let list = safe_relative(&run.result, &windows)?;
+    let inspect = |args: &[&str]| {
+        Deadline::new(run.config.ui_timeout)
+            .output(run, &with_env(&env, args))
+            .ok()
+            .filter(|o| o.status.success())
+    };
+    let shot_ok = !png.try_exists()?
+        && inspect(&["/usr/bin/scrot", "--overwrite", &remote]).is_some()
+        && workflow::pull_png(run, &remote, &png).is_ok();
+    let list_ok = !list.try_exists()?
+        && inspect(&[&linux_ui(), "windows", "--json"])
+            .and_then(|output| serde_json::from_slice::<Value>(&output.stdout).ok())
+            .filter(|value| value["success"] == true && value["data"]["applications"].is_array())
+            .is_some_and(|value| write_json(&list, &value).is_ok());
+
+    let description = match (shot_ok, list_ok) {
+        (true, true) => {
+            "The UI command failed after launch. The harness retained a best-effort desktop screenshot and fresh AT-SPI/X11 window inventory."
+        }
+        (true, false) => {
+            "The UI command failed after launch. The harness retained a best-effort desktop screenshot, but window inventory failed."
+        }
+        (false, true) => {
+            "The UI command failed after launch. The harness retained a fresh AT-SPI/X11 window inventory, but screenshot capture failed."
+        }
+        (false, false) => {
+            "The UI command failed after launch, and both best-effort screenshot and window-inventory capture also failed."
+        }
+    };
+    timeline::add(
+        &run.id,
+        &run.result,
+        "Post-launch UI blocked",
+        description,
+        Outcome::Blocked,
+        if shot_ok { &screenshot } else { "" },
+        if list_ok { &windows } else { "" },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_local_session_only() {
+        let session = "c1 1000 admin seat0 tty2";
+        assert_eq!(admin_session(session, 1000), Some("c1"));
+        assert_eq!(admin_session(session, 1001), None);
+        assert_eq!(
+            admin_session(&format!("{session}\n2 1000 admin seat0 tty3"), 1000),
+            None
+        );
+        let properties = "Active=yes\nName=admin\nType=x11\nState=active\nRemote=no\nSeat=seat0";
+        assert!(session_valid(properties));
+        assert!(!session_valid(&format!("{properties}\nActive=no")));
+    }
+
+    #[test]
+    fn nonblank_capture_requires_a_single_finite_measurement() {
+        assert!(capture_proof("1440x900 256 0.125").is_some());
+        for stats in [
+            "1440x900 1 0.5",
+            "1440x900 2 0.000001",
+            "1440x900 2 NaN",
+            "1440x900 2 inf",
+            "1440x900 2 0.1 0.1",
+            "1440x900\n2 0.1",
+            "800x600 20 0.1",
+        ] {
+            assert!(capture_proof(stats).is_none());
+        }
+    }
+
+    #[test]
+    fn os_release_is_read_as_text() {
+        assert_eq!(
+            os_version("NAME=\"Ubuntu\"\nVERSION_ID=24.04"),
+            "Ubuntu 24.04"
+        );
+        assert_eq!(os_version("PRETTY_NAME=\"$(echo nope)\"\n"), "$(echo nope)");
+    }
+}

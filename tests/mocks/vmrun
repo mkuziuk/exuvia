@@ -2,75 +2,20 @@
 set -euo pipefail
 
 root=${MOCK_MACLAB_ROOT:?}
-vm_root=${MOCK_WINDOWS_VM_ROOT:?}
 print -r -- "$*" >> "$root/vmrun-commands"
+
+# Only Fusion's running inventory is authoritative here. Keep a marker so
+# swallowing a forbidden command's exit status still fails the test.
+[[ $# == 3 && $1 == -T && $2 == fusion && $3 == list ]] || {
+  : > "$root/vmrun-forbidden"
+  print -ru2 -- "unexpected mock vmrun command: $*"
+  exit 64
+}
+[[ ! -e "$root/vmrun-forbidden" ]] || exit 64
+[[ ${MOCK_VMRUN_FAIL_LIST_AFTER_POWER_OFF:-0} != 1 || ! -e "$root/vmcli-power-off-completed" ]] || exit 1
+
 running="$root/vmrun-running"
 touch "$running"
-
-args=("$@")
-if [[ ${args[1]:-} == -v ]]; then
-  print -r -- "vmrun version ${MACLAB_FUSION_VERSION:-26H1}"
-  exit 0
-fi
-(( ${#args} >= 3 )) || exit 64
-command=${args[3]}
-case "$command" in
-  list)
-    [[ ${MOCK_VMRUN_FAIL_LIST_AFTER_DELETE:-0} != 1 || ! -e "$root/vmrun-delete-completed" ]] || exit 1
-    [[ ${MOCK_VMRUN_FAIL_LIST_AFTER_POWER_OFF:-0} != 1 || ! -e "$root/vmcli-power-off-completed" ]] || exit 1
-    count=$(/usr/bin/wc -l < "$running" | tr -d ' ')
-    print -r -- "Total running VMs: $count"
-    /bin/cat "$running"
-    ;;
-  listSnapshots)
-    [[ ${MOCK_VMRUN_FAIL_SNAPSHOTS:-0} != 1 ]] || exit 1
-    print -r -- 'Total snapshots: 1'
-    print -r -- "${MOCK_WINDOWS_SNAPSHOT:-maclab-clean}"
-    ;;
-  clone)
-    target=${args[5]}
-    [[ "$target" == "$vm_root"/*/*.vmx ]] || exit 64
-    mkdir -p "${target:h}"
-    : > "$target"
-    [[ ${MOCK_VMRUN_FAIL_CLONE:-0} != 1 ]] || exit 1
-    ;;
-  start)
-    [[ ${MOCK_VMRUN_FAIL_START:-0} != 1 ]] || exit 1
-    target=${args[4]}
-    /usr/bin/grep -Fxq "$target" "$running" || print -r -- "$target" >> "$running"
-    ;;
-  stop)
-    target=${args[4]}
-    mode=${args[5]:-soft}
-    [[ "$mode" != soft || ${MOCK_VMRUN_FAIL_SOFT_STOP:-0} != 1 ]] || exit 1
-    [[ "$mode" != hard || ${MOCK_VMRUN_FAIL_HARD_STOP:-0} != 1 ]] || exit 1
-    /usr/bin/awk -v target="$target" '$0 != target' "$running" > "$running.tmp.$$"
-    /bin/mv "$running.tmp.$$" "$running"
-    ;;
-  getGuestIPAddress)
-    [[ ${MOCK_VMRUN_FAIL_IP:-0} != 1 ]] || exit 1
-    print -r -- 192.0.2.20
-    ;;
-  checkToolsState)
-    [[ ${MOCK_VMRUN_FAIL_TOOLS:-0} != 1 ]] || { print -r -- notrunning; exit 0; }
-    print -r -- running
-    ;;
-  deleteVM)
-    target=${args[4]}
-    [[ "$target" == "$vm_root"/*/*.vmx ]] || exit 64
-    [[ ${MOCK_VMRUN_DELETE_FAIL:-0} != 1 ]] || exit 1
-    if [[ ${MOCK_VMRUN_DELETE_GHOST:-0} == 1 ]]; then
-      /usr/bin/grep -Fxq "$target" "$running" || print -r -- "$target" >> "$running"
-    else
-      /usr/bin/awk -v target="$target" '$0 != target' "$running" > "$running.tmp.$$"
-      /bin/mv "$running.tmp.$$" "$running"
-    fi
-    /bin/rm -f -- "$target"
-    /bin/rmdir -- "${target:h}" 2>/dev/null || true
-    : > "$root/vmrun-delete-completed"
-    ;;
-  *)
-    print -u2 -r -- "unexpected mock vmrun command: $*"
-    exit 64
-    ;;
-esac
+count=$(/usr/bin/wc -l < "$running" | tr -d ' ')
+print -r -- "Total running VMs: $count"
+/bin/cat "$running"

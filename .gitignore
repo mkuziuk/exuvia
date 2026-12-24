@@ -31,3 +31,6 @@ dist/
 tests/fixtures/windows/bin/
 tests/fixtures/windows/obj/
 __pycache__/
+
+# Rust controller build outputs
+/target/

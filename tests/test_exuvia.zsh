@@ -29,7 +29,7 @@ export MACLAB_RESULTS_DIR="$results"
 export MACLAB_CONFIG_DIR="$config"
 export MACLAB_SSH_KEY="$config/id_ed25519"
 export MACLAB_KNOWN_HOSTS="$config/known_hosts"
-export MACLAB_TART_BIN="$MACLAB_HOME/tests/mocks/tart"
+export MACLAB_TART_BIN="$MACLAB_HOME/tests/mocks/tart-platform"
 export MACLAB_SSH_BIN="$MACLAB_HOME/tests/mocks/ssh"
 export MACLAB_SCP_BIN="$MACLAB_HOME/tests/mocks/scp"
 export MACLAB_LAUNCHCTL_BIN="$MACLAB_HOME/tests/mocks/launchctl"
@@ -177,22 +177,92 @@ exuvia up --run-id "$secret_id" >/dev/null
 }' > "$secret_result/evidence/login-form.json"
 print -r -- '{malformed' > "$secret_result/evidence/malformed.json"
 
-expect_exit 2 exuvia secret type --run-id "$secret_id" --name fixture.password --app 'Maclab Fixture' --snapshot evidence/login-form.json --element-id elem-plain
-expect_exit 2 exuvia secret type --run-id "$secret_id" --name fixture.password --app 'Maclab Fixture' --snapshot evidence/login-form.json --element-id elem-disabled
-expect_exit 2 exuvia secret type --run-id "$secret_id" --name fixture.password --app 'Maclab Fixture' --snapshot evidence/malformed.json --element-id elem-secure
-expect_exit 64 exuvia secret type --run-id "$secret_id" --name fixture.password --app 'Maclab Fixture' --snapshot ../outside.json --element-id elem-secure
-expect_exit 2 env MOCK_SECURITY_FAIL=1 "$MACLAB_HOME/bin/exuvia" secret type --run-id "$secret_id" --name fixture.password --app 'Maclab Fixture' --snapshot evidence/login-form.json --element-id elem-secure
-expect_exit 2 env MOCK_MACLAB_VALUE=$'line one\nline two' "$MACLAB_HOME/bin/exuvia" secret type --run-id "$secret_id" --name fixture.password --app 'Maclab Fixture' --snapshot evidence/login-form.json --element-id elem-secure
+type_base=(secret type --run-id "$secret_id" --name fixture.password --app 'Maclab Fixture')
+type_args=("${type_base[@]}" --snapshot evidence/login-form.json --element-id elem-secure)
+/bin/rm -f "$mock_root/security-args"
+expect_exit 2 exuvia "${type_base[@]}" --snapshot evidence/login-form.json --element-id elem-plain
+expect_exit 2 exuvia "${type_base[@]}" --snapshot evidence/login-form.json --element-id elem-disabled
+expect_exit 2 exuvia "${type_base[@]}" --snapshot evidence/malformed.json --element-id elem-secure
+expect_exit 64 exuvia "${type_base[@]}" --snapshot ../outside.json --element-id elem-secure
+# A second match with a different role makes the ID ambiguous.
+jq '.data.ui_elements[1].id = "elem-secure"' "$secret_result/evidence/login-form.json" > "$secret_result/evidence/ambiguous.json"
+expect_exit 2 exuvia "${type_base[@]}" --snapshot evidence/ambiguous.json --element-id elem-secure
+# A missing video flag cannot authorize entry with recording data still present.
+mkdir "$secret_result/.video"
+expect_exit 2 exuvia "${type_args[@]}"
+rmdir "$secret_result/.video"
+# A conflicting platform reservation would prevent emergency teardown.
+owner="$state/active/macos/owner"
+mv "$owner" "$owner.saved"
+print -r -- run:another-owner > "$owner"
+expect_exit 2 exuvia "${type_args[@]}"
+mv "$owner.saved" "$owner"
+[[ ! -e "$mock_root/security-args" ]]
+
+MOCK_SECURITY_FAIL=1 expect_exit 2 exuvia "${type_args[@]}"
+MOCK_MACLAB_VALUE=$'line one\nline two' expect_exit 2 exuvia "${type_args[@]}"
 oversized=$(/usr/bin/perl -e 'print "x" x 4097')
-expect_exit 2 env MOCK_MACLAB_VALUE="$oversized" "$MACLAB_HOME/bin/exuvia" secret type --run-id "$secret_id" --name fixture.password --app 'Maclab Fixture' --snapshot evidence/login-form.json --element-id elem-secure
+MOCK_MACLAB_VALUE="$oversized" expect_exit 2 exuvia "${type_args[@]}"
+# Even a valid-looking value on stdout cannot be used if the lookup failed.
+cat > "$temp/failed-security" <<'MOCK'
+#!/bin/zsh
+print -r -- "$MOCK_MACLAB_VALUE"
+print -ru2 -- "$MOCK_MACLAB_VALUE"
+exit 1
+MOCK
+chmod +x "$temp/failed-security"
+rc=0
+output=$(MACLAB_SECURITY_BIN="$temp/failed-security" exuvia "${type_args[@]}" 2>&1) || rc=$?
+[[ $rc == 2 && "$output" != *"$sentinel"* && ! -e "$mock_root/secret-stdin" ]]
 [[ "$(/usr/bin/jq -r .secret_bearing "$state/runs/$secret_id/state.json")" == false ]]
 
+# Pause a mock transport at delivery. The omission policy and purge must
+# already be in force, and an interrupt must clear the field before exiting.
+mkdir -p "$secret_result/logs" "$secret_result/crashes"
+touch "$secret_result/logs/app-unified.log" "$secret_result/logs/processes.txt" "$secret_result/crashes/fixture"
+cat > "$temp/secret-ssh" <<'MOCK'
+#!/bin/zsh
+set -eu
+if [[ "$*" == *'maclab-type-secret.zsh type '* ]]; then
+  if [[ ${MOCK_SECRET_TYPE_FAIL:-0} == 1 ]]; then
+    IFS= read -r line
+    print -r -- "$line"
+    print -ru2 -- "$line"
+    exit 70
+  fi
+  jq -e '.secret_bearing and .secret_uses[0].alias == "fixture.password"' "$record" >/dev/null
+  [[ ! -e "$result/logs/app-unified.log" && ! -e "$result/logs/processes.txt" && ! -e "$result/crashes/fixture" ]]
+  /bin/cat >/dev/null
+  touch "$MOCK_MACLAB_ROOT/entered"
+  exec /bin/sleep 10
+fi
+exec "$original_ssh" "$@"
+MOCK
+chmod +x "$temp/secret-ssh"
+env record="$state/runs/$secret_id/state.json" result="$secret_result" original_ssh="$MACLAB_SSH_BIN" \
+  MACLAB_SSH_BIN="$temp/secret-ssh" "$MACLAB_HOME/bin/exuvia" "${type_args[@]}" >/dev/null 2>&1 &
+controller=$!
+for attempt in {1..250}; do
+  [[ ! -e "$mock_root/entered" ]] || break
+  /bin/sleep 0.02
+done
+[[ -e "$mock_root/entered" ]]
+expect_exit 2 exuvia collect --run-id "$secret_id"
+kill -TERM "$controller"
+rc=0
+wait "$controller" || rc=$?
+[[ $rc == 143 && -s "$mock_root/secret-clear-argv" ]]
+jq -e '.secret_cleanup == "safe"' "$state/runs/$secret_id/state.json" >/dev/null
+
+# Suppress both streams even if a failed guest helper echoes its input.
 /bin/rm -f "$mock_root/secret-clear-argv"
-expect_exit 2 env MOCK_SECRET_TYPE_FAIL=1 "$MACLAB_HOME/bin/exuvia" secret type --run-id "$secret_id" --name fixture.password --app 'Maclab Fixture' --snapshot evidence/login-form.json --element-id elem-secure
-[[ -s "$mock_root/secret-clear-argv" ]]
+rc=0
+output=$(original_ssh="$MACLAB_SSH_BIN" MACLAB_SSH_BIN="$temp/secret-ssh" MOCK_SECRET_TYPE_FAIL=1 \
+  exuvia "${type_args[@]}" 2>&1) || rc=$?
+[[ $rc == 2 && "$output" != *"$sentinel"* && -s "$mock_root/secret-clear-argv" ]]
 [[ "$(/usr/bin/jq -r .secret_bearing "$state/runs/$secret_id/state.json")" == true ]]
 
-secret_output=$(exuvia secret type --run-id "$secret_id" --name fixture.password --app 'Maclab Fixture' --snapshot evidence/login-form.json --element-id elem-secure)
+secret_output=$(exuvia "${type_args[@]}")
 [[ "$secret_output" == PASS ]]
 print -r -- "$sentinel" > "$mock_root/expected-secret-stdin"
 /usr/bin/cmp -s "$mock_root/expected-secret-stdin" "$mock_root/secret-stdin"
@@ -206,10 +276,10 @@ expect_exit 1 /usr/bin/grep -Fq -- "$sentinel" "$state/runs/$secret_id/state.jso
 
 [[ "$(exuvia secret clear --run-id "$secret_id" --app 'Maclab Fixture' --snapshot evidence/login-form.json --element-id elem-secure)" == PASS ]]
 [[ "$(/usr/bin/jq -r .secret_cleanup "$state/runs/$secret_id/state.json")" == safe ]]
-sensitive_before=$(/usr/bin/grep -Ec '/usr/bin/log show|DiagnosticReports' "$mock_root/ssh-commands" || true)
+: > "$mock_root/ssh-commands"
 exuvia collect --run-id "$secret_id" --app 'Maclab Fixture' >/dev/null
-sensitive_after=$(/usr/bin/grep -Ec '/usr/bin/log show|DiagnosticReports' "$mock_root/ssh-commands" || true)
-[[ "$sensitive_before" == "$sensitive_after" ]]
+expect_exit 1 /usr/bin/grep -Eq '/usr/bin/log show|DiagnosticReports|/bin/ps auxww' "$mock_root/ssh-commands"
+/usr/bin/grep -Fq '/bin/ps -axo user,pid,ppid,stat,comm' "$mock_root/ssh-commands"
 [[ -f "$secret_result/logs/sensitive-evidence-skipped.txt" ]]
 [[ ! -e "$secret_result/logs/app-unified.log" ]]
 [[ ! -e "$secret_result/logs/recent-crashes.txt" ]]

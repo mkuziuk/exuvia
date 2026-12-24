@@ -1,0 +1,394 @@
+//! Independent, read-only diagnostics can overlap locally. Every remote
+//! operation may renew a shared KVM lease, so those reads stay serial.
+use crate::{
+    Backend, Error, Outcome, Platform, Result, Run, atomic_file, atomic_write, check_interrupted,
+    now, safe_relative, tart, transport, windows, write_json,
+};
+use serde_json::json;
+use std::fs::{self, File};
+use std::io;
+use std::path::PathBuf;
+use std::thread;
+
+/// The same policy runs before credential delivery and on later collection.
+/// Never follow a guest-provided link when removing previous diagnostics.
+pub fn purge(run: &Run) -> Result<()> {
+    let files: &[&str] = match run.platform {
+        Platform::Macos => &[
+            "logs/app-unified.log",
+            "logs/recent-crashes.txt",
+            "logs/processes.txt",
+        ],
+        Platform::Linux => &[
+            "logs/processes.txt",
+            "logs/system-journal.txt",
+            "logs/user-journal.txt",
+            "logs/coredumps.txt",
+            "logs/xsession-errors.txt",
+            "logs/app-unit.log",
+        ],
+        Platform::Windows => &[
+            "logs/windows-application-events.json",
+            "logs/windows-error-reporting.json",
+            "logs/windows-application-events.stderr.log",
+            "logs/windows-error-reporting.stderr.log",
+            "logs/app-events.json",
+            "logs/process-command-lines.json",
+            "install/msiexec.log",
+        ],
+    };
+    for file in files {
+        if let Err(e) = fs::remove_file(safe_relative(&run.result, file)?)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(e.into());
+        }
+    }
+    let crashes = safe_relative(&run.result, "crashes")?;
+    if crashes.try_exists()? {
+        fs::remove_dir_all(crashes)?;
+    }
+    Ok(())
+}
+
+pub fn collect(run: &Run, app: &str, bundle_id: &str) -> Result<()> {
+    check_interrupted()?;
+    let state = run.state()?;
+    let sensitive = crate::run::secret_bearing(&state)?;
+    let dir = safe_relative(&run.result, "logs")?;
+    fs::create_dir_all(&dir)?;
+    if sensitive {
+        purge(run)?;
+    } else {
+        fs::create_dir_all(safe_relative(&run.result, "crashes")?)?;
+    }
+    let diagnostics = Diagnostics {
+        run,
+        dir,
+        sensitive,
+        parallel: matches!(run.backend, Backend::Tart | Backend::Fusion)
+            && state.get("hypervisor").is_some(),
+    };
+    run.update(json!({"collect_start_at":now()}))?;
+    let description = match run.platform {
+        Platform::Macos => diagnostics.macos(app, bundle_id, transport::user(run, &state)?)?,
+        Platform::Linux => {
+            let since = state["started_at"]
+                .as_str()
+                .ok_or_else(|| Error::blocked("missing run start time"))?;
+            diagnostics.linux(since)?
+        }
+        Platform::Windows => diagnostics.windows()?,
+    };
+    check_interrupted()?;
+    run.update(json!({"collected_at":now()}))?;
+    let title = if sensitive {
+        "Safe diagnostics collected"
+    } else {
+        "Diagnostics collected"
+    };
+    run.event(title, description, Outcome::Pass)
+}
+
+struct Diagnostics<'a> {
+    run: &'a Run,
+    dir: PathBuf,
+    sensitive: bool,
+    parallel: bool,
+}
+
+impl Diagnostics<'_> {
+    fn omitted(&self, message: &str) -> Result<()> {
+        atomic_write(
+            &self.dir.join("sensitive-evidence-skipped.txt"),
+            message.as_bytes(),
+        )
+    }
+
+    fn probe(&self, name: &str, args: &[&str]) -> Result<()> {
+        check_interrupted()?;
+        let path = self.dir.join(name);
+        let mut command = transport::command(self.run, args)?;
+        // Stream large logs straight to private files. A nonzero probe exit
+        // is useful evidence. Keep CLIXML and other stderr out of JSON.
+        atomic_file(&path, |out| {
+            command.stdout(out.try_clone()?);
+            let mut capture = |err: &mut File| {
+                transport::status(command.stderr(err.try_clone()?), None)?;
+                check_interrupted()
+            };
+            if name.ends_with(".json") {
+                atomic_file(&path.with_extension("stderr.log"), capture)
+            } else {
+                capture(out)
+            }
+        })
+    }
+
+    fn group(&self, probes: &[(&str, &[&str])]) -> Result<()> {
+        if !self.parallel {
+            return probes
+                .iter()
+                .try_for_each(|(name, args)| self.probe(name, args));
+        }
+        // A scope drains every in-flight child, even if opening a later file
+        // fails or a signal interrupts the group. Finish can then tear down.
+        thread::scope(|scope| {
+            let mut jobs = Vec::with_capacity(probes.len());
+            for &(name, args) in probes {
+                jobs.push(
+                    thread::Builder::new().spawn_scoped(scope, move || self.probe(name, args))?,
+                );
+            }
+            for job in jobs {
+                job.join()
+                    .map_err(|_| Error::blocked("diagnostic worker failed"))??;
+            }
+            Ok(())
+        })
+    }
+
+    fn processes<'a>(&self, program: &'a str) -> Vec<&'a str> {
+        // Command lines can transiently contain input tool arguments.
+        if self.sensitive {
+            vec![program, "-axo", "user,pid,ppid,stat,comm"]
+        } else {
+            vec![program, "auxww"]
+        }
+    }
+
+    fn macos(&self, app: &str, bundle_id: &str, user: &str) -> Result<&'static str> {
+        let run = self.run;
+        let cfg = &run.config;
+        self.group(&[
+            ("sw-vers.txt", &["/usr/bin/sw_vers"]),
+            ("processes.txt", &self.processes("/bin/ps")),
+            (
+                "listening-ports.txt",
+                &["/usr/sbin/lsof", "-nP", "-iTCP", "-sTCP:LISTEN"],
+            ),
+        ])?;
+        // Never race two requests to the same GUI bridge.
+        let socket = format!("PEEKABOO_BRIDGE_SOCKET={}", cfg.bridge);
+        self.probe(
+            "peekaboo-bridge.json",
+            &[
+                "/usr/bin/env",
+                &socket,
+                &cfg.peekaboo,
+                "bridge",
+                "status",
+                "--json",
+            ],
+        )?;
+        self.probe(
+            "peekaboo-permissions.json",
+            &[
+                "/usr/bin/env",
+                &socket,
+                &cfg.peekaboo,
+                "permissions",
+                "status",
+                "--all-sources",
+                "--json",
+            ],
+        )?;
+        if self.sensitive {
+            self.omitted("Application unified logs and diagnostic-report archives were omitted because this run entered a Keychain credential.\n")?;
+            return Ok(
+                "Collected lifecycle, process, network, guest-version, Bridge, and permission evidence; application logs and crash archives were omitted.",
+            );
+        }
+
+        let reports = format!("/Users/{user}/Library/Logs/DiagnosticReports");
+        self.probe(
+            "recent-crashes.txt",
+            &[
+                "/usr/bin/find",
+                &reports,
+                "-type",
+                "f",
+                "-mmin",
+                "-30",
+                "-maxdepth",
+                "1",
+                "-print",
+            ],
+        )?;
+        if !app.is_empty() || !bundle_id.is_empty() {
+            let predicate = if !app.is_empty() {
+                format!("process == {}", serde_json::to_string(app)?)
+            } else {
+                format!("subsystem BEGINSWITH {}", serde_json::to_string(bundle_id)?)
+            };
+            self.probe(
+                "app-unified.log",
+                &[
+                    "/usr/bin/log",
+                    "show",
+                    "--last",
+                    "20m",
+                    "--style",
+                    "compact",
+                    "--predicate",
+                    &predicate,
+                ],
+            )?;
+        }
+        let archive = "/tmp/maclab-diagnostic-reports.tar.gz";
+        if transport::remote(run, &["/usr/bin/tar", "-czf", archive, "-C", &reports, "."]).is_ok() {
+            let target = safe_relative(&run.result, "crashes/diagnostic-reports.tar.gz")?;
+            let _ = transport::pull(run, archive, &target);
+        }
+        Ok("Collected guest version, process, network, permission, log, and crash evidence.")
+    }
+
+    fn linux(&self, since: &str) -> Result<&'static str> {
+        let run = self.run;
+        self.group(&[
+            ("os-release.txt", &["/usr/bin/cat", "/etc/os-release"]),
+            ("uname.txt", &["/usr/bin/uname", "-a"]),
+            (
+                "dpkg-architecture.txt",
+                &["/usr/bin/dpkg", "--print-architecture"],
+            ),
+            ("processes.txt", &self.processes("/usr/bin/ps")),
+            ("listening-ports.txt", &["/usr/bin/ss", "-lntp"]),
+        ])?;
+        let login = "/usr/bin/loginctl";
+        if let Ok(sessions) =
+            transport::remote(run, &[login, "list-sessions", "--no-legend", "--no-pager"])
+        {
+            let mut candidates = sessions.lines().filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let id = fields.next()?;
+                (fields.nth(1)? == "admin" && fields.next()? == "seat0").then_some(id)
+            });
+            if let Some(session) = candidates.next()
+                && candidates.next().is_none()
+                && crate::safe_name(session, 64)
+            {
+                self.probe(
+                    "login-session.txt",
+                    &[login, "show-session", session, "--all"],
+                )?;
+            }
+        }
+        if let Ok(mut env) = tart::linux_env(run) {
+            env.extend([tart::linux_ui(), "health".into(), "--json".into()]);
+            self.probe(
+                "linux-ui-health.json",
+                &env.iter().map(String::as_str).collect::<Vec<_>>(),
+            )?;
+        }
+        let install = safe_relative(&run.result, "install/install.txt")?;
+        if install.is_file() {
+            atomic_file(&self.dir.join("installed-package.txt"), |out| {
+                io::copy(&mut File::open(install)?, out)?;
+                Ok(())
+            })?;
+        }
+        if self.sensitive {
+            self.omitted("System and user journals, coredump listings and payloads, .xsession-errors, and application-unit logs were omitted because this run entered a Keychain credential.\n")?;
+            return Ok(
+                "Collected Linux process, network, version, session, and UI health evidence; sensitive logs and cores were omitted.",
+            );
+        }
+
+        let errors = "/home/admin/.xsession-errors";
+        if transport::remote(run, &["/usr/bin/test", "-f", errors]).is_ok() {
+            self.probe("xsession-errors.txt", &["/usr/bin/cat", errors])?;
+        }
+        let unit = format!("maclab-app-{}", run.id);
+        let journal = "/usr/bin/journalctl";
+        self.group(&[
+            (
+                "system-journal.txt",
+                &[journal, "--since", since, "--no-pager"],
+            ),
+            (
+                "user-journal.txt",
+                &[journal, "--user", "--since", since, "--no-pager"],
+            ),
+            (
+                "coredumps.txt",
+                &[
+                    "/usr/bin/coredumpctl",
+                    "list",
+                    "--since",
+                    since,
+                    "--no-pager",
+                ],
+            ),
+            (
+                "app-unit.log",
+                &[
+                    journal,
+                    "--user-unit",
+                    &unit,
+                    "--since",
+                    since,
+                    "--no-pager",
+                ],
+            ),
+        ])?;
+        Ok(
+            "Collected Linux version, process, network, session, journal, UI health, and coredump evidence.",
+        )
+    }
+
+    fn windows(&self) -> Result<&'static str> {
+        let powershell = |source| {
+            [
+                "powershell.exe",
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                source,
+            ]
+        };
+        let version = powershell(concat!(
+            "Get-CimInstance Win32_OperatingSystem|",
+            "Select-Object Caption,Version,BuildNumber,LastBootUpTime|ConvertTo-Json -Compress"
+        ));
+        let processes = powershell(
+            "ConvertTo-Json -InputObject @(Get-Process | Select-Object Name,Id,SessionId,Path) -Compress",
+        );
+        self.group(&[
+            ("windows-version.json", &version),
+            ("processes.json", &processes),
+            (
+                "listening-ports.txt",
+                &[r"C:\Windows\System32\netstat.exe", "-ano"],
+            ),
+        ])?;
+        if let Ok(health) = windows::health(self.run, 15) {
+            write_json(&self.dir.join("interactive-bridge.json"), &health)?;
+        }
+        if self.sensitive {
+            self.omitted("Windows event logs, WER/crash artifacts, application logs, process command lines, and the verbose Windows Installer log were omitted because this run entered a Keychain credential.\n")?;
+            return Ok(
+                "Collected Windows version, process, network, and bridge health evidence; event logs, WER, crashes, application logs, and the verbose installer log were omitted.",
+            );
+        }
+
+        let events = powershell(concat!(
+            "ConvertTo-Json -InputObject @(Get-WinEvent -FilterHashtable ",
+            r#"@{LogName="Application";StartTime=(Get-Date).AddHours(-1)} -MaxEvents 500 | "#,
+            "Select-Object TimeCreated,Id,LevelDisplayName,ProviderName,Message) -Compress -Depth 3"
+        ));
+        let errors = powershell(concat!(
+            r#"ConvertTo-Json -InputObject @(Get-ChildItem "$env:ProgramData\Microsoft\Windows\WER" "#,
+            "-File -Recurse -ErrorAction SilentlyContinue | ",
+            "Select-Object FullName,Length,LastWriteTime) -Compress"
+        ));
+        self.group(&[
+            ("windows-application-events.json", &events),
+            ("windows-error-reporting.json", &errors),
+        ])?;
+        Ok(
+            "Collected Windows version, process, network, bridge health, Application event, and WER metadata evidence.",
+        )
+    }
+}

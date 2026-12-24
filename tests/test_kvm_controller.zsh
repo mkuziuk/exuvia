@@ -13,19 +13,57 @@ cat > "$MACLAB_TARGETS_FILE" <<'JSON'
   "windows": {"host": "mock-runner.invalid", "hypervisor": "kvm", "architecture": "x86_64"}
 }
 JSON
+cp "$MACLAB_TARGETS_FILE" "$temp/worker-targets.json"
 export MACLAB_RUNNER_SSH_BIN="$temp/runner-ssh"
 export MACLAB_MOCK_RUNNER_CALLS="$temp/runner-calls.jsonl"
 cat > "$MACLAB_RUNNER_SSH_BIN" <<'PY'
 #!/usr/bin/env python3
-import json,os,sys
+import hashlib,json,os,re,sys,time,uuid
 r=json.load(sys.stdin)
+fault=os.environ.get('MOCK_RUNNER_FAULT')
+assert sys.argv[-2:]==['mock-runner.invalid','exec .local/share/maclab/bin/maclab-runner']
+assert r['protocol']==1
 with open(os.environ['MACLAB_MOCK_RUNNER_CALLS'],'a') as f:
     f.write(json.dumps({'argv':sys.argv[1:], 'request':r})+'\n')
-result={'run_id':r.get('run_id'),'owner':r.get('owner'),'platform':r.get('platform'),
-        'status':'deleted','cleanup_proof':{'domain_absent':True,'qemu_absent':True,'disk_absent':True}}
-if r['action']=='state':
-    result.update(status='running', ip='192.0.2.10')
-print(json.dumps({'success':True,'protocol':1,'result':result}))
+action=r['action']
+if action in ('doctor','up','template-verify'):
+    assert re.fullmatch('[a-f0-9]{64}',r['payload_sha256'])
+else:
+    # Existing leases and cleanup must work before the worker is upgraded.
+    assert action in ('state','down') and 'payload_sha256' not in r
+if action in ('doctor','template-verify'):
+    key=open(os.environ['MACLAB_SSH_KEY']+'.pub','rb').read().rstrip(b'\n')
+    if action=='template-verify':
+        assert r['public_key']==key.decode() and r['replace'] is False
+    result={'architecture':'x86_64','hypervisor':'kvm'}
+    if 'platform' in r:
+        auth=hashlib.sha256(key).hexdigest() if fault!='wrong-key' else '0'*64
+        result.update(template_sha256='a'*64,manifest={'platform':r['platform'],
+            'architecture':'x86_64','verified':True,'controller_public_key_sha256':auth})
+else:
+    assert str(uuid.UUID(r['owner']))==r['owner']
+    result={field:r[field] for field in ('run_id','owner','platform')}
+    if action=='up':
+        assert r['template_sha256']=='a'*64 and r['lease_seconds']==120
+        prefix='maclab2-run-linux-' if r['platform']=='linux' else 'maclab-run-windows-'
+        result.update(status='starting',vm_name=prefix+r['run_id'],template_sha256=r['template_sha256'])
+        if fault=='wrong-clone': result['vm_name']='other'
+    elif action=='state':
+        if fault=='stalled': time.sleep(3)
+        ip='192.0.2.10' if r['run_id'].startswith('remote-') else '192.168.153.10'
+        result.update(status='deleted' if fault=='expired' else 'running',
+                      ip='192.168.153.11' if fault=='changed-ip' else ip)
+    else:
+        assert action=='down' and isinstance(r['keep'],bool)
+        if r['keep']:
+            result.update(status='kept')
+        else:
+            result.update(status='deleted',cleanup_proof={'domain_absent':True,
+                'qemu_absent':True,'disk_absent':True})
+            if fault=='missing-proof': del result['cleanup_proof']['qemu_absent']
+            if fault=='wrong-type': result['cleanup_proof']['domain_absent']='true'
+    if fault in ('owner','platform','run_id'): result[fault]='different'
+print(json.dumps({'success':True,'protocol':2 if fault=='protocol' else 1,'result':result}))
 PY
 chmod 755 "$MACLAB_RUNNER_SSH_BIN"
 for platform in linux windows; do
@@ -75,7 +113,13 @@ for platform in linux windows; do
   cp "$file" "$file.saved"
   : > "$ssh_log"
   : > "$mock_root/scp-commands"
-  for change in '.runner_lease_at = 0' '.runner_owner = "wrong"' '.hypervisor = "tart"'; do
+  expect_exit 2 exuvia pull --run-id "$id" "$destination" known_hosts
+  MACLAB_SSH_KEY="$temp/missing-key" expect_exit 2 exuvia exec --run-id "$id" -- hostname
+  [[ ! -s "$ssh_log" && ! -s "$mock_root/scp-commands" ]]
+  for change in '.runner_lease_at = 0' '.runner_owner = "wrong"' '.hypervisor = "tart"' \
+      '.runner_owner = "------------------------------------"' '.runner_protocol = null' \
+      '.runner_lease_at = "0"' '.status = "deleted"' '.vm_name = "another"' \
+      '.known_hosts = "/tmp/wrong"' '.remote_shell = "unknown"'; do
     jq "$change" "$file.saved" > "$file"
     MACLAB_RUNNER_SSH_BIN=/usr/bin/false expect_exit 2 exuvia exec --run-id "$id" -- hostname
     MACLAB_RUNNER_SSH_BIN=/usr/bin/false expect_exit 2 exuvia push --run-id "$id" "$repo/README.md" "$destination"
@@ -94,10 +138,102 @@ for platform in ('linux','windows'):
     assert [c['request']['action'] for c in calls if c['request']['platform']==platform]==['state','down']
 assert {c['request']['platform'] for c in calls}=={'linux','windows'}
 PY
+
+# Exercise both remote startup paths and their rollback using only mocks.
+cp "$temp/worker-targets.json" "$MACLAB_TARGETS_FILE"
+exuvia template verify --platform linux >/dev/null
+exuvia new-run --repo "$repo" --platform linux --lease-seconds 120 --run-id kvm-mismatch >/dev/null
+for platform in linux windows; do
+  for kind in up blocked; do
+    exuvia new-run --repo "$repo" --platform "$platform" --lease-seconds 120 \
+      --run-id "kvm-$kind-$platform" >/dev/null
+  done
+done
+cp "$MACLAB_HOME/config/targets.json" "$MACLAB_TARGETS_FILE"
+exuvia doctor --run-id kvm-up-linux --host-only >/dev/null
+MOCK_RUNNER_FAULT=wrong-clone expect_exit 2 exuvia up --run-id kvm-mismatch
+jq -e '.status == "deleted" and .ip == null' "$(state_path kvm-mismatch)" >/dev/null
+for platform in linux windows; do
+  export MACLAB_SSH_BIN="$MACLAB_HOME/tests/mocks/ssh-$platform"
+  id="kvm-blocked-$platform"
+  file=$(state_path "$id")
+  result=$(result_for "$id")
+  MOCK_RUNNER_FAULT=wrong-key expect_exit 2 exuvia up --run-id "$id"
+  jq -e '.status == "created" and .vm_start_at == null' "$file" >/dev/null
+  [[ ! -e "$state/active/$platform" && ! -e "$result/runner-created.json" ]]
+
+  # ARM Linux and an expired Windows evaluation both require proven deletion.
+  MOCK_LINUX_ARCHITECTURE=aarch64 MOCK_WINDOWS_CPU=AMD64 MOCK_WINDOWS_LICENSE=2 \
+    expect_exit 2 exuvia up --run-id "$id"
+  jq -e '.status == "deleted" and .blocked_reason != null' "$file" >/dev/null
+  jq -e '.cleanup_proof.disk_absent' "$result/runner-cleanup.json" >/dev/null
+  [[ ! -e "$state/active/$platform" ]]
+  if [[ "$platform" == windows ]]; then
+    jq -e '.LicenseStatus == 2' "$result/windows-license.json" >/dev/null
+  fi
+
+  id="kvm-up-$platform"
+  file=$(state_path "$id")
+  result=$(result_for "$id")
+  MOCK_LINUX_ARCHITECTURE=x86_64 MOCK_WINDOWS_CPU=AMD64 exuvia up --run-id "$id" >/dev/null
+  jq -e '.status == "running" and .architecture == "x86_64" and .ip == "192.168.153.10"
+    and .runner_lease_at > 0 and (.guest_version | length > 0)' "$file" >/dev/null
+  jq -e '.manifest.verified' "$result/runner-doctor.json" >/dev/null
+  jq -e '.status == "starting"' "$result/runner-created.json" >/dev/null
+  if [[ "$platform" == linux ]]; then
+    # exec passes through stdin but must reap SSH if only the controller
+    # receives TERM. The same run must be immediately available afterwards.
+    cat > "$temp/held-ssh" <<'SH'
+#!/bin/zsh
+set -eu
+read -r line
+[[ "$line" == 'guest input' ]]
+print -r -- $$ > "$MOCK_MACLAB_ROOT/exec.pid"
+exec /bin/sleep 10
+SH
+    chmod +x "$temp/held-ssh"
+    MACLAB_SSH_BIN="$temp/held-ssh" "$MACLAB_HOME/bin/exuvia" exec --run-id "$id" -- cat \
+      <<< 'guest input' >"$temp/exec.log" 2>&1 &
+    controller=$!
+    for attempt in {1..100}; do
+      [[ ! -s "$mock_root/exec.pid" ]] || break
+      /bin/sleep 0.02
+    done
+    [[ -s "$mock_root/exec.pid" ]]
+    kill -TERM "$controller"
+    expect_exit 143 wait "$controller"
+    if kill -0 "$(<"$mock_root/exec.pid")" 2>/dev/null; then
+      print -u2 'Guest SSH survived an interrupted exec'
+      exit 1
+    fi
+
+    # An untrusted state response cannot authorize even a single guest connection.
+    : > "$mock_root/ssh-commands"
+    jq '.runner_lease_at = 0' "$file" > "$file.tmp"
+    mv "$file.tmp" "$file"
+    for fault in expired changed-ip owner platform run_id protocol stalled; do
+      MOCK_RUNNER_FAULT=$fault expect_exit 2 exuvia exec --run-id "$id" -- hostname
+      jq -e '.runner_lease_at == 0' "$file" >/dev/null
+    done
+    [[ ! -s "$mock_root/ssh-commands" ]]
+    for fault in missing-proof wrong-type owner protocol; do
+      MOCK_RUNNER_FAULT=$fault expect_exit 2 exuvia down --run-id "$id"
+      jq -e '.status == "cleanup_failed"' "$file" >/dev/null
+      [[ $(<"$state/active/$platform/owner") == "run:$id" ]]
+    done
+  else
+    exuvia down --run-id "$id" --keep-on-failure >/dev/null
+    jq -e '.status == "kept"' "$file" >/dev/null
+    [[ ! -e "$state/active/$platform" ]]
+  fi
+  exuvia cleanup --run-id "$id" >/dev/null
+  jq -e '.status == "deleted"' "$file" >/dev/null
+  [[ ! -e "$state/active/$platform" ]]
+done
 # Invalid targets fail before reserving either a local run or a result tree.
 printf '%s' '{"linux":{"host":"-oProxyCommand=bad","hypervisor":"kvm","architecture":"x86_64"}}' > "$MACLAB_TARGETS_FILE"
 if "$MACLAB_HOME/bin/exuvia" new-run --repo "$repo" --platform linux --run-id invalid >/dev/null 2>&1; then
   print -u2 'unsafe target was accepted'; exit 1
 fi
 [[ ! -e "$state/runs/invalid" ]]
-print 'PASS: remote host/backend persistence, cleanup dispatch, and target validation'
+print 'PASS: KVM routing, startup, leases, ownership, rollback and cleanup proofs'

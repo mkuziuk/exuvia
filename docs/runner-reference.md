@@ -4,6 +4,12 @@
 
 One executor session owns one run through cleanup. Use separate sessions sequentially. The harness prevents concurrent ownership of the same platform. Both Linux modes share the Linux platform lock, including during template maintenance.
 
+The Rust controller holds an exclusive lock on the run directory during each modifying command. A competing command for that ID returns `BLOCKED`. Use `status` to read the last complete state while a command runs. The operating system releases this command lock when its process exits. The platform reservation remains until the recorded adapter proves cleanup.
+
+For an interrupted run, inspect `bin/exuvia status --run-id <id>` and use `bin/exuvia cleanup --run-id <id>` from the same checkout. If the results directory is missing or redirected, cleanup writes its proof in the run's state directory. A missing evidence directory blocks a passing report. A clone whose ownership cannot be proved keeps its reservation for investigation. Never remove an owner file or clone by hand.
+
+Existing KVM runs retain their recorded worker. Lease renewal and cleanup support the previous protocol 1 worker. For KVM doctor, new starts and template work, deploy the matching worker files from this checkout.
+
 Each run owns its result directory, state file, VM identity, launch label, and SSH `known_hosts` file. Do not substitute the old shared `$MACLAB_KNOWN_HOSTS`. Concurrent Keychain reads are allowed, but a locked login Keychain may prompt or report `BLOCKED` independently in each session.
 
 Lock owner files are typed: functional runs write `run:<run-id>` and template maintenance writes `template:<platform>`. A valid run ID therefore cannot masquerade as a template sentinel. During migration, the legacy top-level macOS owner remains authoritative and blocks new macOS run or template work until cleanup removes it.

@@ -20,8 +20,13 @@ if grep -R -Fq 'redact-me' "$(state_path https-origin)" "$(result_for https-orig
 fi
 git -C "$repo" remote set-url origin 'git@example.invalid:team/app.git'
 new_run_for linux ssh-origin >/dev/null
-jq -e '.origin == "ssh://example.invalid/team/app.git" and .repo_slug == "team-app"' \
+scope=$(print -rn -- 'example.invalid/team/app' | /usr/bin/shasum -a 256 | cut -c1-24)
+jq -e --arg scope "$scope" '.origin == "ssh://example.invalid/team/app.git" and
+  .repo_slug == "team-app" and .secret_scope == $scope' \
   "$(state_path ssh-origin)" >/dev/null
+git -C "$repo" remote set-url origin 'https://other:redact-me@example.invalid/team/app.git'
+new_run_for linux https-auth >/dev/null
+[[ $(jq -r .secret_scope "$(state_path https-auth)") == "$scope" ]]
 git -C "$repo" remote remove origin
 
 # macOS remains the exact compatibility default.
@@ -33,6 +38,22 @@ default_state=$(state_path default-platform)
 [[ $(/usr/bin/jq -r .vm_name "$default_state") == maclab2-run-macos-default-platform ]]
 [[ $(/usr/bin/jq -r .launch_label "$default_state") == com.maclab.run.macos.default-platform ]]
 jq -e '.dirty == false and (.revision | endswith("-dirty") | not) and .runner_lease_seconds == 900' "$default_state" >/dev/null
+[[ $(<"$(result_for default-platform)/git-head.txt") == $(git -C "$repo" rev-parse HEAD) ]]
+[[ $(jq -r .revision "$default_state") == $(git -C "$repo" rev-parse --short=12 HEAD) ]]
+
+# Linked worktrees without a remote share the original checkout's Keychain
+# scope. Result directories still identify the individual checkout.
+git -C "$repo" worktree add -q --detach "$temp/linked"
+exuvia new-run --repo "$temp/linked" --run-id linked >/dev/null
+scope=$(print -rn -- "${repo:A}/.git" | /usr/bin/shasum -a 256 | cut -c1-24)
+[[ $(jq -r .secret_scope "$default_state") == "$scope" ]]
+[[ $(jq -r .secret_scope "$(state_path linked)") == "$scope" ]]
+[[ $(jq -r .repo_slug "$(state_path linked)") != $(jq -r .repo_slug "$default_state") ]]
+
+# A report alone cannot certify a guest that has never been deleted.
+expect_exit 2 exuvia report --run-id default-platform --status PASS --summary premature
+jq -e '.status == "created" and .outcome == "BLOCKED"' "$default_state" >/dev/null
+assert_file_contains "$(result_for default-platform)/report.md" '# Exuvia report: BLOCKED'
 
 new_run_for linux linux-platform >/dev/null
 linux_state=$(state_path linux-platform)
@@ -91,6 +112,8 @@ for id in default-platform linux-platform windows-platform; do
   known_hosts=$(/usr/bin/jq -r .known_hosts "$(state_path "$id")")
   [[ "$known_hosts" == "$(result_for "$id")/known_hosts" ]]
   [[ -f "$known_hosts" ]]
+  [[ $(/usr/bin/stat -f '%Lp' "$state/runs/$id") == 700 ]]
+  [[ $(/usr/bin/stat -f '%Lp' "${known_hosts:h}") == 700 ]]
   [[ $(/usr/bin/stat -f '%Lp' "$known_hosts") == 600 ]]
 done
 [[ $(/usr/bin/jq -r .known_hosts "$default_state") != $(/usr/bin/jq -r .known_hosts "$linux_state") ]]
@@ -125,15 +148,32 @@ expect_exit 64 exuvia new-run --repo "$repo" --run-id "$atomic_failure_id"
 [[ ! -e "$state/runs/$atomic_failure_id" ]]
 [[ -f "$atomic_failure_result/pre-existing" ]]
 
-# Failure after this command has created its own result tree removes both that
-# tree and its reserved state directory, leaving no half-created run behind.
+# Deliver TERM from the final Git evidence command, after both reservations.
+# State must remain unpublished until the evidence is complete. An interrupted
+# controller must roll back only its own directories and permit the ID to retry.
 owned_failure_id=owned-result-rollback
 owned_failure_result="${default_result:h}/$owned_failure_id"
-expect_exit 1 env MACLAB_JQ_BIN="$MACLAB_HOME/tests/mocks/jq-new-run-failure" \
-  MOCK_FAIL_NEW_RUN_ID="$owned_failure_id" "$MACLAB_HOME/bin/exuvia" new-run \
+mkdir "$temp/interrupt"
+cat > "$temp/interrupt/git" <<'GIT'
+#!/bin/zsh
+set -eu
+if [[ ${3:-} == diff && ${4:-} == --stat ]]; then
+  [[ -f "$result/known_hosts" && -d "$reservation" && ! -e "$reservation/state.json" ]]
+  touch "$marker"
+  kill -TERM "$PPID"
+  exit 0
+fi
+exec "$real_git" "$@"
+GIT
+chmod +x "$temp/interrupt/git"
+expect_exit 143 env real_git="$(command -v git)" PATH="$temp/interrupt:$PATH" \
+  result="$owned_failure_result" reservation="$state/runs/$owned_failure_id" \
+  marker="$temp/interrupted" "$MACLAB_HOME/bin/exuvia" new-run \
   --repo "$repo" --run-id "$owned_failure_id"
+[[ -f "$temp/interrupted" ]]
 [[ ! -e "$state/runs/$owned_failure_id" ]]
 [[ ! -e "$owned_failure_result" ]]
+[[ $(new_run_for macos "$owned_failure_id") == "$owned_failure_id" ]]
 
 # Persisted state is authoritative. Every run-scoped command must reject an
 # attempt to select a second platform.
@@ -201,8 +241,13 @@ print -r -- "$destination_vm" >> "$mock_root/vms"
 : > "$mock_root/tart-commands"
 expect_exit 2 env MACLAB_SSH_BIN="$MACLAB_HOME/tests/mocks/ssh-linux" \
   "$MACLAB_HOME/bin/exuvia" up --run-id "$destination_id"
-/usr/bin/grep -Fxq "$destination_vm" "$mock_root/vms"
+for attempt in 1 2; do
+  expect_exit 2 exuvia cleanup --run-id "$destination_id"
+  [[ $(jq -r .status "$(state_path "$destination_id")") == created ]]
+  /usr/bin/grep -Fxq "$destination_vm" "$mock_root/vms"
+done
 expect_exit 1 /usr/bin/grep -Fq -- "clone $MACLAB_LINUX_TEMPLATE_NAME $destination_vm" "$mock_root/tart-commands"
+expect_exit 1 /usr/bin/grep -Fq -- "delete $destination_vm" "$mock_root/tart-commands"
 
 # Concurrent reservation of one caller-supplied ID has exactly one winner.
 duplicate=atomic-duplicate
