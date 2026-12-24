@@ -308,11 +308,9 @@ impl Report {
         let mut problems = Vec::new();
         if !run.has_results() {
             problems.push("The evidence directory is unavailable or unsafe.");
-        } else if stage == Status::Running {
-            let collected = run
-                .check_guest()
-                .and_then(|_| collect::collect(&run, &logs.app, &logs.bundle_id));
-            if let Err(e) = collected {
+        }
+        if stage == Status::Running {
+            if let Err(e) = collect::collect(&run, &logs.app, &logs.bundle_id) {
                 let _ = writeln!(io::stderr(), "BLOCKED: {e}");
                 problems.push("Collection failed.");
             } else {

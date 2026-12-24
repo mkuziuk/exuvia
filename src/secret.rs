@@ -2,7 +2,7 @@
 //! argument, environment variable, state file, log, or error message.
 use crate::{
     Config, Error, Outcome, Platform, Result, Run, check_interrupted, collect, create, env_or,
-    lifecycle, now, read_json, safe_name, safe_relative, signals, tart, transport, video, windows,
+    lifecycle, now, safe_name, safe_relative, signals, tart, transport, video, windows,
 };
 use serde_json::{Value, json};
 use std::io::{self, IsTerminal, Read, Write};
@@ -210,7 +210,27 @@ impl<'a> Field<'a> {
         })
     }
 
+    // Bind clear to the exact nonsecret target verified before entry.
+    // Never persist the form, UI labels, coordinates or the entered value.
+    fn identity(&self) -> String {
+        let target = json!([
+            self.app,
+            self.snapshot,
+            self.title,
+            self.id,
+            self.hwnd,
+            self.x,
+            self.y
+        ]);
+        crate::sha256(target.to_string().as_bytes())
+    }
+
     fn send(&self, run: &Run, input: Option<&[u8]>) -> Result<()> {
+        let limit = Duration::from_secs(run.config.ssh_timeout().unwrap_or(30).min(30));
+        transport::with_timeout(limit, || self.deliver(run, input))
+    }
+
+    fn deliver(&self, run: &Run, input: Option<&[u8]>) -> Result<()> {
         let action = if input.is_some() { "type" } else { "clear" };
         let cfg = &run.config;
         let mut command = match run.platform {
@@ -279,8 +299,32 @@ impl<'a> Field<'a> {
     }
 }
 
-fn clear(run: &Run, attempt: impl FnOnce() -> Result<()>) -> Result<()> {
+fn clear(run: &Run, target: Option<&Field<'_>>) -> Result<()> {
     // Never propagate SSH stdout or stderr from a secure field operation.
+    let attempt = || -> Result<()> {
+        let field = target.ok_or_else(invalid_field)?;
+        let id = field.identity();
+        let state = run.state()?;
+        if !crate::run::secret_bearing(&state)?
+            || !state["secret_pending_fields"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|v| v == &id))
+        {
+            return Err(invalid_field());
+        }
+        field.send(run, None)?;
+        run.modify(|s| {
+            let fields = s["secret_pending_fields"]
+                .as_array_mut()
+                .ok_or_else(invalid_field)?;
+            fields.retain(|v| v != &id);
+            if fields.is_empty() {
+                s["secret_field_cleared_at"] = json!(now());
+                s["secret_cleanup"] = json!("safe");
+            }
+            Ok(())
+        })
+    };
     if signals::cleanup(attempt).is_err() {
         let reason = "the verified secure field could not be cleared";
         // Disk or timeline errors must never strand a VM containing a value.
@@ -293,7 +337,7 @@ fn clear(run: &Run, attempt: impl FnOnce() -> Result<()>) -> Result<()> {
             "{reason}; the disposable VM was deleted without further capture"
         )));
     }
-    run.update(json!({"secret_field_cleared_at":now(), "secret_cleanup":"safe"}))
+    Ok(())
 }
 
 fn read_snapshot(run: &Run, app: &str, snapshot: &str, element_id: &str) -> Result<Value> {
@@ -317,7 +361,8 @@ fn read_snapshot(run: &Run, app: &str, snapshot: &str, element_id: &str) -> Resu
     if !path.is_file() {
         return Err(Error::usage("secret snapshot does not exist"));
     }
-    read_json(&path).map_err(|_| invalid_field())
+    let bytes = std::fs::read(path).map_err(|_| invalid_field())?;
+    crate::json::parse_ui(&bytes).map_err(|_| invalid_field())
 }
 
 pub fn action(
@@ -332,9 +377,11 @@ pub fn action(
     let Some(name) = name else {
         // A stale target is just as uncertain as a failed clear request.
         // Never type into a different window in an attempt to recover.
-        clear(run, || {
-            Field::select(run.platform, &state, &snapshot?, app, element_id)?.send(run, None)
-        })?;
+        let target = snapshot
+            .as_ref()
+            .ok()
+            .and_then(|v| Field::select(run.platform, &state, v, app, element_id).ok());
+        clear(run, target.as_ref())?;
         run.event(
             "Secure field cleared",
             "Cleared the verified secure field without retrieving a Keychain value.",
@@ -348,6 +395,11 @@ pub fn action(
     validate_name(name)?;
     let service = service(state["secret_scope"].as_str().unwrap_or_default())?;
     crate::run::secret_bearing(&state)?; // Fail closed on a malformed omission policy.
+    if state.get("secret_failure").is_some()
+        || state.get("secret_cleanup").is_some_and(|v| v != "safe")
+    {
+        return Err(Error::blocked("previous credential cleanup failed"));
+    }
     video::before_credential(run)?;
     collect::purge(run)?;
     let value = lookup(&run.config, &service, name)?;
@@ -356,6 +408,16 @@ pub fn action(
     // during an uncertain transfer must not re-enable diagnostic capture.
     run.modify(|state| {
         state["secret_bearing"] = json!(true);
+        if state.get("secret_pending_fields").is_none() {
+            state["secret_pending_fields"] = json!([]);
+        }
+        let fields = state["secret_pending_fields"]
+            .as_array_mut()
+            .ok_or_else(invalid_field)?;
+        let target = json!(field.identity());
+        if !fields.contains(&target) {
+            fields.push(target);
+        }
         // A previous clear cannot prove the new entry empty.
         if let Some(record) = state.as_object_mut() {
             record.remove("secret_cleanup");
@@ -387,7 +449,7 @@ pub fn action(
         Ok(writeln!(io::stdout(), "PASS")?)
     });
     if confirmed.and_then(|_| check_interrupted()).is_err() {
-        clear(run, || field.send(run, None))?;
+        clear(run, Some(&field))?;
         let _ = run.event(
             "Credential entry blocked",
             "Credential entry did not complete; the verified secure field was cleared before any further evidence capture.",

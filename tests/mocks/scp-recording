@@ -21,7 +21,10 @@ if [[ "$destination" == *:/tmp/maclab-artifacts/artifact.* ]]; then
 fi
 if [[ "$destination" != *:* && "$destination" != /dev/null ]]; then
   mkdir -p "${destination:h}"
-  if [[ "$*" == *':/usr/local/libexec/maclab/fixture-amd64.deb '* ]]; then
+  if [[ "$*" == *':/tmp/maclab-diagnostic-reports.tar.gz '* ]]; then
+    [[ ${MOCK_FAIL_ARCHIVE_PULL:-0} != 1 ]] || exit 1
+    print -r -- 'mock diagnostic archive' > "$destination"
+  elif [[ "$*" == *':/usr/local/libexec/maclab/fixture-amd64.deb '* ]]; then
     print -r -- "${MOCK_X64_FIXTURE_CONTENT:-mock amd64 fixture}" > "$destination"
   elif [[ "$destination" == */template-linux-x64/fixture.png ]]; then
     # 64x48 grayscale ramp for the simulated editor window.

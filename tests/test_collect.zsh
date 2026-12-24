@@ -30,6 +30,10 @@ fi
 
 case "$*" in
   *'/usr/bin/uname -a'*) print -u2 'probe failed'; exit 1 ;;
+  *'/usr/bin/tar -czf '*)
+    if [[ -n ${ARCHIVE_STATUS:-} ]]; then exit "$ARCHIVE_STATUS"; fi ;;
+  *'/usr/bin/loginctl list-sessions '*)
+    [[ ${DROP_SESSION_PROBE:-0} != 1 ]] || exit 255 ;;
   *'/usr/bin/journalctl --user-unit '*)
     # This last read must finish before the adapter marks evidence collected.
     /bin/sleep 0.1
@@ -83,6 +87,45 @@ for platform in macos linux windows; do
       done
       jq -e '.success' "$logs/interactive-bridge.json" >/dev/null ;;
   esac
+done
+
+# A stale successful timestamp, one dropped SSH call, or a failed archive
+# transfer must not let a later report override the failed attempt.
+for problem in first-setup retry-setup archive-ssh archive-scp optional-archive login-ssh; do
+  platform=macos
+  export mock=ssh
+  if [[ "$problem" == login-ssh ]]; then platform=linux; mock=ssh-linux; fi
+  id=$(new_run_for "$platform" "$problem")
+  mock_platform_owner "$platform" "$id"
+  export record=$(state_path "$id") bank="$temp/$problem"
+  mkdir "$bank"
+  jq '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at' "$record" > "$record.tmp"
+  mv "$record.tmp" "$record"
+  result=$(result_for "$id")
+  finish=(finish --run-id "$id" --status PASS --summary Done)
+  case "$problem" in
+    *-setup)
+      if [[ "$problem" == retry-setup ]]; then
+        exuvia collect --run-id "$id" >/dev/null
+        mv "$result/crashes" "$bank/previous-crashes"
+      fi
+      touch "$result/crashes"
+      expect_exit 2 exuvia "${finish[@]}" ;;
+    archive-ssh) ARCHIVE_STATUS=255 expect_exit 2 exuvia "${finish[@]}" ;;
+    archive-scp) MOCK_FAIL_ARCHIVE_PULL=1 expect_exit 2 exuvia "${finish[@]}" ;;
+    login-ssh) DROP_SESSION_PROBE=1 expect_exit 2 exuvia "${finish[@]}" ;;
+    optional-archive)
+      ARCHIVE_STATUS=1 exuvia "${finish[@]}" >/dev/null
+      jq -e '.outcome == "PASS" and .collected_at' "$record" >/dev/null
+      assert_file_contains "$result/timeline.jsonl" 'no diagnostic archive available'
+      continue ;;
+  esac
+  jq -e '.status == "deleted" and .outcome == "BLOCKED" and .collect_start_at and .collected_at == null' "$record" >/dev/null
+  [[ ! -e "$state/active/$platform" && ! -f "$result/crashes/diagnostic-reports.tar.gz" ]]
+  expect_exit 2 exuvia report --run-id "$id" --status PASS --summary Retry
+  if [[ "$problem" != retry-setup ]]; then
+    expect_exit 1 /usr/bin/grep -Fq 'Diagnostics collected' "$result/timeline.jsonl"
+  fi
 done
 
 # A guest-side probe may fail individually. Losing the connection cannot

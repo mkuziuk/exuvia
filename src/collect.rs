@@ -14,6 +14,11 @@ use std::time::Duration;
 /// The same policy runs before credential delivery and on later collection.
 /// Never follow a guest-provided link when removing previous diagnostics.
 pub fn purge(run: &Run) -> Result<()> {
+    if !run.has_results() {
+        return Err(Error::blocked(
+            "cannot verify original diagnostic destination",
+        ));
+    }
     let files: &[&str] = match run.platform {
         Platform::Macos => &[
             "logs/app-unified.log",
@@ -53,7 +58,14 @@ pub fn purge(run: &Run) -> Result<()> {
 }
 
 pub fn collect(run: &Run, app: &str, bundle_id: &str) -> Result<()> {
+    // Invalidate prior success before even preparing the destination. A
+    // later report must see a failed retry or an interrupted collection.
+    run.update(json!({"collect_start_at":now(), "collected_at":null}))?;
     check_interrupted()?;
+    run.check_guest()?;
+    if !run.has_results() {
+        return Err(Error::blocked("original evidence directory is unavailable"));
+    }
     let state = run.state()?;
     let sensitive = crate::run::secret_bearing(&state)?;
     let dir = safe_relative(&run.result, "logs")?;
@@ -70,8 +82,6 @@ pub fn collect(run: &Run, app: &str, bundle_id: &str) -> Result<()> {
         parallel: matches!(run.backend, Backend::Tart | Backend::Fusion)
             && state.get("hypervisor").is_some(),
     };
-    // A previous successful collection cannot certify a later failed one.
-    run.update(json!({"collect_start_at":now(), "collected_at":null}))?;
     let description = match run.platform {
         Platform::Macos => diagnostics.macos(app, bundle_id, transport::user(run, &state)?)?,
         Platform::Linux => {
@@ -83,13 +93,13 @@ pub fn collect(run: &Run, app: &str, bundle_id: &str) -> Result<()> {
         Platform::Windows => diagnostics.windows()?,
     };
     check_interrupted()?;
-    run.update(json!({"collected_at":now()}))?;
     let title = if sensitive {
         "Safe diagnostics collected"
     } else {
         "Diagnostics collected"
     };
-    run.event(title, description, Outcome::Pass)
+    run.event(title, description, Outcome::Pass)?;
+    run.update(json!({"collected_at":now()}))
 }
 
 struct Diagnostics<'a> {
@@ -100,6 +110,22 @@ struct Diagnostics<'a> {
 }
 
 impl Diagnostics<'_> {
+    fn timeout(&self) -> Result<Duration> {
+        Ok(Duration::from_secs(self.run.config.ssh_timeout()?))
+    }
+
+    // Absence of optional data is a normal guest-side result. An SSH
+    // failure, a killed process, or a timeout leaves collection incomplete.
+    fn optional(&self, args: &[&str]) -> Result<Option<String>> {
+        let output =
+            transport::with_timeout(self.timeout()?, || transport::output(self.run, args, None))?;
+        match output.status.code() {
+            None | Some(255) => Err(Error::blocked("lost SSH during diagnostic collection")),
+            Some(0) => Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned())),
+            _ => Ok(None),
+        }
+    }
+
     fn omitted(&self, message: &str) -> Result<()> {
         atomic_write(
             &self.dir.join("sensitive-evidence-skipped.txt"),
@@ -111,7 +137,7 @@ impl Diagnostics<'_> {
         check_interrupted()?;
         let path = self.dir.join(name);
         let mut command = transport::command(self.run, args)?;
-        let timeout = Duration::from_secs(self.run.config.ssh_timeout()?);
+        let timeout = self.timeout()?;
         // Stream large logs straight to private files. A nonzero probe exit
         // is useful evidence. Keep CLIXML and other stderr out of JSON.
         let status = atomic_file(&path, |out| {
@@ -246,10 +272,25 @@ impl Diagnostics<'_> {
             )?;
         }
         let archive = "/tmp/maclab-diagnostic-reports.tar.gz";
-        if transport::remote(run, &["/usr/bin/tar", "-czf", archive, "-C", &reports, "."]).is_ok() {
-            let target = safe_relative(&run.result, "crashes/diagnostic-reports.tar.gz")?;
-            let _ = transport::pull(run, archive, &target);
+        if self
+            .optional(&["/usr/bin/tar", "-czf", archive, "-C", &reports, "."])?
+            .is_none()
+        {
+            return Ok(
+                "Collected guest version, process, network, permission and log evidence. The guest had no diagnostic archive available.",
+            );
         }
+        let target = safe_relative(&run.result, "crashes/diagnostic-reports.tar.gz")?;
+        let pending = tempfile::NamedTempFile::new_in(target.parent().unwrap())?;
+        transport::with_timeout(self.timeout()?, || {
+            transport::pull(run, archive, pending.path())
+        })?;
+        if pending.as_file().metadata()?.len() == 0 {
+            return Err(Error::blocked(
+                "guest diagnostic archive was not transferred",
+            ));
+        }
+        pending.persist(target).map_err(|e| e.error)?;
         Ok("Collected guest version, process, network, permission, log, and crash evidence.")
     }
 
@@ -266,8 +307,8 @@ impl Diagnostics<'_> {
             ("listening-ports.txt", &["/usr/bin/ss", "-lntp"]),
         ])?;
         let login = "/usr/bin/loginctl";
-        if let Ok(sessions) =
-            transport::remote(run, &[login, "list-sessions", "--no-legend", "--no-pager"])
+        if let Some(sessions) =
+            self.optional(&[login, "list-sessions", "--no-legend", "--no-pager"])?
         {
             let mut candidates = sessions.lines().filter_map(|line| {
                 let mut fields = line.split_whitespace();
@@ -284,7 +325,8 @@ impl Diagnostics<'_> {
                 )?;
             }
         }
-        if let Ok(mut env) = tart::linux_env(run) {
+        {
+            let mut env = transport::with_timeout(self.timeout()?, || tart::linux_env(run))?;
             env.extend([tart::linux_ui(), "health".into(), "--json".into()]);
             self.probe(
                 "linux-ui-health.json",
@@ -306,7 +348,7 @@ impl Diagnostics<'_> {
         }
 
         let errors = "/home/admin/.xsession-errors";
-        if transport::remote(run, &["/usr/bin/test", "-f", errors]).is_ok() {
+        if self.optional(&["/usr/bin/test", "-f", errors])?.is_some() {
             self.probe("xsession-errors.txt", &["/usr/bin/cat", errors])?;
         }
         let unit = format!("maclab-app-{}", run.id);
@@ -373,9 +415,8 @@ impl Diagnostics<'_> {
                 &[r"C:\Windows\System32\netstat.exe", "-ano"],
             ),
         ])?;
-        if let Ok(health) = windows::health(self.run, 15) {
-            write_json(&self.dir.join("interactive-bridge.json"), &health)?;
-        }
+        let health = transport::with_timeout(self.timeout()?, || windows::health(self.run, 15))?;
+        write_json(&self.dir.join("interactive-bridge.json"), &health)?;
         if self.sensitive {
             self.omitted("Windows event logs, WER/crash artifacts, application logs, process command lines, and the verbose Windows Installer log were omitted because this run entered a Keychain credential.\n")?;
             return Ok(

@@ -40,6 +40,7 @@ suites=(
   test_kvm_controller.zsh
   test_workflow.zsh
   test_collect.zsh
+  test_secret.zsh
   test_video.zsh
   test_video_worker.py
   test_exuvia.zsh

@@ -2,12 +2,33 @@
 //! it reads stdin. Keep the whole process group cancellable until EOF.
 use crate::{Error, Result, check_interrupted};
 use rustix::process::{Pid, Signal, kill_process_group};
+use std::cell::Cell;
 use std::io::{IsTerminal, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdout, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
+
+thread_local! {
+    static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Bound a sequence of synchronous transfers, including any nested lease
+/// refreshes. Each invocation gets only the time left in the original budget.
+pub(crate) fn with_timeout<T>(limit: Duration, action: impl FnOnce() -> Result<T>) -> Result<T> {
+    struct Restore(Option<Instant>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DEADLINE.set(self.0);
+        }
+    }
+    let previous = DEADLINE.get();
+    let _restore = Restore(previous);
+    let end = Instant::now() + limit;
+    DEADLINE.set(Some(previous.map_or(end, |old| old.min(end))));
+    action()
+}
 
 enum Mode<'a> {
     Foreground,
@@ -67,6 +88,13 @@ fn execute(
     read: impl FnOnce(ChildStdout) -> Result<()> + Send,
 ) -> Result<(ExitStatus, Vec<u8>)> {
     check_interrupted()?;
+    let timeout = match DEADLINE.get() {
+        Some(end) => {
+            let remaining = end.saturating_duration_since(Instant::now());
+            Some(timeout.map_or(remaining, |t| t.min(remaining)))
+        }
+        None => timeout,
+    };
     if timeout == Some(Duration::ZERO) {
         return Err(Error::new(124, "guest command timed out"));
     }
@@ -197,6 +225,21 @@ impl ChildGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_timeouts_can_only_shorten_the_budget_and_restore_it_on_error() {
+        let result = with_timeout(Duration::ZERO, || {
+            let outer = DEADLINE.get();
+            let nested = with_timeout(Duration::from_secs(30), || {
+                assert_eq!(DEADLINE.get(), outer);
+                exchange(&mut Command::new("/usr/bin/true"), None, None)
+            });
+            assert_eq!(DEADLINE.get(), outer);
+            nested
+        });
+        assert_eq!(result.unwrap_err().code, 124);
+        assert_eq!(DEADLINE.get(), None);
+    }
 
     #[test]
     fn large_streams_and_input_are_drained_independently() {
