@@ -423,6 +423,12 @@ class Runner:
             check(s['uuid'] not in self.inventory() and s['vm_name'] not in self.domain_names()
                   and not Path(s['vm_dir']).exists(), 'deleted run reappeared')
             self.qemu_absent(s)
+            # A crash can split the durable deletion proof from slot release.
+            # A later owner may already be using the same worker.
+            active = self.root / 'active.json'
+            owner = 'run:' + s['run_id']
+            if active.exists() and self.read(active)['owner'] == owner:
+                self.release(owner)
             return s
         try:
             active = self.root / 'active.json'

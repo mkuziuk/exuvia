@@ -203,6 +203,21 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.hypervisor.domains[s['uuid']]['xml'], old_xml)
         self.assertEqual(self.hypervisor.domains[s['uuid']]['state'], 'shut off')
 
+    def test_reap_releases_only_the_deleted_runs_residual_slot(self):
+        s = self.start()
+        with patch.object(self.runner, 'release', side_effect=SystemExit):
+            with self.assertRaises(SystemExit):
+                self.runner.down(self.request)
+        self.assertEqual(self.runner.record(self.request)['status'], 'deleted')
+        self.clock = s['expires_at'] + 1
+        with patch.object(self.runner, 'qemu_absent', side_effect=kvm.Blocked('still running')):
+            with self.assertRaises(kvm.Blocked):
+                self.runner.reap()
+        self.assertEqual(self.runner.reap(), {'reaped': [s['run_id']]})
+        self.start(run_id='later', owner=str(uuid.uuid4()))
+        self.assertEqual(self.runner.down(self.request)['status'], 'deleted')
+        self.assertEqual(self.runner.read(self.runner.root / 'active.json')['owner'], 'run:later')
+
     def test_deleted_record_rechecks_reused_domain_name(self):
         s = self.start()
         xml = self.hypervisor.domains[s['uuid']]['xml']
