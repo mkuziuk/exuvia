@@ -81,11 +81,12 @@ impl Connection {
         }
         let state = run.state()?;
         checked_identity(&state, run.platform, &run.id, signals::cleaning())?;
-        if !signals::cleaning() {
-            if !matches!(state["status"].as_str(), Some("starting" | "running")) {
-                return Err(Error::blocked("the recorded guest is no longer active"));
-            }
-            run.check_access(&state)?;
+        // A persisted address alone never authorizes guest access, even
+        // for older records or during a shutdown request.
+        crate::lock::require_owner(run)?;
+        if !signals::cleaning() && !matches!(state["status"].as_str(), Some("starting" | "running"))
+        {
+            return Err(Error::blocked("the recorded guest is no longer active"));
         }
         // If -i names a missing file, OpenSSH can fall back to default keys.
         if !run.config.ssh_key.is_file() {

@@ -130,16 +130,7 @@ impl Run {
         if state["status"] != Status::Running.as_str() {
             return Err(Error::blocked("this command requires a running guest"));
         }
-        self.check_access(&state)
-    }
-
-    /// Old records can lack a reservation. Every new controller startup
-    /// persists its intent before claiming the slot and must still own it.
-    pub fn check_access(&self, state: &Value) -> Result<()> {
-        if !crate::lock::owns(self)? && state.get("start_requested_at").is_some() {
-            return Err(Error::blocked("run lost its platform reservation"));
-        }
-        Ok(())
+        crate::lock::require_owner(self)
     }
 
     fn check_operational(&self) -> Result<Value> {

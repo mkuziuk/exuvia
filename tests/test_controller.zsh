@@ -94,6 +94,21 @@ exuvia cleanup --run-id "$id" >/dev/null
 jq -e '.status == "deleted" and .video.status == "failed"' "$record" >/dev/null
 [[ ! -e "$state/active/linux" && ! -e "$destination" ]]
 
+# The old controller also held a platform lock for a running guest. An old
+# address left behind without the reservation must never be reused.
+id=$(new_run_for linux old-unlocked)
+exuvia up --run-id "$id" >/dev/null
+record=$(state_path "$id")
+jq 'del(.start_requested_at, .tart_clone_confirmed)' "$record" > "$record.tmp"
+mv "$record.tmp" "$record"
+mv "$state/active/linux" "$temp/old-slot"
+: > "$mock_root/ssh-commands"
+expect_exit 2 exuvia exec --run-id "$id" -- hostname
+expect_exit 2 exuvia collect --run-id "$id"
+[[ ! -s "$mock_root/ssh-commands" ]]
+mv "$temp/old-slot" "$state/active/linux"
+exuvia cleanup --run-id "$id" >/dev/null
+
 # The shell locked the platform before the inventory check. A crash there
 # leaves the same record as a crash during clone. Neither gives us proof
 # that a same-named destination belongs to this run.

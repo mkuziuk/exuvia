@@ -86,6 +86,9 @@ exit "$MOCK_BRIDGE_STATUS"
         self.result = Path(record["result_dir"])
         record.update(ip="192.0.2.20", status="running")
         self.state.write_text(json.dumps(record))
+        slot = self.root / "state/active/windows"
+        slot.mkdir(parents=True)
+        (slot / "owner").write_text("run:fixture-run\n")
 
     def cli(
         self, command: str, *args: str, reply: str = "", status: int = 0

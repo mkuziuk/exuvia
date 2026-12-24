@@ -55,6 +55,7 @@ for platform in macos linux windows; do
     windows) export mock=ssh-windows ;;
   esac
   id=$(new_run_for "$platform" "collect-$platform")
+  mock_platform_owner "$platform" "$id"
   export record=$(state_path "$id")
   jq '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at' "$record" > "$record.tmp"
   mv "$record.tmp" "$record"
@@ -87,6 +88,7 @@ done
 # A guest-side probe may fail individually. Losing the connection cannot
 # certify collection, even when an earlier attempt had completed.
 id=$(new_run_for windows lost-transport)
+mock_platform_owner windows "$id"
 export record=$(state_path "$id") bank="$temp/disconnected" mock=ssh-windows
 mkdir "$bank"
 jq '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at | .collected_at = .started_at' \
@@ -101,6 +103,7 @@ expect_exit 1 /usr/bin/grep -Fq 'Diagnostics collected' "$(result_for "$id")/tim
 # block collection without guest calls. Finish still owns teardown.
 for problem in malformed missing reset omitted; do
   id=$(new_run_for linux "invalid-omissions-$problem")
+  mock_platform_owner linux "$id"
   export record=$(state_path "$id") bank="$temp/$problem"
   mkdir "$bank"
   jq --arg problem "$problem" '
@@ -119,6 +122,7 @@ done
 # Interrupt finish during overlapping probes. Every child must be reaped
 # and every partial log removed before finish reports the blocked result.
 id=$(new_run_for linux interrupted-collection)
+mock_platform_owner linux "$id"
 export record=$(state_path "$id") bank="$temp/interrupted" mock=held
 mkdir "$bank"
 jq '.ip = "192.0.2.20" | .status = "running"' "$record" > "$record.tmp"
@@ -148,6 +152,7 @@ jq -e '.status == "deleted" and .outcome == "BLOCKED" and .collected_at == null'
 # A live SSH process can also stop responding without an interrupt. Each
 # probe has a deadline, so finish can still reap the group and delete the VM.
 id=$(new_run_for linux stalled-collection)
+mock_platform_owner linux "$id"
 export record=$(state_path "$id") bank="$temp/stalled" mock=held
 mkdir "$bank"
 jq '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at' "$record" > "$record.tmp"
@@ -169,8 +174,12 @@ cat > "$MACLAB_RUNNER_SSH_BIN" <<'MOCK'
 #!/bin/zsh
 set -eu
 print -r -- "$*" >> "$bank/renewals"
-jq -ce 'select(.protocol == 1 and .action == "state") |
-  {protocol:1, success:true, result:{owner, run_id, platform, status:"running", ip:"192.0.2.10"}}'
+jq -ce 'select(.protocol == 1) |
+  {protocol:1, success:true, result:({owner, run_id, platform} +
+    if .action == "state" then {status:"running", ip:"192.0.2.10"}
+    elif .action == "down" then {status:"deleted",
+      cleanup_proof:{domain_absent:true, qemu_absent:true, disk_absent:true}}
+    else error("unexpected worker action") end)}'
 MOCK
 cat > "$MACLAB_SSH_BIN" <<'MOCK'
 #!/bin/zsh
@@ -191,6 +200,7 @@ for mode in kvm legacy; do
     print -r -- '{"linux":{"host":"mock-runner.invalid","hypervisor":"kvm","architecture":"x86_64"}}' > "$MACLAB_TARGETS_FILE"
   fi
   id=$(new_run_for linux "collect-$mode")
+  mock_platform_owner linux "$id"
   unset MACLAB_TARGETS_FILE
   record=$(state_path "$id")
   jq '.ip = "192.0.2.10" | .status = "running" |
@@ -211,5 +221,6 @@ for mode in kvm legacy; do
     [[ ! -e "$bank/renewals" ]]
     expect_exit 1 grep -Fq 'ProxyCommand=' "$bank/calls"
   fi
+  exuvia cleanup --run-id "$id" >/dev/null
 done
 print -r -- 'PASS: overlapping local diagnostics, evidence, and serial remote collection'

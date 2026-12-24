@@ -454,6 +454,7 @@ done
 
 install_id=windows-install
 new_run_for windows "$install_id" >/dev/null
+mock_platform_owner windows "$install_id"
 update_state "$install_id" '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at'
 : > "$mock_root/scp-commands"
 : > "$mock_root/ssh-windows-commands"
@@ -617,6 +618,7 @@ exuvia collect --run-id "$install_id" --app MaclabFixture >/dev/null
 expect_exit 1 /usr/bin/grep -Eq 'Get-WinEvent|Windows\\\\WER' "$mock_root/ssh-windows-commands"
 [[ ! -e "$secret_result/logs/windows-application-events.json" ]]
 [[ ! -e "$secret_result/logs/windows-error-reporting.json" ]]
+exuvia cleanup --run-id "$install_id" >/dev/null
 
 # If both uncertain entry and secure clear fail, cleanup dispatches to Fusion
 # and deletes the Windows clone before any further capture.
@@ -653,6 +655,7 @@ expect_exit 2 exuvia finish --run-id "$stale_id" --status PASS --summary Unsafe
 # Non-secret collection retains the expected baseline Windows diagnostic set.
 diagnostic_id=windows-diagnostics
 new_run_for windows "$diagnostic_id" >/dev/null
+mock_platform_owner windows "$diagnostic_id"
 update_state "$diagnostic_id" '.ip = "192.0.2.20" | .status = "running"'
 diagnostic_result=$(result_for "$diagnostic_id")
 exuvia collect --run-id "$diagnostic_id" --app MaclabFixture >/dev/null
@@ -661,7 +664,6 @@ for relative in logs/windows-version.json logs/processes.json logs/listening-por
   [[ -f "$diagnostic_result/$relative" ]]
 done
 
-exuvia cleanup --run-id "$install_id" >/dev/null
 exuvia cleanup --run-id "$diagnostic_id" >/dev/null
 report=$(exuvia report --run-id "$install_id" --status PASS --summary 'Mock Windows gate completed.')
 assert_file_contains "$report" 'Windows 11 ARM smoke gate only'

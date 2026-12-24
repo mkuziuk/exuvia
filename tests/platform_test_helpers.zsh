@@ -143,6 +143,13 @@ state_path() {
   print -r -- "$state/runs/$1/state.json"
 }
 
+# Used only by fixtures that synthesize the running state without calling up.
+mock_platform_owner() {
+  mkdir -p "$state/active"
+  mkdir "$state/active/$1"
+  print -r -- "run:$2" > "$state/active/$1/owner"
+}
+
 # Minimal PE32+ header for a controller check. The mock installer never
 # executes the file. The optional third argument models a renamed DLL.
 mock_pe() {

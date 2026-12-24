@@ -80,6 +80,7 @@ done
 cp "$MACLAB_HOME/config/targets.json" "$MACLAB_TARGETS_FILE"
 for platform in linux windows; do
   id="remote-$platform"
+  mock_platform_owner "$platform" "$id"
   file=$(state_path "$id")
   owner=$(jq -r '.runner_owner' "$file")
   jq '.ip = "192.0.2.10" | .runner_lease_at = 0 | .status = "running" | .architecture = "x86_64"' "$file" > "$file.tmp"

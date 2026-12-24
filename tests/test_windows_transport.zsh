@@ -10,6 +10,7 @@ platform_test_setup
 export MACLAB_SSH_BIN="$MACLAB_HOME/tests/mocks/ssh-windows"
 
 new_run_for windows windows-transport >/dev/null
+mock_platform_owner windows windows-transport
 state_file=$(state_path windows-transport)
 tmp_state="$state_file.tmp.test"
 /usr/bin/jq '
