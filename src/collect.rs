@@ -1,8 +1,8 @@
 //! Independent, read-only diagnostics can overlap locally. Every remote
 //! operation may renew a shared KVM lease, so those reads stay serial.
 use crate::{
-    Backend, Error, Outcome, Platform, Result, Run, atomic_file, atomic_write, check_interrupted,
-    now, safe_relative, tart, transport, windows, write_json,
+    Backend, Error, Outcome, Platform, Result, Run, atomic_file, atomic_file_in, atomic_write,
+    check_interrupted, now, safe_relative, tart, transport, windows, write_json,
 };
 use serde_json::json;
 use std::fs::{self, File};
@@ -140,12 +140,20 @@ impl Diagnostics<'_> {
         let timeout = self.timeout()?;
         // Stream large logs straight to private files. A nonzero probe exit
         // is useful evidence. Keep CLIXML and other stderr out of JSON.
-        let status = atomic_file(&path, |out| {
+        // SIGKILL skips tempfile cleanup. Stage pre-credential streams in
+        // the run's disposable crash directory so purge removes unfinished
+        // probes too, without guessing which hidden files in logs we own.
+        let stage = if self.sensitive {
+            self.dir.clone()
+        } else {
+            safe_relative(&self.run.result, "crashes")?
+        };
+        let status = atomic_file_in(&stage, &path, |out| {
             command.stdout(out.try_clone()?);
             let mut capture =
                 |err: &mut File| transport::status(command.stderr(err.try_clone()?), None, timeout);
             if name.ends_with(".json") {
-                atomic_file(&path.with_extension("stderr.log"), capture)
+                atomic_file_in(&stage, &path.with_extension("stderr.log"), capture)
             } else {
                 capture(out)
             }
@@ -325,7 +333,8 @@ impl Diagnostics<'_> {
                 )?;
             }
         }
-        {
+        // Linux health takes a desktop screenshot, even without a path.
+        if !self.sensitive {
             let mut env = transport::with_timeout(self.timeout()?, || tart::linux_env(run))?;
             env.extend([tart::linux_ui(), "health".into(), "--json".into()]);
             self.probe(
@@ -343,7 +352,7 @@ impl Diagnostics<'_> {
         if self.sensitive {
             self.omitted("System and user journals, coredump listings and payloads, .xsession-errors, and application-unit logs were omitted because this run entered a Keychain credential.\n")?;
             return Ok(
-                "Collected Linux process, network, version, session, and UI health evidence; sensitive logs and cores were omitted.",
+                "Collected Linux process, network, version and session evidence. Omitted desktop capture, sensitive logs and cores.",
             );
         }
 

@@ -243,7 +243,10 @@ fn failed_ui(run: &Run, launch: bool) -> Result<()> {
             state["ui_failure_evidence_count"] = json!(index);
             Ok(())
         })?;
-        tart::blocked_evidence(run, index)?;
+        let budget = run.config.ui_timeout()?.min(run.config.ssh_timeout()?);
+        transport::with_timeout(std::time::Duration::from_secs(budget), || {
+            tart::blocked_evidence(run, index)
+        })?;
     }
     Ok(())
 }

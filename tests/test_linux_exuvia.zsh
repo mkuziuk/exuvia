@@ -260,6 +260,16 @@ expect_exit 1 env MOCK_LINUX_UI_FAIL_SEE=1 MOCK_FAIL_PULL=1 "$MACLAB_HOME/bin/ex
   --run-id "$install_id" -- see --app 'Maclab Fixture' --json --path /tmp/blocked.png
 [[ ! -e "$install_result/evidence/post-launch-blocked-2.png" ]]
 /usr/bin/jq -e '.success == true' "$install_result/evidence/post-launch-blocked-2-windows.json" >/dev/null
+cat > "$temp/slow-scp" <<'MOCK'
+#!/bin/zsh
+touch "$MOCK_MACLAB_ROOT/scp-started"
+sleep 4
+touch "$MOCK_MACLAB_ROOT/scp-finished"
+MOCK
+chmod +x "$temp/slow-scp"
+expect_exit 1 env MACLAB_SCP_BIN="$temp/slow-scp" MACLAB_SSH_TIMEOUT_SECONDS=1 MOCK_LINUX_UI_FAIL_SEE=1 \
+  "$MACLAB_HOME/bin/exuvia" ui --run-id "$install_id" -- see --app 'Maclab Fixture' --json --path /tmp/blocked.png
+[[ -e "$mock_root/scp-started" && ! -e "$mock_root/scp-finished" ]]
 exuvia cleanup --run-id "$install_id" >/dev/null
 
 # Secret entry uses stdin only. Marking a Linux run secret-bearing immediately
@@ -269,6 +279,23 @@ new_run_for linux "$secret_id" >/dev/null
 exuvia up --run-id "$secret_id" >/dev/null
 secret_result=$(result_for "$secret_id")
 "$MACLAB_HOME/tests/mocks/linux-ui" see > "$secret_result/evidence/login-form.json"
+# Leave an unpublished journal stream behind by killing the collector.
+cat > "$temp/journal-crash" <<'MOCK'
+#!/bin/zsh
+set -eu
+if [[ "$*" == *'/usr/bin/journalctl --user-unit '* && $PPID == "$MOCK_CONTROLLER_PID" ]]; then
+  print -r -- unfinished-journal
+  kill -KILL "$MOCK_CONTROLLER_PID"
+  exit 0
+fi
+exec "$MACLAB_HOME/tests/mocks/ssh-linux" "$@"
+MOCK
+chmod +x "$temp/journal-crash"
+rc=0
+MACLAB_SSH_BIN="$temp/journal-crash" /bin/zsh -c 'export MOCK_CONTROLLER_PID=$$; exec "$@"' test \
+  "$MACLAB_HOME/bin/exuvia" collect --run-id "$secret_id" >/dev/null || rc=$?
+[[ $rc == 137 ]]
+grep -Rq unfinished-journal "$secret_result"
 mkdir -p "$secret_result/crashes"
 for name in system-journal.txt user-journal.txt coredumps.txt xsession-errors.txt app-unit.log; do
   print -r -- sensitive-placeholder > "$secret_result/logs/$name"
@@ -329,6 +356,7 @@ for name in system-journal.txt user-journal.txt coredumps.txt xsession-errors.tx
   [[ ! -e "$secret_result/logs/$name" ]]
 done
 [[ ! -e "$secret_result/crashes" ]]
+expect_exit 1 grep -Rq unfinished-journal "$secret_result"
 
 exuvia ui --run-id "$secret_id" --timeout 60 -- \
   app launch desktop:com.maclab.fixture.desktop --wait-until-ready --json >/dev/null
@@ -341,7 +369,7 @@ expect_exit 1 env MOCK_LINUX_UI_FAIL_SEE=1 "$MACLAB_HOME/bin/exuvia" ui \
 : > "$mock_root/ssh-commands"
 exuvia collect --run-id "$secret_id" --app 'Maclab Fixture' >/dev/null
 [[ -f "$secret_result/logs/sensitive-evidence-skipped.txt" ]]
-expect_exit 1 /usr/bin/grep -Eq 'journalctl|coredumpctl|xsession-errors|maclab-app-linux-secret' "$mock_root/ssh-commands"
+expect_exit 1 /usr/bin/grep -Eq 'journalctl|coredumpctl|xsession-errors|maclab-app-linux-secret|maclab-linux-ui health' "$mock_root/ssh-commands"
 for name in system-journal.txt user-journal.txt coredumps.txt xsession-errors.txt app-unit.log; do
   [[ ! -e "$secret_result/logs/$name" ]]
 done

@@ -202,6 +202,14 @@ pub fn atomic_file<T>(path: &Path, write: impl FnOnce(&mut File) -> Result<T>) -
     let parent = path
         .parent()
         .ok_or_else(|| Error::blocked("missing file parent"))?;
+    atomic_file_in(parent, path, write)
+}
+
+pub fn atomic_file_in<T>(
+    parent: &Path,
+    path: &Path,
+    write: impl FnOnce(&mut File) -> Result<T>,
+) -> Result<T> {
     if path.is_symlink() {
         return Err(Error::blocked(format!(
             "refusing to replace symlink: {}",
