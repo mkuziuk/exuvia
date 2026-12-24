@@ -705,7 +705,7 @@ exuvia cleanup --run-id "$install_id" >/dev/null
 unsafe_id=windows-secret-unsafe
 new_run_for windows "$unsafe_id" >/dev/null
 update_state "$unsafe_id" '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at |
-  .windows_hwnd = "0x00123456" | .windows_window_title = "Maclab Fixture"'
+  .windows_app = "MaclabFixture" | .windows_hwnd = "0x00123456" | .windows_window_title = "Maclab Fixture"'
 unsafe_result=$(result_for "$unsafe_id")
 /bin/cp "$secret_result/evidence/login-form.json" "$unsafe_result/evidence/login-form.json"
 prepare_mock_windows_vm "$unsafe_id"
@@ -721,7 +721,7 @@ expect_exit 2 env MOCK_WINDOWS_SECRET_TYPE_FAIL=1 MOCK_WINDOWS_SECRET_CLEAR_FAIL
 stale_id=windows-stale-secret
 new_run_for windows "$stale_id" >/dev/null
 update_state "$stale_id" '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at |
-  .windows_hwnd = "0x00123456" | .windows_window_title = "Maclab Fixture"'
+  .windows_app = "MaclabFixture" | .windows_hwnd = "0x00123456" | .windows_window_title = "Maclab Fixture"'
 cp "$secret_result/evidence/login-form.json" "$(result_for "$stale_id")/evidence/login-form.json"
 prepare_mock_windows_vm "$stale_id"
 field=(--run-id "$stale_id" --app MaclabFixture --snapshot evidence/login-form.json --element-id PasswordInput)

@@ -148,6 +148,13 @@ impl<'a> Field<'a> {
         id: &'a str,
     ) -> Result<Self> {
         let data = &snapshot["data"];
+        let recipient = match platform {
+            Platform::Macos => &data["application_name"],
+            Platform::Linux | Platform::Windows => &data["app"],
+        };
+        if recipient != app || (platform == Platform::Windows && state["windows_app"] != app) {
+            return Err(invalid_field());
+        }
         let snapshot_id = data["snapshot_id"].as_str().ok_or_else(invalid_field)?;
         let title = match data.get("window_title") {
             Some(Value::String(s)) => s.as_str(),
@@ -497,9 +504,10 @@ mod tests {
 
     #[test]
     fn windows_field_must_still_belong_to_the_observed_window() {
-        let state = json!({"windows_hwnd":"42", "windows_window_title":"Title"});
+        let state =
+            json!({"windows_app":"App","windows_hwnd":"42", "windows_window_title":"Title"});
         let mut snapshot = json!({"success": true, "data": {
-            "snapshot_id":"id", "window_title":"Title", "windows":[{"hwnd":42,"title":"Title"}],
+            "app":"App", "snapshot_id":"id", "window_title":"Title", "windows":[{"hwnd":42,"title":"Title"}],
             "ui_elements":[{
                 "id":"Login", "automation_id":"Login", "is_actionable":true,
                 "role_description":"secure text field", "window_hwnd":42,

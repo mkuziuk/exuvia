@@ -15,7 +15,7 @@ new_form() {
   record=$(state_path "$id")
   result=$(result_for "$id")
   jq '.status="running" | .ready_at=.started_at | .ip="192.0.2.20" |
-      if .platform=="windows" then .windows_hwnd="42" | .windows_window_title="Fixture" else . end' \
+      if .platform=="windows" then .windows_app="Fixture" | .windows_hwnd="42" | .windows_window_title="Fixture" else . end' \
     "$record" > "$record.tmp"
   mv "$record.tmp" "$record"
   case "$platform" in
@@ -36,7 +36,7 @@ new_form() {
     def field($name; $x):
       {id:$name, automation_id:$name, is_actionable:true, role_description:"secure text field",
        window_hwnd:42, bounds:{x:$x,y:200,width:60,height:30}};
-    {success:true, data:{snapshot_id:"form-id", window_title:"Fixture",
+    {success:true, data:{snapshot_id:"form-id", app:"Fixture", application_name:"Fixture", window_title:"Fixture",
       windows:[{hwnd:42,title:"Fixture"}], ui_elements:[field("ControlA";10),field("ControlB";110)]}}' > "$snapshot"
   field_args=(--run-id "$id" --app Fixture --snapshot evidence/form.json)
   : > "$mock_root/secret-clear-argv"
@@ -55,6 +55,17 @@ assert_unsafe_deletion() {
   [[ ! -e "$state/active/$platform" ]]
   expect_exit 2 exuvia report --run-id "$id" --status PASS --summary Unsafe
 }
+
+for platform in macos linux windows; do
+  new_form "$platform" "wrong-recipient-$platform"
+  : > "$mock_root/security-args"
+  expect_exit 2 exuvia secret type --run-id "$id" --name fixture.password --app Other \
+    --snapshot evidence/form.json --element-id ControlA
+  [[ ! -s "$mock_root/security-args" ]]
+  enter_field ControlA
+  expect_exit 2 exuvia secret clear --run-id "$id" --app Other --snapshot evidence/form.json --element-id ControlA
+  assert_unsafe_deletion
+done
 
 # A valid second password element cannot attest to clearing the first.
 new_form macos other-field

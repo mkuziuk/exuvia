@@ -217,7 +217,7 @@ for platform in macos windows; do
     : > "$mock_root/windows-argv-lines"
   else
     app='Maclab Fixture' element=elem-secure
-    jq -n '{success:true, data:{snapshot_id:"snapshot-login",window_title:"Maclab Fixture",
+    jq -n '{success:true, data:{snapshot_id:"snapshot-login",application_name:"Maclab Fixture",window_title:"Maclab Fixture",
       ui_elements:[{id:"elem-secure",is_actionable:true,role_description:"secure text field",
       bounds:{x:100,y:200,width:300,height:30}}]}}' > "$result/evidence/login-form.json"
   fi

@@ -52,7 +52,12 @@ pub fn observe(run: &Run, name: &str, app: &str, title: &str, window: &str) -> R
         &data.observation["target"]["window_id"],
         &data.windows[0]["hwnd"],
     ]);
-    if (!title.is_empty() && data.window_title.as_deref() != Some(title))
+    let reported = match run.platform {
+        Platform::Macos => data.application_name.as_deref(),
+        Platform::Linux | Platform::Windows => data.app.as_deref(),
+    };
+    if reported != Some(app)
+        || (!title.is_empty() && data.window_title.as_deref() != Some(title))
         || (!window.is_empty() && !same_id(id, window))
     {
         return Err(Error::blocked("screenshot target did not match"));
@@ -60,12 +65,8 @@ pub fn observe(run: &Run, name: &str, app: &str, title: &str, window: &str) -> R
 
     let mut controls = data.ui_elements.iter().filter_map(control);
     let shown: Vec<_> = controls.by_ref().take(32).collect();
-    let reported = data
-        .application_name
-        .or(data.app)
-        .unwrap_or_else(|| app.to_owned());
     Ok(json!({
-        "app": reported, "window_title":data.window_title, "window_id":id,
+        "app": app, "window_title":data.window_title, "window_id":id,
         "snapshot_id":data.snapshot_id, "screenshot":checkpoint.png,
         "accessibility":checkpoint.png.with_extension("json"), "controls":shown, "remaining":controls.count()
     }))

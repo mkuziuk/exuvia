@@ -99,6 +99,7 @@ fn see(run: &Run, timeout: u64, args: &[&str]) -> Result<Value> {
     {
         return Err(invalid());
     }
+    tree["app"] = json!(app);
     tree["screenshot"] = image;
     let normalized = normalize(run, "see", tree, true)?;
     window.persist(run, app)?;
