@@ -209,10 +209,10 @@ pub fn install(run: &Run, artifact: &Path, app_name: &str) -> Result<String> {
     // Keep the run-scoped MSI log even when resolution or the installer
     // fails. Credentials disable this evidence, including on later installs.
     if extension == "msi" && !sensitive {
-        let _ = transport::pull(
+        let _ = transport::pull_evidence(
             run,
             &format!(r"{root}\install\msiexec.log"),
-            &run.result.join("install/msiexec.log"),
+            "install/msiexec.log",
         );
     }
     let output = output?;

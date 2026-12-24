@@ -71,6 +71,36 @@ PY
 exuvia up --run-id "$id" >/dev/null
 jq -e '.status == "running" and .extension.kept == [null,1,false,"value"]' "$record" >/dev/null
 
+# A failed transfer cannot truncate prior evidence. When the destination is
+# a directory, SCP selects the child names, including any nested collisions.
+destination=$(result_for "$id")
+cat > "$temp/receive" <<'MOCK'
+#!/bin/zsh
+set -eu
+dest=${@[-1]}
+if [[ -d "$dest" ]]; then
+  mkdir -p "$dest/group"
+  dest="$dest/group/guest.txt"
+fi
+print -r -- incoming > "$dest"
+exit "${MOCK_RECEIVE_EXIT:-0}"
+MOCK
+chmod +x "$temp/receive"
+print -r -- complete > "$destination/evidence/last.txt"
+receive=(env MACLAB_SCP_BIN="$temp/receive" "$MACLAB_HOME/bin/exuvia" pull --run-id "$id" /tmp/file)
+MOCK_RECEIVE_EXIT=1 expect_exit 2 "${receive[@]}" evidence/last.txt
+[[ $(<"$destination/evidence/last.txt") == complete ]]
+expect_exit 64 "${receive[@]}" "$destination/evidence/last.txt"
+expect_exit 2 "${receive[@]}" known_hosts
+mkdir -p "$destination/evidence/group"
+print -r -- untouched > "$temp/unrelated"
+ln -s "$temp/unrelated" "$destination/evidence/group/guest.txt"
+expect_exit 2 "${receive[@]}" evidence
+[[ $(<"$temp/unrelated") == untouched ]]
+rm "$destination/evidence/group/guest.txt"
+"${receive[@]}" evidence >/dev/null
+[[ $(<"$destination/evidence/group/guest.txt") == incoming ]]
+
 # Redirecting evidence must never redirect cleanup writes, strand the guest
 # or allow a PASS when its evidence disappeared.
 destination=$(result_for "$id")

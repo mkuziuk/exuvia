@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::fs;
 use std::net::IpAddr;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -371,10 +371,10 @@ pub fn push(run: &Run, local: &Path, remote: &str) -> Result<()> {
     transfer(run, &local, remote, Direction::Push)
 }
 
-pub fn pull(run: &Run, remote: &str, destination: &Path) -> Result<()> {
-    let relative = destination
-        .strip_prefix(&run.result)
-        .map_err(|_| Error::usage("result destination must stay inside the run directory"))?;
+fn pull_destination(run: &Run, relative: &Path) -> Result<PathBuf> {
+    if !run.has_results() {
+        return Err(Error::blocked("original evidence directory is unavailable"));
+    }
     let destination = safe_relative(&run.result, checked_path(relative)?)?;
     // Compare inodes so a different spelling on case-insensitive volumes
     // cannot turn the next SSH trust decision into guest-controlled input.
@@ -390,8 +390,51 @@ pub fn pull(run: &Run, remote: &str, destination: &Path) -> Result<()> {
         }
         _ => return Err(Error::blocked("unsafe guest transfer destination")),
     }
-    fs::create_dir_all(destination.parent().unwrap())?;
+    Ok(destination)
+}
+
+// Checkpoints and diagnostic archives already own private staging files.
+pub fn pull(run: &Run, remote: &str, destination: &Path) -> Result<()> {
+    let relative = destination
+        .strip_prefix(&run.result)
+        .map_err(|_| Error::usage("result destination must stay inside the run directory"))?;
+    let destination = pull_destination(run, relative)?;
+    if !destination.is_file() {
+        return Err(Error::blocked("expected a staging file for guest evidence"));
+    }
     transfer(run, &destination, remote, Direction::Pull)
+}
+
+/// SCP chooses the leaf name for a directory pull. Give it an empty tree,
+/// then check every actual destination before merging into existing evidence.
+pub fn pull_evidence(run: &Run, remote: &str, relative: &str) -> Result<PathBuf> {
+    let destination = pull_destination(run, Path::new(relative))?;
+    let stage = tempfile::tempdir_in(&run.result)?;
+    let source = stage.path().join(destination.file_name().unwrap());
+    if destination.is_dir() {
+        fs::create_dir(&source)?;
+    }
+    transfer(run, &source, remote, Direction::Pull)?;
+
+    let mut pending = vec![(source, PathBuf::from(relative))];
+    while let Some((from, path)) = pending.pop() {
+        check_interrupted()?;
+        let to = pull_destination(run, &path)?;
+        let meta = from.symlink_metadata()?;
+        if meta.is_dir() {
+            fs::create_dir_all(&to)?;
+            for entry in fs::read_dir(from)? {
+                let entry = entry?;
+                pending.push((entry.path(), path.join(entry.file_name())));
+            }
+        } else if meta.is_file() && meta.nlink() == 1 {
+            fs::create_dir_all(to.parent().unwrap())?;
+            fs::rename(from, to)?;
+        } else {
+            return Err(Error::blocked("unexpected file type in guest transfer"));
+        }
+    }
+    Ok(destination)
 }
 
 #[cfg(test)]

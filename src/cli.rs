@@ -11,8 +11,8 @@ use uuid::Uuid;
 
 use crate::{
     Backend, Config, Error, Outcome, Platform, Result, Run, Status, check_interrupted, collect,
-    config, create, install, lifecycle, lock, read_json, report, safe_name, safe_relative, secret,
-    signals, template, timeline, transport, workflow,
+    config, create, install, lifecycle, lock, read_json, report, safe_name, secret, signals,
+    template, timeline, transport, workflow,
 };
 
 #[derive(Parser)]
@@ -567,8 +567,7 @@ impl Command {
                 result_relative,
             } => {
                 let run = guest(&run_id)?;
-                let dest = safe_relative(&run.result, &result_relative)?;
-                transport::pull(&run, &remote, &dest)?;
+                let dest = transport::pull_evidence(&run, &remote, &result_relative)?;
                 writeln!(io::stdout(), "{}", dest.display())?;
             }
             Self::Secret(action) => action.execute(&cfg)?,
