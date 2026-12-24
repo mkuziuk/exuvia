@@ -159,6 +159,9 @@ fn teardown(run: &Run, keep: bool) -> Result<()> {
         if !owned {
             lock::acquire(run)?;
         }
+        // A crash after stopping the recorder or deleting a guest must
+        // never leave its old SSH endpoint available for new commands.
+        run.update(json!({"status":Status::Stopping}))?;
         if let Err(e) = video::shutdown(run, &state) {
             let _ = writeln!(io::stderr(), "BLOCKED: {e}. Continuing VM cleanup.");
         }

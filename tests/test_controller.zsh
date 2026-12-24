@@ -329,6 +329,17 @@ jq -e '.status == "cleanup_failed"' "$record" >/dev/null
 exuvia cleanup --run-id "$id" >/dev/null
 expect_exit 2 exuvia report --run-id "$id" --status PASS --summary Unsafe
 
+assert_replacement_preserved() {
+  local id=$1 vm=$2
+  : > "$mock_root/tart-commands"
+  expect_exit 2 exuvia cleanup --run-id "$id"
+  expect_exit 1 grep -Eq '^(stop|delete) ' "$mock_root/tart-commands"
+  grep -Fxq "$vm" "$mock_root/vms"
+  grep -Fxv "$vm" "$mock_root/vms" > "$mock_root/after-delete"
+  mv "$mock_root/after-delete" "$mock_root/vms"
+  exuvia cleanup --run-id "$id" >/dev/null
+}
+
 # A lost final inventory after delete cannot authorize a second deletion
 # of a VM that later appeared under the same name.
 id=$(new_run_for linux reuse-after-delete)
@@ -345,12 +356,55 @@ MACLAB_TART_BIN="$temp/lost-inventory" expect_exit 2 exuvia cleanup --run-id "$i
 vm="maclab2-run-linux-$id"
 expect_exit 1 grep -Fxq "$vm" "$mock_root/vms"
 print -r -- "$vm" >> "$mock_root/vms"
-: > "$mock_root/tart-commands"
-expect_exit 2 exuvia cleanup --run-id "$id"
-expect_exit 1 grep -Eq '^(stop|delete) ' "$mock_root/tart-commands"
-grep -Fxq "$vm" "$mock_root/vms"
+assert_replacement_preserved "$id" "$vm"
+
+# A VM appearing between the initial inventory and launch job removal
+# belongs to someone else. The retry must remember the first absence.
+id=$(new_run_for linux reuse-before-delete)
+exuvia up --run-id "$id" >/dev/null
+vm="maclab2-run-linux-$id"
 grep -Fxv "$vm" "$mock_root/vms" > "$mock_root/after-delete"
 mv "$mock_root/after-delete" "$mock_root/vms"
+cat > "$temp/reappear" <<'MOCK'
+#!/bin/zsh
+set -eu
+if [[ $1 == remove ]]; then echo "$replacement" >> "$MOCK_MACLAB_ROOT/vms"; fi
+exec "$MACLAB_HOME/tests/mocks/launchctl" "$@"
+MOCK
+chmod +x "$temp/reappear"
+replacement="$vm" MACLAB_LAUNCHCTL_BIN="$temp/reappear" expect_exit 2 exuvia cleanup --run-id "$id"
+assert_replacement_preserved "$id" "$vm"
+
+# If the controller dies after the VM is gone but before the final
+# inventory, only cleanup may proceed. Never reconnect to the old address.
+id=$(new_run_for linux interrupted-delete)
+exuvia up --run-id "$id" >/dev/null
+cat > "$temp/dropped-delete" <<'MOCK'
+#!/bin/zsh
+set -eu
+"$MACLAB_HOME/tests/mocks/tart-platform" "$@"
+if [[ $1 == delete ]]; then
+  touch "$MOCK_MACLAB_ROOT/delete-finished"
+  for i in {1..500}; do [[ ! -e "$MOCK_MACLAB_ROOT/delete-continue" ]] || break; sleep .01; done
+fi
+MOCK
+chmod +x "$temp/dropped-delete"
+MACLAB_TART_BIN="$temp/dropped-delete" "$MACLAB_HOME/bin/exuvia" cleanup --run-id "$id" >/dev/null &
+controller=$!
+for i in {1..500}; do [[ ! -e "$mock_root/delete-finished" ]] || break; sleep .01; done
+[[ -e "$mock_root/delete-finished" ]]
+kill -KILL "$controller"
+wait "$controller" 2>/dev/null || [[ $? == 137 ]]
+touch "$mock_root/delete-continue"
+jq -e '.status == "stopping"' "$(state_path "$id")" >/dev/null
+: > "$mock_root/ssh-commands"
+for i in {1..100}; do
+  exuvia exec --run-id "$id" -- /usr/bin/true 2>"$temp/after-stop" && exit 1
+  grep -Fq 'requires a running guest' "$temp/after-stop" && break
+  sleep .01
+done
+assert_file_contains "$temp/after-stop" 'requires a running guest'
+[[ ! -s "$mock_root/ssh-commands" ]]
 exuvia cleanup --run-id "$id" >/dev/null
 
 # Historical labels can also collide when the two VM names differ.

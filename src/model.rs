@@ -40,7 +40,7 @@ macro_rules! string_enum {
 string_enum!(Platform, Macos => "macos", Linux => "linux", Windows => "windows");
 string_enum!(Backend, Tart => "tart", Fusion => "fusion", Kvm => "kvm");
 string_enum!(Status,
-    Created => "created", Starting => "starting", Running => "running",
+    Created => "created", Starting => "starting", Running => "running", Stopping => "stopping",
     Blocked => "blocked", CleanupFailed => "cleanup_failed", Deleted => "deleted", Kept => "kept",
 );
 string_enum!(Outcome,

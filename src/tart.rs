@@ -197,8 +197,8 @@ pub fn up(run: &Run) -> Result<()> {
 }
 
 fn clone_confirmed(record: &Value) -> bool {
-    // Neither a lost delete reply nor a failed final inventory proves
-    // that a VM now occupying the same name is still our clone.
+    // Neither an observed absence nor an uncertain delete permits a
+    // subsequent cleanup to claim a VM that reused the same name.
     if record
         .get("tart_delete_pending")
         .is_some_and(|v| v != false)
@@ -231,7 +231,9 @@ pub fn down(run: &Run, keep: bool) -> Result<()> {
     }
     let log_file = run.recovery_dir().join("cleanup.log");
     let launchctl = &run.config.launchctl;
-    if initial != Power::Absent {
+    if initial == Power::Absent {
+        run.update(json!({"tart_delete_pending":true}))?;
+    } else {
         logged(
             run,
             Command::new(launchctl).args(["disable", &domain_label(&id.label)]),
@@ -254,8 +256,15 @@ pub fn down(run: &Run, keep: bool) -> Result<()> {
     // from a failed inventory proves that a guest is safe to remove.
     match inventory(&binary, &id.vm)? {
         Power::Running => return Err(Error::blocked("Tart VM is still running after stop")),
-        Power::Absent if keep => return Err(Error::blocked("retained Tart VM is missing")),
-        Power::Absent => return Ok(()),
+        Power::Absent => {
+            if initial != Power::Absent {
+                run.update(json!({"tart_delete_pending":true}))?;
+            }
+            if keep {
+                return Err(Error::blocked("retained Tart VM is missing"));
+            }
+            return Ok(());
+        }
         Power::Stopped if initial == Power::Absent => {
             return Err(Error::blocked("Tart destination appeared during teardown"));
         }
