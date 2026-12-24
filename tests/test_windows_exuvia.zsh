@@ -65,7 +65,17 @@ prepare_mock_windows_vm() {
 # that survives TERM may receive KILL only after the same proof is repeated.
 (
   source "$MACLAB_HOME/libexec/windows-fusion.zsh"
-  windows_fusion_vmcli() { print -r -- "$fake_power"; }
+  cat > "$temp/query" <<'MOCK'
+#!/bin/zsh
+[[ "$*" == '/mock.vmx Power query' ]] || exit 1
+if [[ "$fake_power" == stalled ]]; then
+  /bin/sleep 4
+  touch "$MOCK_MACLAB_ROOT/query-overran"
+fi
+print -r -- "$fake_power"
+MOCK
+  chmod +x "$temp/query"
+  export MACLAB_VMCLI_BIN="$temp/query" fake_power
   windows_fusion_app_running() { [[ "$service" == running ]]; }
   windows_fusion_vmx_processes() { print -r -- "$fake_pid"; }
   function /bin/kill {
@@ -79,9 +89,10 @@ prepare_mock_windows_vm() {
       power) fake_power='PowerState: on' ;;
       ambiguous) fake_power=$'PowerState: off\nPowerState: unknown' ;;
       closed) service=closed ;;
+      stalled) fake_power=stalled ;;
     esac
   }
-  for change in pid power ambiguous closed unchanged; do
+  for change in pid power ambiguous closed stalled unchanged; do
     fake_pid=90000001
     fake_power='PowerState: off'
     service=running
@@ -94,6 +105,7 @@ prepare_mock_windows_vm() {
       [[ $(<"$temp/signals") == '-TERM 90000001' ]]
     fi
   done
+  [[ ! -e "$mock_root/query-overran" ]]
 )
 
 # Lease statements can wrap lines. A contradictory second field must not
@@ -300,6 +312,26 @@ wait "$controller" || rc=$?
 [[ $observed_powered == "$interrupted_vmx" && $rc == 143 ]]
 [[ ! -e "${interrupted_vmx:h}" && ! -e "$state/active/windows" ]]
 jq -e '.status == "deleted"' "$(state_path "$interrupted_id")" >/dev/null
+
+# A stalled optional console screenshot must not delay startup rollback or
+# inherit the clone lock. The bridge log remains available without the PNG.
+id=$(new_run_for windows windows-console-stall)
+cat > "$temp/capture" <<'MOCK'
+#!/bin/zsh
+if [[ "$*" == *'MKS captureScreenshot'* ]]; then
+  [[ ! -d /dev/fd/0 ]] || touch "$MOCK_MACLAB_ROOT/capture-inherited-lock"
+  touch "$MOCK_MACLAB_ROOT/capture-started"
+  /bin/sleep 4
+  touch "$MOCK_MACLAB_ROOT/capture-overran"
+fi
+exec "$MACLAB_HOME/tests/mocks/vmcli" "$@"
+MOCK
+chmod +x "$temp/capture"
+expect_exit 2 env MACLAB_VMCLI_BIN="$temp/capture" MOCK_WINDOWS_FAIL_BRIDGE=1 MACLAB_SESSION_TIMEOUT_SECONDS=1 \
+  "$MACLAB_HOME/bin/exuvia" up --run-id "$id"
+[[ -f "$mock_root/capture-started" && ! -e "$mock_root/capture-inherited-lock" && ! -e "$mock_root/capture-overran" ]]
+[[ ! -e "$state/active/windows" && ! -e "$(result_for "$id")/evidence/windows-console.png" ]]
+jq -e '.status == "deleted"' "$(state_path "$id")" >/dev/null
 
 # Empty reservations and confirmed full clones can be rolled back.
 typeset -A faults

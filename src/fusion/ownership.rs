@@ -147,6 +147,16 @@ fn power_state(data: &[u8]) -> Result<Power> {
     }
 }
 
+/// Use the same deadline and strict parser for the template builder and
+/// the final power checks immediately before TERM and KILL.
+pub(super) fn query_power(cfg: &crate::Config, vmx: &Path) -> Result<&'static str> {
+    let bytes = Fusion::new(cfg)?.cli(vmx, &["Power", "query"], None)?;
+    Ok(match power_state(&bytes)? {
+        Power::On => "on",
+        Power::Off => "off",
+    })
+}
+
 fn inventory_absent(data: &[u8], vmx: &Path) -> Result<bool> {
     let invalid = || Error::blocked("invalid Fusion running-VM inventory");
     let mut lines = std::str::from_utf8(data).map_err(|_| invalid())?.lines();

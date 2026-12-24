@@ -54,11 +54,13 @@ fn diagnostics(run: &Run, fusion: &Fusion<'_>, vmx: &Path) -> Result<Value> {
     let log = run.results()?.join("windows-bridge.log");
     let image = safe_relative(run.results()?, "evidence/windows-console.png")?;
     if !image.try_exists()? {
-        let _ = fusion.cli(
-            vmx,
-            &["MKS", "captureScreenshot", checked_path(&image)?],
-            Some(&log),
-        );
+        let _ = transport::with_timeout(Duration::from_secs(15), || {
+            fusion.cli(
+                vmx,
+                &["MKS", "captureScreenshot", checked_path(&image)?],
+                Some(&log),
+            )
+        });
     }
     let client = windows::helper(run, "bridge-client.ps1")?;
     let output = transport::output(

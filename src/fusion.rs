@@ -100,6 +100,12 @@ esac"#;
         let output = if args[0] == "capabilities" {
             transport::vm_probe(self.config, &mut command)?
         } else {
+            // The helper may still signal the stopped VM's process if the
+            // controller exits. Its read-only power probes have their own
+            // deadlines and do not need to inherit this reservation.
+            if let Some(run) = self.run {
+                command.stdin(run.mutation_stdin()?);
+            }
             command.output()?
         };
         if !output.status.success() {
@@ -117,14 +123,15 @@ esac"#;
         self.require_service()?;
         let mut command = Command::new(&self.vmcli);
         command.arg(vmx).args(args);
-        let output = if args.get(1) == Some(&"query") {
-            transport::vm_probe(self.config, &mut command)?
-        } else {
-            if let Some(run) = self.run {
-                command.stdin(run.mutation_stdin()?);
-            }
-            command.output()?
-        };
+        let output =
+            if args.get(1) == Some(&"query") || args.starts_with(&["MKS", "captureScreenshot"]) {
+                transport::vm_probe(self.config, &mut command)?
+            } else {
+                if let Some(run) = self.run {
+                    command.stdin(run.mutation_stdin()?);
+                }
+                command.output()?
+            };
         if let Some(log) = log {
             append_log(log, &output.stdout);
             if !output.stderr.is_empty() {

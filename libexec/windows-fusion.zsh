@@ -156,16 +156,7 @@ windows_fusion_snapshot_uid() {
 }
 
 windows_fusion_power_state() {
-  local vmx=$1 output line state=""
-  output=$(windows_fusion_vmcli "$vmx" Power query) || return 2
-  while IFS= read -r line; do
-    line=${line%$'\r'}
-    [[ "$line" == *PowerState:* ]] || continue
-    [[ -z "$state" && ( "$line" == 'PowerState: on' || "$line" == 'PowerState: off' ) ]] || return 2
-    state=${line#'PowerState: '}
-  done <<< "$output"
-  [[ -n "$state" ]] || return 2
-  print -r -- "$state"
+  windows_fusion_probe power-state "$1" </dev/null || return 2
 }
 
 # Call only for a stopped, harness-created VM. Closing its console is optional

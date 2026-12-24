@@ -1,5 +1,5 @@
 //! Read-only Fusion proofs shared by the controller and the template builder.
-//! No VM operation, directory creation or target selection happens here.
+//! These probes never modify a VM or select a run target.
 
 mod lease;
 
@@ -16,6 +16,9 @@ use std::{
 #[derive(Subcommand)]
 pub enum Probe {
     ProvisionHash,
+    PowerState {
+        vmx: PathBuf,
+    },
     VmxProcesses {
         app: PathBuf,
         vmx: PathBuf,
@@ -46,6 +49,10 @@ impl Probe {
             Self::ProvisionHash => {
                 crate::config::check_pins(home)?;
                 provision_hash(home)?
+            }
+            Self::PowerState { vmx } => {
+                let config = crate::Config::load(home.to_owned(), crate::config::state_dir(home)?)?;
+                super::ownership::query_power(&config, &vmx)?.to_owned()
             }
             Self::VmxProcesses { app, vmx } => {
                 let mut listing = Vec::new();
