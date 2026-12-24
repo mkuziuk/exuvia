@@ -193,7 +193,7 @@ fn send_ui(run: &Run, timeout: u64, args: &[&str], save: Option<&Path>) -> Resul
     response
 }
 
-fn launch_identity(bytes: &[u8]) -> Result<String> {
+pub(crate) fn launch_identity(bytes: &[u8]) -> Result<String> {
     let reply = crate::json::parse_ui(bytes)?;
     if reply["success"] != true {
         return Err(Error::blocked("guest failed to confirm launch"));

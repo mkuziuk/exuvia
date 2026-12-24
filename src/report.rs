@@ -165,6 +165,8 @@ fn metadata(run: &Run, s: &Value, checksum: &str) -> Vec<String> {
     }
     if !checksum.is_empty() {
         lines.push(field("Artifact checksum", checksum));
+    } else if s["artifact"].is_string() {
+        lines.push(field("Artifact checksum", "unverified"));
     }
     lines
 }
@@ -271,10 +273,79 @@ fn pass_blocker(s: &Value, video_valid: bool) -> Option<&'static str> {
     None
 }
 
-fn artifact_checksum(s: &Value, result: &Path) -> Result<String> {
-    let Some(artifact) = s["artifact"].as_str() else {
-        return Ok(String::new());
+/// The shell wrote launch.json even when launch failed. Only a successful
+/// SSH call set app_launched, and only a parsed launch reply set launched_app.
+/// A standalone install need not have attempted a launch at all.
+fn legacy_launch(s: &Value, result: &Path) -> Result<bool> {
+    if s.get("launch_token").is_some()
+        || s.get("artifact_sha256").is_some()
+        || !s["artifact"].is_string()
+    {
+        return Ok(true);
+    }
+    let path = safe_relative(result, "evidence/launch.json")?;
+    if !path.try_exists()? {
+        // The Windows installer itself recorded installed_app. On macOS
+        // and Linux only the shell's combined start command wrote it.
+        return Ok(s.get("launched_app").is_none()
+            && (s["platform"] == "windows" || s.get("installed_app").is_none()));
+    }
+    if !path.is_file()
+        || s["app_launched"] != true
+        || !s["app_launched_at"]
+            .as_str()
+            .is_some_and(|at| DateTime::parse_from_rfc3339(at).is_ok())
+    {
+        return Ok(false);
+    }
+    let app = crate::workflow::launch_identity(&fs::read(path)?)?;
+    Ok(s.get("launched_app")
+        .is_none_or(|recorded| recorded == app.as_str()))
+}
+
+// Old controllers replaced the checksum before uploading and the transcript
+// after the installer exited. A failed transfer can reuse both the pathname
+// and the whole-second start timestamp of a previous successful installation.
+fn legacy_checksum(s: &Value, result: &Path) -> Option<String> {
+    let time = |key: &str| DateTime::parse_from_rfc3339(s[key].as_str()?).ok();
+    let start = time("install_start_at")?;
+    let installed = time("installed_at")?;
+    let checksum = safe_relative(result, "install/artifact.sha256").ok()?;
+    let transcript = safe_relative(result, "install/install.txt").ok()?;
+    let modified = |file: &Path| {
+        let meta = file.symlink_metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some(DateTime::<chrono::Utc>::from(meta.modified().ok()?))
     };
+    let staged = modified(&checksum)?;
+    let completed = modified(&transcript)?;
+    if start > installed
+        || staged < start
+        || staged >= completed
+        || completed.timestamp() > installed.timestamp()
+    {
+        return None;
+    }
+    let output = fs::read_to_string(transcript).ok()?;
+    let token = crate::workflow::installed_field(&output, "INSTALLED_APP=").ok()?;
+    if s.get("installed_app").is_some_and(|app| app != token) {
+        return None;
+    }
+    let line = fs::read_to_string(checksum).ok()?;
+    let (digest, path) = line.trim_end_matches('\n').split_once("  ")?;
+    (sha256_hex(digest)
+        && s["artifact"] == path
+        && s.get("artifact_transferred_sha256")
+            .is_none_or(|hash| hash == digest))
+    .then(|| digest.to_owned())
+}
+
+fn artifact_checksum(s: &Value, result: &Path) -> Result<String> {
+    if !s["artifact"].is_string() {
+        return Ok(String::new());
+    }
     if let Some(checksum) = s.get("artifact_sha256") {
         return checksum
             .as_str()
@@ -282,19 +353,7 @@ fn artifact_checksum(s: &Value, result: &Path) -> Result<String> {
             .map(str::to_owned)
             .ok_or_else(|| Error::blocked("invalid installed artifact checksum"));
     }
-    // Older releases stored only the most recent staging attempt. A failed
-    // reinstall must never attach that checksum to an earlier application.
-    let file = safe_relative(result, "install/artifact.sha256")?;
-    if file.is_file() {
-        let line = fs::read_to_string(file)?;
-        if let Some((digest, path)) = line.trim_end_matches('\n').split_once("  ")
-            && sha256_hex(digest)
-            && path == artifact
-        {
-            return Ok(digest.into());
-        }
-    }
-    Ok(String::new())
+    Ok(legacy_checksum(s, result).unwrap_or_default())
 }
 
 pub fn report(
@@ -323,7 +382,17 @@ pub fn report(
     } else {
         video::check_absent(run).is_ok()
     };
+    let result = run.results()?;
+    let checksum = artifact_checksum(&s, result)?;
     let blocked = pass_blocker(&s, video_valid)
+        .or_else(|| {
+            (!matches!(legacy_launch(&s, result), Ok(true)))
+                .then_some("The previous controller did not confirm the application launch.")
+        })
+        .or_else(|| {
+            (s.get("install_start_at").is_some() && checksum.is_empty())
+                .then_some("The installed artifact checksum could not be verified.")
+        })
         .or_else(|| {
             (!matches!(
                 lock::reserved(&run.config, run.platform, &run.id),
@@ -338,7 +407,6 @@ pub fn report(
     } else {
         summary.to_owned()
     };
-    let checksum = artifact_checksum(&s, run.results()?)?;
     let mut sections = vec![
         format!("# Exuvia report: {outcome}"),
         summary,
@@ -416,6 +484,68 @@ mod tests {
     }
 
     #[test]
+    fn legacy_launch_requires_a_successful_reply_and_command_status() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("evidence/launch.json");
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        let mut state = json!({"artifact":"/tmp/build.deb","platform":"linux"});
+        let valid = |state: &Value| matches!(legacy_launch(state, root.path()), Ok(true));
+        assert!(valid(&state)); // Standalone installation.
+        state["installed_app"] = json!("desktop:example");
+        assert!(!valid(&state)); // Stopped before dispatch.
+        fs::write(&path, r#"{"success":true,"data":{"app":"Fixture"}}"#).unwrap();
+        assert!(!valid(&state)); // Lost the SSH reply.
+        state["app_launched"] = json!(true);
+        state["app_launched_at"] = json!("2026-01-01T00:00:00Z");
+        state["launched_app"] = json!("Fixture");
+        assert!(valid(&state));
+        for reply in [
+            "",
+            "{}",
+            r#"{"success":false,"data":{"app":"Fixture"}}"#,
+            r#"{"success":true,"data":{"app":"Other"}}"#,
+        ] {
+            fs::write(&path, reply).unwrap();
+            assert!(!valid(&state));
+        }
+        fs::remove_file(&path).unwrap();
+        assert!(valid(
+            &json!({"platform":"windows","artifact":"fixture.msi","installed_app":"App.exe"})
+        ));
+    }
+
+    #[test]
+    fn legacy_rebuild_at_the_same_path_needs_a_later_installer_receipt() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("install");
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("artifact.sha256");
+        let at = UNIX_EPOCH + Duration::from_secs(1_735_689_600);
+        let write = |path: &Path, text: &str, ms| {
+            let mut handle = fs::File::create(path).unwrap();
+            handle.write_all(text.as_bytes()).unwrap();
+            handle.set_modified(at + Duration::from_millis(ms)).unwrap();
+        };
+        let mut state = json!({"artifact":"/tmp/build.deb","installed_app":"desktop:fixture",
+            "install_start_at":"2025-01-01T00:00:00Z","installed_at":"2025-01-01T00:00:00Z"});
+        let installed = "a".repeat(64);
+        let later = "b".repeat(64);
+        write(&file, &format!("{installed}  /tmp/build.deb\n"), 100);
+        write(
+            &dir.join("install.txt"),
+            "INSTALLED_APP=desktop:fixture\r\n",
+            200,
+        );
+        let checksum = |state: &Value| artifact_checksum(state, root.path()).unwrap();
+        assert_eq!(checksum(&state), installed);
+        write(&file, &format!("{later}  /tmp/build.deb\n"), 300);
+        assert_eq!(checksum(&state), "");
+        state["install_start_at"] = json!("2025-01-01T00:00:01Z");
+        assert_eq!(checksum(&state), "");
+    }
+
+    #[test]
     fn checksum_belongs_to_the_installed_artifact() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("install");
@@ -433,7 +563,7 @@ mod tests {
             old
         );
         assert_eq!(checksum(json!({"artifact":"/tmp/A.zip"})), "");
-        assert_eq!(checksum(json!({"artifact":"/tmp/B two.zip"})), new);
+        assert_eq!(checksum(json!({"artifact":"/tmp/B two.zip"})), "");
         assert_eq!(checksum(json!({})), "");
     }
 
