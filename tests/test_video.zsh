@@ -131,6 +131,21 @@ jq 'del(.video)' "$MOCK_VIDEO_RECORD" > "$temp/lost.json"
 mv "$temp/lost.json" "$MOCK_VIDEO_RECORD"
 assert_report_blocked PASS_WITH_RETRY
 
+# A stale completion entry must never block cleanup waiting for a writer.
+new_case linux broken-complete --record-video
+start_capture
+touch "$result/.video/stop"
+for i in {1..300}; do [[ ! -s "$result/.video/complete" ]] || break; sleep .02; done
+[[ -s "$result/.video/complete" ]]
+mv "$result/.video/complete" "$temp/actual-receipt"
+mkfifo "$result/.video/complete"
+python3 - "$MACLAB_HOME/bin/exuvia" "$id" <<'PY'
+import subprocess, sys
+subprocess.run([sys.argv[1], 'down', '--run-id', sys.argv[2]], check=True, timeout=10)
+PY
+assert_deleted
+assert_report_blocked PASS
+
 for platform in macos linux linux-x64 windows; do
   if [[ "$platform" == linux-x64 ]]; then
     print -r -- "$MACLAB_LINUX_X64_TEMPLATE_NAME" >> "$mock_root/vms"

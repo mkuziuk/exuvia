@@ -63,6 +63,16 @@ def require(condition, reason="unverified-recording"):
         raise RecordingError(reason)
 
 
+def read_metadata(path):
+    # Recovery can encounter a malformed control file. Never wait for a
+    # writer, follow a link, or allocate an unbounded JSON document.
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode))
+        data = stream.read(16385)
+        require(len(data) <= 16384)
+        return json.loads(data)
+
+
 def close_process(process):
     if process.poll() is None:
         process.terminate()
@@ -135,7 +145,8 @@ def ssh_frames(command, lock, windows=False, directory=None):
                 pid = int.from_bytes(header[1:], "little")
                 require(header[0:1] == b"V" and 0 < pid < 2**31, "ssh-console-invalid")
                 if directory is not None:
-                    (directory / "console").write_text(json.dumps({"id": session_id, "pid": pid}))
+                    with (directory / "console").open("x") as console:
+                        json.dump({"id": session_id, "pid": pid}, console)
             while True:
                 deadline = time.monotonic() + FRAME_TIMEOUT
                 if windows:
@@ -275,7 +286,8 @@ def worker(directory, platform, lock, command):
             return
         metadata = probe(partial)
         require(metadata["frames"] == count)
-        (directory / "complete").write_text(json.dumps(metadata))
+        with (directory / "complete").open("x") as receipt:
+            json.dump(metadata, receipt)
     except Exception as error:
         # Detached workers have no terminal. Store a short diagnostic without
         # any command lines, guest output, paths, or captured image data.
@@ -316,7 +328,7 @@ def start(directory, platform, args):
             if (directory / "ready").exists():
                 metadata = {"status": "recording"}
                 if platform == "windows":
-                    metadata["console"] = json.loads((directory / "console").read_text())
+                    metadata["console"] = read_metadata(directory / "console")
                 return metadata
             time.sleep(0.05)
         raise ValueError("recorder did not become ready")
@@ -350,7 +362,7 @@ def stop(directory, movie, discard):
             require(not (directory / "failure.json").exists(), "capture-unconfirmed")
             return {"status": "omitted"}
         require(not (directory / "discard").exists())
-        metadata = json.loads((directory / "complete").read_text())
+        metadata = read_metadata(directory / "complete")
         if partial.exists():
             verify_saved(partial, metadata)
             # Never overwrite existing evidence, even on an interrupted retry.

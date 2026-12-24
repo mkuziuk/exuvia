@@ -31,12 +31,17 @@ fn worker(run: &Run, action: &str, args: &[String]) -> Result<Value> {
     for marker in [".video/stop", ".video/discard"] {
         safe_relative(run.results()?, marker)?;
     }
-    let output = Command::new("python3")
-        .arg(run.config.home.join("libexec/video.py"))
-        .arg(action)
-        .arg(&run.file)
-        .args(args)
-        .output()?;
+    // The worker has a 42-second shutdown budget. Also bound the control
+    // process so a stalled probe cannot prevent VM teardown.
+    let output = transport::exchange(
+        Command::new("python3")
+            .arg(run.config.home.join("libexec/video.py"))
+            .arg(action)
+            .arg(&run.file)
+            .args(args),
+        None,
+        Some(std::time::Duration::from_secs(60)),
+    )?;
     if !output.status.success() {
         return Err(Error::blocked("could not verify guest recording"));
     }
