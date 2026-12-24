@@ -36,10 +36,27 @@ def api(path, body=None):
         path = f"repos/{REPO}/{path}"
     if body is not None:
         command += ["--method", "POST", "--input", "-"]
-    result = subprocess.run(command + [path], timeout=30, text=True, check=True,
-                            stdout=subprocess.PIPE,
-                            input=json.dumps(body) if body is not None else None)
-    return json.loads(result.stdout) if result.stdout.strip() else {}
+    # A connection timeout can mean that GitHub processed a write but the
+    # response was lost. Never repeat cancellations, status posts or dispatches.
+    for attempt in range(3):
+        try:
+            result = subprocess.run(command + [path], timeout=30, text=True, check=True,
+                                    capture_output=True,
+                                    input=json.dumps(body) if body is not None else None)
+            return json.loads(result.stdout) if result.stdout.strip() else {}
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            message = str(error.stderr or "")
+            transient = isinstance(error, subprocess.TimeoutExpired) or any(
+                hint in message.lower() for hint in (
+                    "timeout", "timed out", "connection reset", "unexpected eof",
+                    "http 500", "http 502", "http 503", "http 504"))
+            if body is not None or not transient or attempt == 2:
+                if message:
+                    print(message.rstrip(), file=sys.stderr)
+                raise
+            delay = 2 ** (attempt + 1)
+            print(f"GitHub read interrupted. Retrying in {delay}s.", file=sys.stderr)
+            time.sleep(delay)
 
 
 def git(*args):

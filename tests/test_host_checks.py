@@ -2,6 +2,7 @@
 import contextlib
 import io
 from pathlib import Path
+import subprocess
 import sys
 import unittest
 from unittest.mock import patch
@@ -10,6 +11,43 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "libexec"))
 import host_checks as ci
 
 SHA = "a" * 40
+
+
+class TransportTests(unittest.TestCase):
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+        self.sleep = stack.enter_context(patch.object(ci.time, "sleep"))
+        self.send = stack.enter_context(patch.object(ci.subprocess, "run"))
+        self.timeout = subprocess.CalledProcessError(1, ["gh"], stderr="net/http: TLS handshake timeout")
+
+    def test_interrupted_reads_recover(self):
+        self.send.side_effect = [self.timeout, subprocess.TimeoutExpired(["gh"], 30),
+                                 subprocess.CompletedProcess(["gh"], 0, stdout='{"id": 20}')]
+        self.assertEqual(ci.api("actions/jobs/20"), {"id": 20})
+        self.assertEqual([call.args[0] for call in self.sleep.call_args_list], [2, 4])
+
+    def test_read_retries_are_bounded(self):
+        self.send.side_effect = subprocess.CalledProcessError(1, ["gh"], stderr="gh: Bad Gateway (HTTP 502)")
+        with self.assertRaises(subprocess.CalledProcessError):
+            ci.api("actions/jobs/20")
+        self.assertEqual(self.send.call_count, 3)
+
+    def test_permission_errors_stop_immediately(self):
+        self.send.side_effect = subprocess.CalledProcessError(1, ["gh"], stderr="gh: Forbidden (HTTP 403)")
+        with self.assertRaises(subprocess.CalledProcessError):
+            ci.api("user")
+        self.send.assert_called_once()
+
+    def test_ambiguous_writes_are_never_retried(self):
+        self.send.side_effect = self.timeout
+        for path in ("actions/runs/10/cancel", f"statuses/{SHA}", "actions/workflows/host-tests.yml/dispatches"):
+            self.send.reset_mock()
+            with self.assertRaises(subprocess.CalledProcessError):
+                ci.api(path, {})
+            self.send.assert_called_once()
+        self.sleep.assert_not_called()
 
 
 class HandoffTests(unittest.TestCase):
