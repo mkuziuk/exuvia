@@ -3,7 +3,7 @@ use crate::{Error, Platform, Result, Run, Status, check_interrupted, safe_name, 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::fs::File;
-use std::io::{self, Read, Seek};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 pub fn checkpoint_name(name: &str) -> Result<()> {
@@ -181,43 +181,33 @@ pub fn pull_png(run: &Run, remote: &str, png: &Path, expected: Option<(u64, u64)
     Ok(())
 }
 
-// Require the PNG signature, nonzero dimensions, image data and the end
-// chunk. A truncated transfer with a correct file prefix is not evidence.
-fn valid_png(path: &Path, expected: Option<(u64, u64)>) -> io::Result<bool> {
-    if !path.symlink_metadata()?.is_file() {
+// A well-framed PNG can still contain an undecodable image. Bound both
+// compressed input and decoded size and check all rows without storing a
+// full framebuffer. Screenshots are single images, never animations.
+fn valid_png(
+    path: &Path,
+    expected: Option<(u64, u64)>,
+) -> std::result::Result<bool, png::DecodingError> {
+    const LIMIT: usize = 128 * 1024 * 1024;
+    let metadata = path.symlink_metadata()?;
+    if !metadata.is_file() || metadata.len() > LIMIT as u64 {
         return Ok(false);
     }
-    let mut file = File::open(path)?;
-    let mut header = [0; 33];
-    file.read_exact(&mut header)?;
-    let width = u32::from_be_bytes(header[16..20].try_into().unwrap());
-    let height = u32::from_be_bytes(header[20..24].try_into().unwrap());
-    if &header[..16] != b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"
-        || width == 0
-        || height == 0
-        || expected.is_some_and(|size| size != (u64::from(width), u64::from(height)))
+    let file = BufReader::new(File::open(path)?);
+    let mut decoder = png::Decoder::new_with_limits(file, png::Limits { bytes: LIMIT });
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
+    let mut image = decoder.read_info()?;
+    let info = image.info();
+    if info.animation_control.is_some()
+        || image.output_buffer_size().is_none_or(|n| n > LIMIT)
+        || expected.is_some_and(|size| size != (u64::from(info.width), u64::from(info.height)))
     {
         return Ok(false);
     }
-    let mut has_data = false;
-    loop {
-        let mut length = [0; 4];
-        let mut kind = [0; 4];
-        file.read_exact(&mut length)?;
-        file.read_exact(&mut kind)?;
-        let size = u32::from_be_bytes(length);
-        match &kind {
-            b"IDAT" if size > 0 => has_data = true,
-            b"IHDR" => return Ok(false),
-            b"IEND" => {
-                let mut crc = [0; 4];
-                file.read_exact(&mut crc)?;
-                return Ok(has_data && size == 0 && crc == [0xae, 0x42, 0x60, 0x82]);
-            }
-            _ => {}
-        }
-        file.seek_relative(i64::from(size) + 4)?;
-    }
+    while image.next_row()?.is_some() {}
+    image.finish()?;
+    Ok(true)
 }
 
 // Guest drivers use different password indicators. Any positive indicator

@@ -316,12 +316,14 @@ faults=(
   MOCK_WINDOWS_FAIL_BRIDGE InteractiveToken
   MOCK_WINDOWS_FAIL_SESSION InteractiveToken
   MOCK_WINDOWS_HELPER_UPLOAD_FAIL helpers
+  MOCK_WINDOWS_HELPER_STALL helpers
   MOCK_WINDOWS_HELPER_WRONG_PATH helpers
   MOCK_WINDOWS_FAIL_SYSTEM readiness
   MOCK_WINDOWS_UNSUPPORTED_GUEST_ARCH ARM64
   MOCK_WINDOWS_DROP_TYPED_TEXT per-clone
   MOCK_WINDOWS_FAIL_VARIANCE per-clone
   MOCK_WRONG_PNG_SIZE per-clone
+  MOCK_INVALID_PNG_DATA per-clone
   MOCK_READINESS_BAD_PID per-clone
   MOCK_READINESS_BAD_VALUE per-clone
   MOCK_READINESS_LAUNCH_FAIL per-clone
@@ -341,6 +343,13 @@ for fault expected in ${(kv)faults}; do
   if [[ "$expected" == IP ]]; then
     [[ ! -s "$mock_root/ssh-windows-commands" ]]
   elif [[ "$expected" == helpers ]]; then
+    if [[ "$fault" == MOCK_WINDOWS_HELPER_STALL ]]; then
+      [[ -s "$mock_root/helper-upload.pid" ]]
+      if kill -0 "$(<"$mock_root/helper-upload.pid")" 2>/dev/null; then
+        print -u2 'Helper upload survived an SCP timeout'
+        exit 1
+      fi
+    fi
     [[ ! -s "$mock_root/windows-bridge-requests" && ! -e "$(result_for "$id")/windows-helpers-ready.json" ]]
     /usr/bin/jq -e '.windows_runtime_helpers == null' "$file" >/dev/null
   elif [[ "$fault" == MOCK_WINDOWS_FAIL_BRIDGE ]]; then

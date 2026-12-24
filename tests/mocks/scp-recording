@@ -2,6 +2,10 @@
 set -euo pipefail
 
 root=${MOCK_MACLAB_ROOT:?}
+if [[ ${MOCK_WINDOWS_HELPER_STALL:-0} == 1 && "$*" == *'/install-artifact.ps1'* ]]; then
+  print -r -- $$ > "$root/helper-upload.pid"
+  exec /bin/sleep 5
+fi
 
 # Helpers the image carries were copied off the tools ISO, so they arrive with
 # the read-only attribute set and cannot be opened for writing until it is
@@ -35,7 +39,7 @@ if [[ "$destination" != *:* && "$destination" != /dev/null ]]; then
     if [[ "${@[-2]}" == *':C:/'* && ${MOCK_WRONG_PNG_SIZE:-0} != 1 ]]; then
       # Match the WinApp capture and variance proofs with a real grayscale PNG.
       python3 - "$destination" <<'PY'
-import struct, sys, zlib
+import os, struct, sys, zlib
 from pathlib import Path
 
 def chunk(name, data):
@@ -44,8 +48,11 @@ def chunk(name, data):
 width, height = 1426, 893
 header = struct.pack('>IIBBBBB', width, height, 8, 0, 0, 0, 0)
 row = b'\0' + bytes(x % 256 for x in range(width))
+pixels = zlib.compress(row * height)
+if os.environ.get('MOCK_INVALID_PNG_DATA') == '1':
+    pixels = bytes(len(pixels))  # Valid chunk CRC, invalid compressed stream.
 Path(sys.argv[1]).write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header)
-                             + chunk(b'IDAT', zlib.compress(row * height)) + chunk(b'IEND', b''))
+                             + chunk(b'IDAT', pixels) + chunk(b'IEND', b''))
 PY
       exit 0
     fi

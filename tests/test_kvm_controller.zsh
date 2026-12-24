@@ -68,6 +68,9 @@ else:
                       ip='192.168.153.11' if fault=='changed-ip' else ip)
     else:
         assert action=='down' and isinstance(r['keep'],bool)
+        if fault=='stalled-down':
+            (Path(os.environ['MOCK_MACLAB_ROOT'])/'worker-down.pid').write_text(str(os.getpid()))
+            time.sleep(5)
         if fault=='delayed':
             result=worker.handle(r)
         elif r['keep']:
@@ -296,11 +299,16 @@ SH
       jq -e '.runner_lease_at == 0' "$file" >/dev/null
     done
     [[ ! -s "$mock_root/ssh-commands" ]]
-    for fault in missing-proof wrong-type conflicting-proof owner protocol; do
+    for fault in missing-proof wrong-type conflicting-proof owner protocol stalled-down; do
       MOCK_RUNNER_FAULT=$fault expect_exit 2 exuvia down --run-id "$id"
       jq -e '.status == "cleanup_failed"' "$file" >/dev/null
       [[ $(<"$state/active/$platform/owner") == "run:$id" ]]
     done
+    [[ -s "$mock_root/worker-down.pid" ]]
+    if kill -0 "$(<"$mock_root/worker-down.pid")" 2>/dev/null; then
+      print -u2 'Worker SSH survived a cleanup timeout'
+      exit 1
+    fi
   else
     exuvia down --run-id "$id" --keep-on-failure >/dev/null
     jq -e '.status == "kept"' "$file" >/dev/null

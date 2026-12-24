@@ -255,8 +255,12 @@ pub fn output_with_input(
     if timeout.is_some_and(|s| !(1..=999).contains(&s)) {
         return Err(Error::usage("invalid guest command timeout"));
     }
-    let deadline = timeout.map(|s| Instant::now() + Duration::from_secs(s));
-    output_until(run, args, deadline, input)
+    let seconds = match timeout {
+        Some(seconds) => seconds,
+        None => run.config.ssh_timeout()?,
+    };
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    output_until(run, args, Some(deadline), input)
 }
 
 // A lease refresh and the guest request consume one wall-clock allowance.
@@ -340,7 +344,8 @@ fn transfer(run: &Run, local: &Path, remote: &str, direction: Direction) -> Resu
         }
         _ => remote.to_owned(),
     };
-    let guest = Connection::load(run, None)?;
+    let deadline = Instant::now() + Duration::from_secs(run.config.ssh_timeout()?);
+    let guest = Connection::load(run, Some(deadline))?;
     let mut scp = Command::new(&run.config.scp_bin);
     scp.args(&guest.options);
     if matches!(direction, Direction::Pull) || local.is_dir() {
@@ -357,7 +362,8 @@ fn transfer(run: &Run, local: &Path, remote: &str, direction: Direction) -> Resu
         Direction::Push => scp.arg(local).arg(target),
         Direction::Pull => scp.arg(target).arg(local),
     };
-    let output = exchange(&mut scp, None, None)?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let output = exchange(&mut scp, None, Some(remaining))?;
     if !output.status.success() {
         return Err(Error::blocked("guest file transfer failed"));
     }

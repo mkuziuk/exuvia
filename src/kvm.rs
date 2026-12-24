@@ -148,7 +148,13 @@ impl<'a> WorkerRun<'a> {
         request["run_id"] = json!(self.run.id);
         request["owner"] = json!(self.owner);
         request["platform"] = json!(self.run.platform);
-        let result = call(&self.run.host, request, timeout)?;
+        // Even cleanup, where ordinary interruption is suppressed, must
+        // eventually release the controller lock if the worker goes silent.
+        let budget = match timeout {
+            Some(remaining) => remaining,
+            None => Duration::from_secs(self.run.config.vm_timeout()?),
+        };
+        let result = call(&self.run.host, request, Some(budget))?;
         if result["run_id"] != self.run.id
             || result["owner"] != self.owner
             || result["platform"] != self.run.platform.as_str()
@@ -234,7 +240,7 @@ pub fn doctor(
     if !host_only {
         request["platform"] = json!(platform);
     }
-    let response = call(host, request, None)?;
+    let response = call(host, request, Some(Duration::from_secs(cfg.vm_timeout()?)))?;
     if response["architecture"] != "x86_64" || response["hypervisor"] != "kvm" {
         return Err(Error::blocked("runner platform proof is invalid"));
     }

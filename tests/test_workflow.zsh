@@ -414,6 +414,8 @@ jq -e '.arguments[0] == "5150" and .arguments[1] == "title=Maclab Fixture"' "$mo
 expect_exit 2 exuvia observe --run-id "$id" --name wrong-process --app 4242
 MOCK_WRONG_PNG_SIZE=1 expect_exit 2 exuvia observe --run-id "$id" --name wrong-size
 [[ ! -e "$(result_for "$id")/evidence/wrong-size.png" ]]
+MOCK_INVALID_PNG_DATA=1 expect_exit 2 exuvia observe --run-id "$id" --name broken-stream
+[[ ! -e "$(result_for "$id")/evidence/broken-stream.png" ]]
 exuvia finish --run-id "$id" --status PASS --summary Done >/dev/null
 jq -e '.status == "deleted" and .outcome == "PASS"' "$(state_path "$id")" >/dev/null
 print -r -- 'workflow tests passed'
