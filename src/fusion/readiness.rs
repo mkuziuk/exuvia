@@ -192,7 +192,8 @@ impl Proof {
     fn parse(output: &Value, marker: &str, image: &str) -> Result<Self> {
         let invalid = || Error::blocked("inconsistent-input-or-capture");
         let nested = |key: &str| -> Result<Value> {
-            serde_json::from_str(output[key].as_str().ok_or_else(invalid)?).map_err(|_| invalid())
+            crate::json::parse_ui(output[key].as_str().ok_or_else(invalid)?.as_bytes())
+                .map_err(|_| invalid())
         };
         let launch = &output["launch"];
         let pid = launch["processId"].as_u64().unwrap_or_default();

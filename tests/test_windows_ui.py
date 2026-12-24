@@ -120,15 +120,19 @@ exit "$MOCK_BRIDGE_STATUS"
         if command == "see":
             path = r"C:\Windows\Temp\fixture.png"
             args.extend(["--app", "Fixture", "--path", path])
-            window = payload["windows"][0]
-            shot = dict(hwnd=window["hwnd"], windowTitle=window["title"],
-                        filePath=path, width=800, height=600)
-            payload = dict(hwnd=window["hwnd"], title=window["title"],
-                           inspect=json.dumps(payload), screenshot=json.dumps(shot))
+            payload = self.observation(payload, path)
         return self.cli(
             "ui", "--", *args, "--json",
             reply=json.dumps(self.bridge_reply(payload, success)), status=0 if success else 1,
         )
+
+    @staticmethod
+    def observation(tree: dict, path: str) -> dict:
+        window = tree["windows"][0]
+        shot = dict(hwnd=window["hwnd"], windowTitle=window["title"],
+                    filePath=path, width=800, height=600)
+        return dict(hwnd=window["hwnd"], title=window["title"],
+                    inspect=json.dumps(tree), screenshot=json.dumps(shot))
 
     def normalized(self, command: str, payload: object, success: bool = True) -> dict:
         result = self.run_normalizer(command, payload, success)
@@ -327,6 +331,46 @@ exit "$MOCK_BRIDGE_STATUS"
         self.assertIs(element["is_actionable"], False)
         self.assertNotEqual(element["role_description"], "secure text field")
         self.assertEqual(result["data"]["window_title"], "One")
+
+    def test_deep_accessibility_trees_survive_inspection_and_saved_observations(self) -> None:
+        # Each nested group consumes an object and an array in the wire JSON.
+        nodes = [{"selector": name} for name in ("input", "cancel", "save")]
+        for i in range(65):
+            nodes = [{"selector": f"group-{i}", "children": nodes}]
+        tree = {"windows": [{"hwnd": 42, "title": "Fixture", "elements": nodes}]}
+        for command in ("inspect", "see"):
+            result = self.normalized(command, tree)
+            self.assertEqual(result["data"]["windows"], tree["windows"])
+            self.assertEqual(len(result["data"]["ui_elements"]), 68)
+            self.assertEqual(result["data"]["ui_elements"][-1]["selector"], "save")
+
+        path = r"C:\Windows\Temp\maclab-fixture-run-deep.png"
+        reply = self.bridge_reply(self.observation(tree, path))
+        observed = self.cli("observe", "--name", "deep", "--app", "Fixture",
+                            reply=json.dumps(reply))
+        self.assertEqual(observed.returncode, 0, observed.stderr)
+        summary = json.loads(observed.stdout)
+        self.assertEqual(len(summary["controls"]) + summary["remaining"], 68)
+        saved = json.loads(Path(summary["accessibility"]).read_text())
+        self.assertEqual(saved["data"]["windows"], tree["windows"])
+
+    def test_nested_inspection_rejects_duplicate_keys_and_excess_depth(self) -> None:
+        path = r"C:\Windows\Temp\fixture.png"
+        tree = {"windows": [{"hwnd": 42, "title": "Fixture", "elements": []}]}
+        output = self.observation(tree, path)
+        output["inspect"] = output["inspect"].replace('"hwnd": 42', '"hwnd": 31, "hwnd": 42')
+        duplicate = self.cli("ui", "--", "see", "--app", "Fixture", "--path", path,
+                             reply=json.dumps(self.bridge_reply(output)))
+        self.assertEqual(duplicate.returncode, 2)
+        nodes = []
+        for _ in range(140):
+            nodes = [{"children": nodes}]
+        tree["windows"][0]["elements"] = nodes
+        for command in ("inspect", "see"):
+            result = self.run_normalizer(command, tree)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, "")
+        self.assertIsNone(json.loads(self.state.read_text()).get("windows_hwnd"))
 
     def test_password_role_cannot_be_asserted_by_a_control_label(self) -> None:
         field = dict(selector="password", automationId="password", isPassword=True,

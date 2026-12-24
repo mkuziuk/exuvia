@@ -177,8 +177,12 @@ pub fn bridge(
             error.with_stdout(output.stdout)
         });
     }
-    let response = crate::json::parse(&output.stdout)
-        .map_err(|_| Error::blocked("invalid Windows bridge response"))?;
+    let response = if action == "winapp" {
+        crate::json::parse_ui(&output.stdout)
+    } else {
+        crate::json::parse(&output.stdout)
+    }
+    .map_err(|_| Error::blocked("invalid Windows bridge response"))?;
     active_session(&response)?;
     let session = &response["session"];
     if response["success"] != true

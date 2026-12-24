@@ -150,21 +150,27 @@ mock_platform_owner() {
   print -r -- "run:$2" > "$state/active/$1/owner"
 }
 
-# Minimal PE32+ header for a controller check. The mock installer never
-# executes the file. The optional third argument models a renamed DLL.
+# One complete PE32+ section with inert, zero-filled contents. The mock
+# installer never executes it. The optional third argument models a DLL.
 mock_pe() {
   python3 - "$@" <<'PY'
 import struct, sys
 from pathlib import Path
 
-header = bytearray(90)
-header[:2] = b"MZ"
-struct.pack_into("<I", header, 60, 64)
+image = bytearray(1024)
+image[:2] = b"MZ"
+struct.pack_into("<I", image, 60, 64)
 machine = {"arm64": 0xaa64, "x64": 0x8664}[sys.argv[2]]
-struct.pack_into("<4sH", header, 64, b"PE\0\0", machine)
-flags = 0x2002 if sys.argv[3:] == ["dll"] else 0x0002
-struct.pack_into("<HH", header, 86, flags, 0x20b)
-Path(sys.argv[1]).write_bytes(header)
+flags = 0x2022 if sys.argv[3:] == ["dll"] else 0x0022
+struct.pack_into("<4sHHIIIHH", image, 64, b"PE\0\0", machine, 1, 0, 0, 0, 240, flags)
+opt = 88
+struct.pack_into("<H2xI", image, opt, 0x20b, 512)
+struct.pack_into("<IIQII", image, opt + 16, 4096, 4096, 0x140000000, 4096, 512)
+struct.pack_into("<H6xH", image, opt + 40, 6, 6)
+struct.pack_into("<II4xH", image, opt + 56, 8192, 512, 2)
+struct.pack_into("<QQQQ4xI", image, opt + 72, 1 << 20, 4096, 1 << 20, 4096, 16)
+struct.pack_into("<8sIIII12xI", image, opt + 240, b".text", 256, 4096, 512, 512, 0x60000020)
+Path(sys.argv[1]).write_bytes(image)
 PY
 }
 

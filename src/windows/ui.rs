@@ -77,7 +77,7 @@ fn see(run: &Run, timeout: u64, args: &[&str]) -> Result<Value> {
     let output = &response["output"];
     let invalid = || Error::blocked("inconsistent Windows window or screenshot evidence");
     let decode = |key: &str| {
-        serde_json::from_str::<Value>(output[key].as_str().ok_or_else(invalid)?)
+        crate::json::parse_ui(output[key].as_str().ok_or_else(invalid)?.as_bytes())
             .map_err(|_| invalid())
     };
     let mut tree = decode("inspect")?;
@@ -203,7 +203,7 @@ fn launch(run: &Run, timeout: u64, args: &[&str]) -> Result<Value> {
         let reply = match &response {
             Ok(reply) => reply,
             Err(error) => {
-                failed = serde_json::from_slice(&error.stdout).unwrap_or(Value::Null);
+                failed = crate::json::parse(&error.stdout).unwrap_or(Value::Null);
                 &failed
             }
         };
@@ -319,7 +319,7 @@ fn winapp(run: &Run, timeout: u64, command: &str, options: &[&str]) -> Result<Va
     }
     let (mut reply, success) = match bridge(run, timeout, "winapp", &args, None) {
         Ok(reply) => (reply, true),
-        Err(error) if !error.stdout.is_empty() => (serde_json::from_slice(&error.stdout)?, false),
+        Err(error) if !error.stdout.is_empty() => (crate::json::parse_ui(&error.stdout)?, false),
         Err(error) => return Err(Error::blocked(error.message)),
     };
     if !reply.is_object() {

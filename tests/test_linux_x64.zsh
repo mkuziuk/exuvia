@@ -196,6 +196,31 @@ MOCK_X64_BAD_TRANSFER=1 expect_exit 2 exuvia install --run-id invalid-guest --ar
 if grep -Fq 'install-artifact.sh' "$mock_root/ssh-commands"; then exit 1; fi
 expect_exit 2 exuvia install --run-id invalid-guest --artifact "$temp/all.deb"
 MOCK_LINUX_INSTALL_ARCH=arm64 expect_exit 2 exuvia install --run-id invalid-guest --artifact "$temp/amd64.deb"
-jq -e '.installed_at == null and .x64_emulated_smoke == null' "$(state_path invalid-guest)" >/dev/null
+file=$(state_path invalid-guest)
+install_dir="$(result_for invalid-guest)/install"
+jq -e '.installed_at == null and .x64_emulated_smoke == null and
+  .artifact_sha256 == null and .artifact_transferred_sha256 == null' "$file" >/dev/null
+[[ ! -e "$install_dir/artifact.sha256" && ! -e "$install_dir/transfer-proof.json" ]]
+
+# A failed replacement must not attribute an AppImage's bytes to the last
+# successfully installed DEB. Exercise failures before and after readback.
+exuvia install --run-id invalid-guest --artifact "$temp/amd64.deb" >/dev/null
+jq -e --arg hash "$hash" --arg artifact "${temp:A}/amd64.deb" '
+  .artifact == $artifact and .artifact_sha256 == $hash and .artifact_transferred_sha256 == $hash and
+  .artifact_architecture == "amd64" and .installed_app == "desktop:com.maclab.fixture"' "$file" >/dev/null
+fields='{artifact, artifact_sha256, artifact_transferred_sha256, artifact_architecture,
+  installed_app, install_start_at, installed_at, x64_emulated_smoke}'
+installed=$(jq -Sc "$fields" "$file")
+cp "$install_dir"/{artifact.sha256,transfer-proof.json} "$temp/"
+for fault in MACLAB_SCP_BIN=/usr/bin/false MOCK_X64_BAD_TRANSFER=1 MOCK_LINUX_INSTALL_ARCH=arm64; do
+  expect_exit 2 env "$fault" "$MACLAB_HOME/bin/exuvia" install --run-id invalid-guest --artifact "$temp/x64.AppImage"
+  [[ $(jq -Sc "$fields" "$file") == "$installed" ]]
+  cmp "$temp/artifact.sha256" "$install_dir/artifact.sha256"
+  cmp "$temp/transfer-proof.json" "$install_dir/transfer-proof.json"
+done
 exuvia down --run-id invalid-guest >/dev/null
+report=$(exuvia report --run-id invalid-guest --status BLOCKED --summary 'Mock replacement failed')
+assert_file_contains "$report" 'amd64.deb'
+assert_file_contains "$report" "$hash"
+expect_exit 1 /usr/bin/grep -Fq "$(/usr/bin/shasum -a 256 "$temp/x64.AppImage" | awk '{print $1}')" "$report"
 print -r -- 'PASS: translated Linux templates, profile isolation, x64 package selection, smoke reporting and cleanup'

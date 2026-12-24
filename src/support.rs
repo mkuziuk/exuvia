@@ -39,19 +39,81 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
-pub fn verify_transfer(run: &Run, expected: &str, actual: &str, remote_path: &str) -> Result<()> {
-    if actual != expected || !sha256_hex(expected) {
-        return Err(Error::blocked(
-            "artifact guest SHA-256 differs from the Mac source",
-        ));
+/// A staging attempt must never replace a previous installation's provenance.
+/// Keep its digest and any guest readback private until the installer has
+/// succeeded and the adapter has validated its launch token.
+pub struct StagedArtifact {
+    source: String,
+    started_at: String,
+    digest: String,
+    guest_path: Option<String>,
+}
+
+impl StagedArtifact {
+    pub fn new(source: &Path) -> Result<Self> {
+        Ok(Self {
+            source: checked_path(source)?.to_owned(),
+            started_at: now(),
+            digest: sha256_file(source)?,
+            guest_path: None,
+        })
     }
-    write_json(
-        &run.result.join("install/transfer-proof.json"),
-        &json!({
-            "verified": "guest-sha256-readback", "sha256": actual, "guest_path": remote_path,
-        }),
-    )?;
-    run.update(json!({"artifact_transferred_sha256": actual}))
+
+    pub fn verify(&mut self, actual: &str, remote: &str) -> Result<()> {
+        if actual != self.digest {
+            return Err(Error::blocked(
+                "artifact guest SHA-256 differs from the Mac source",
+            ));
+        }
+        self.guest_path = Some(remote.to_owned());
+        Ok(())
+    }
+
+    pub fn publish(self, run: &Run, mut metadata: Value) -> Result<()> {
+        let artifact = metadata["artifact"]
+            .as_str()
+            .ok_or_else(|| Error::blocked("missing installed artifact identity"))?;
+        // A macOS bundle is transferred as a temporary ZIP. Retain the ZIP
+        // name instead of a temporary directory that was already removed.
+        let source = if self.source == artifact {
+            self.source.as_str()
+        } else if run.platform == crate::Platform::Macos
+            && artifact.ends_with(".app")
+            && Path::new(&self.source).ends_with("artifact.zip")
+        {
+            "artifact.zip"
+        } else {
+            return Err(Error::blocked(
+                "installed artifact differs from staged source",
+            ));
+        };
+        if self.guest_path.is_none() && (run.backend == crate::Backend::Kvm || run.linux_x64) {
+            return Err(Error::blocked("missing artifact guest SHA-256 readback"));
+        }
+        // Prepare the checksum before replacing the proof. A failed write of
+        // either evidence file leaves the previous checksum in place.
+        let checksum = safe_relative(&run.result, "install/artifact.sha256")?;
+        if checksum.try_exists()? && !checksum.is_file() {
+            return Err(Error::blocked("expected a regular artifact checksum file"));
+        }
+        atomic_file(&checksum, |file| {
+            writeln!(file, "{}  {source}", self.digest)?;
+            if let Some(remote) = self.guest_path {
+                write_json(
+                    &safe_relative(&run.result, "install/transfer-proof.json")?,
+                    &json!({
+                        "verified": "guest-sha256-readback", "sha256": self.digest, "guest_path": remote,
+                    }),
+                )?;
+                metadata["artifact_transferred_sha256"] = json!(self.digest);
+            }
+            Ok(())
+        })?;
+        // The atomic state replacement is authoritative for reports.
+        metadata["artifact_sha256"] = self.digest.into();
+        metadata["install_start_at"] = self.started_at.into();
+        run.update(metadata)
+    }
 }
 
 /// An optional log must never prevent teardown or append to a linked file,

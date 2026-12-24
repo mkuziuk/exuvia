@@ -2,74 +2,103 @@
 //! policies from an ambiguous record. serde_json::Value alone keeps the last
 //! occurrence of a repeated key, including inside nested adapter metadata.
 use serde::{
-    Deserialize, Deserializer,
-    de::{Error, MapAccess, SeqAccess, Visitor},
+    Deserializer,
+    de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor},
 };
 use serde_json::{Map, Value};
 use std::fmt;
 
 pub fn parse(input: &[u8]) -> serde_json::Result<Value> {
-    serde_json::from_slice::<Unique>(input).map(|value| value.0)
+    parse_document(input, 127)
 }
 
-struct Unique(Value);
+/// Windows UI Automation uses an object and a children array per group.
+/// Real desktop trees can exceed serde_json's default 127-container limit.
+/// The UI visitor still enforces a finite budget on every branch.
+pub fn parse_ui(input: &[u8]) -> serde_json::Result<Value> {
+    parse_document(input, 256)
+}
 
-impl<'de> Deserialize<'de> for Unique {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        d.deserialize_any(Json)
+fn parse_document(input: &[u8], depth: u16) -> serde_json::Result<Value> {
+    let mut parser = serde_json::Deserializer::from_slice(input);
+    if depth > 127 {
+        parser.disable_recursion_limit();
+    }
+    let value = Json(depth).deserialize(&mut parser)?;
+    parser.end()?;
+    Ok(value)
+}
+
+#[derive(Clone, Copy)]
+struct Json(u16);
+
+impl Json {
+    fn child<E: Error>(self) -> Result<Self, E> {
+        self.0
+            .checked_sub(1)
+            .map(Self)
+            .ok_or_else(|| E::custom("JSON nesting limit exceeded"))
     }
 }
 
-struct Json;
+impl<'de> DeserializeSeed<'de> for Json {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
 
 impl<'de> Visitor<'de> for Json {
-    type Value = Unique;
+    type Value = Value;
 
     fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         out.write_str("JSON without duplicate keys")
     }
 
-    fn visit_map<M: MapAccess<'de>>(self, mut source: M) -> Result<Unique, M::Error> {
+    fn visit_map<M: MapAccess<'de>>(self, mut source: M) -> Result<Value, M::Error> {
+        let child = self.child()?;
         let mut object = Map::new();
         while let Some(key) = source.next_key::<String>()? {
             if object.contains_key(&key) {
                 return Err(M::Error::custom("duplicate object key"));
             }
-            object.insert(key, source.next_value::<Unique>()?.0);
+            object.insert(key, source.next_value_seed(child)?);
         }
-        Ok(Unique(Value::Object(object)))
+        Ok(Value::Object(object))
     }
 
-    fn visit_seq<S: SeqAccess<'de>>(self, mut source: S) -> Result<Unique, S::Error> {
+    fn visit_seq<S: SeqAccess<'de>>(self, mut source: S) -> Result<Value, S::Error> {
+        let child = self.child()?;
         let mut items = Vec::new();
-        while let Some(item) = source.next_element::<Unique>()? {
-            items.push(item.0);
+        while let Some(item) = source.next_element_seed(child)? {
+            items.push(item);
         }
-        Ok(Unique(Value::Array(items)))
+        Ok(Value::Array(items))
     }
 
-    fn visit_unit<E>(self) -> Result<Unique, E> {
-        Ok(Unique(Value::Null))
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
     }
 
-    fn visit_bool<E>(self, value: bool) -> Result<Unique, E> {
-        Ok(Unique(value.into()))
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(value.into())
     }
 
-    fn visit_str<E>(self, value: &str) -> Result<Unique, E> {
-        Ok(Unique(value.into()))
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+        Ok(value.into())
     }
 
-    fn visit_i64<E>(self, value: i64) -> Result<Unique, E> {
-        Ok(Unique(value.into()))
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(value.into())
     }
 
-    fn visit_u64<E>(self, value: u64) -> Result<Unique, E> {
-        Ok(Unique(value.into()))
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        Ok(value.into())
     }
 
-    fn visit_f64<E>(self, value: f64) -> Result<Unique, E> {
-        Ok(Unique(value.into()))
+    fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
+        Ok(value.into())
     }
 }
 
@@ -86,7 +115,20 @@ mod tests {
             r#"{"status":"deleted"} {"status":"running"}"#,
         ] {
             assert!(parse(input.as_bytes()).is_err());
+            assert!(parse_ui(input.as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn deep_ui_documents_are_bounded_and_still_reject_duplicate_keys() {
+        let nested = |n: usize, item: &str| format!("{}{item}{}", "[".repeat(n), "]".repeat(n));
+        assert!(parse(nested(127, "1").as_bytes()).is_ok());
+        assert!(parse(nested(128, "1").as_bytes()).is_err());
+        assert!(parse_ui(nested(256, "1").as_bytes()).is_ok());
+        assert!(parse_ui(nested(257, "1").as_bytes()).is_err());
+        assert!(parse_ui(nested(140, r#"{"id":1,"\u0069d":2}"#).as_bytes()).is_err());
+        let excessive = format!("{}0{}", r#"{"key":"#.repeat(10_000), "}".repeat(10_000));
+        assert!(parse_ui(excessive.as_bytes()).is_err());
     }
 
     #[test]

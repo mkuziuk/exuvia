@@ -39,7 +39,7 @@ pub(super) fn ui(run: &Run, timeout: u64, args: &[&str]) -> Result<Vec<u8>> {
     }
     let bytes = posix_ui(run, timeout, &command)?;
     if let Some((app, window)) = verify_click {
-        let response: Value = serde_json::from_slice(&bytes)?;
+        let response = crate::json::parse_ui(&bytes)?;
         if response["success"] != true
             || response["data"]["targetApp"] != app
             || !same_id(&response["data"]["targetWindowId"], window)
@@ -238,7 +238,7 @@ fn target_window(run: &Run, app: &str, title: &str, id: &str) -> Result<Window> 
         run.config.ui_timeout()?,
         &["list", "windows", "--app", app, "--json"],
     )?;
-    select_window(&serde_json::from_slice(&bytes)?, title, id).ok_or_else(|| {
+    select_window(&crate::json::parse_ui(&bytes)?, title, id).ok_or_else(|| {
         Error::blocked(
             "expected one visible app window; check list windows and use an exact target",
         )

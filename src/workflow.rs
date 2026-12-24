@@ -30,6 +30,11 @@ pub fn start(run: &Run, artifact: &Path, app_name: &str) -> Result<()> {
     }
     check_start_artifact(run, artifact, app_name)?;
     check_interrupted()?;
+    // A hard crash can leave a ready VM with no application evidence.
+    // Record the intent before boot so recovery can distinguish an
+    // incomplete `start` from a successful standalone `up`.
+    run.identity(false)?;
+    run.update(json!({"app_start_requested_at":now()}))?;
     lifecycle::up(run)?;
 
     // A normal installer/driver failure leaves the guest available for
@@ -38,21 +43,28 @@ pub fn start(run: &Run, artifact: &Path, app_name: &str) -> Result<()> {
     let launch = install_and_launch(run, artifact, app_name);
     let mut failure = match check_interrupted() {
         Err(interrupted) => interrupted,
-        Ok(()) => match writeln!(io::stdout(), "APP={}", launch?) {
+        Ok(()) => match confirm_start(run, &launch?) {
             Ok(()) => return Ok(()),
-            Err(error) => error.into(),
+            Err(error) => error,
         },
     };
+    let _ = run.update(json!({"blocked_reason":"Application setup was interrupted."}));
     let _ = run.event(
         "Start interrupted",
-        "The controller lost contact with the caller during application setup.",
+        "The controller could not finish application setup.",
         Outcome::Blocked,
     );
-    let _ = run.update(json!({"blocked_reason":"Application setup was interrupted."}));
     if let Err(cleanup) = lifecycle::down(run, false) {
         failure.message = format!("{failure}. Cleanup failed: {cleanup}");
     }
     Err(failure)
+}
+
+fn confirm_start(run: &Run, app: &str) -> Result<()> {
+    writeln!(io::stdout(), "APP={app}")?;
+    check_interrupted()?;
+    run.update(json!({"app_start_completed_at":now()}))?;
+    check_interrupted()
 }
 
 fn install_and_launch(run: &Run, artifact: &Path, app_name: &str) -> Result<String> {
@@ -66,26 +78,17 @@ fn install_and_launch(run: &Run, artifact: &Path, app_name: &str) -> Result<Stri
     let installed =
         installed.map_err(|error| Error::blocked(format!("installation failed: {error}")))?;
     let token = installed_field(&installed, "INSTALLED_APP=")?;
-    run.update(json!({"installed_app":token}))?;
 
     // A renewal triggered by the first capture can arrive during installation.
     if run.platform == Platform::Macos && macos::can_renew(run)? {
         macos::setup(run, macos::Stage::Prelaunch)?;
     }
-    let reply = saved_ui::<Value>(
-        run,
-        "launch",
-        60,
-        &["app", "launch", token, "--wait-until-ready", "--json"],
-    )?;
-    if !reply.success {
-        return Err(Error::blocked(format!(
-            "launch failed; see {}/evidence/launch.json",
-            run.result.display()
-        )));
-    }
-    let app = launched_app(&reply.data.unwrap_or_default())?;
-    run.update(json!({"launched_app":app}))?;
+    let path = evidence(run, "launch.json")?;
+    let args = ["app", "launch", token, "--wait-until-ready", "--json"];
+    let app = send_ui(run, 60, &args, Some(&path))
+        .map_err(|error| Error::blocked(format!("Launch failed. {error}. See {}", path.display())))?
+        .launched_app
+        .ok_or_else(|| Error::blocked("launch did not identify one app"))?;
     if run.platform == Platform::Macos {
         macos::activate(run, &app, None)?;
     }
@@ -110,18 +113,16 @@ pub(crate) fn installed_field<'a>(output: &'a str, prefix: &str) -> Result<&'a s
     }
 }
 
-fn launched_app(data: &Value) -> Result<String> {
-    let id = first([&data["app_name"], &data["app"], &data["processId"]]);
-    match id {
-        Value::String(app) if !app.trim().is_empty() && !app.contains(['\r', '\n', '\0']) => {
-            Ok(app.clone())
-        }
-        Value::Number(pid) if pid.as_u64().is_some_and(|id| id > 0) => Ok(pid.to_string()),
-        _ => Err(Error::blocked("launch did not identify one app")),
-    }
+pub fn ui(run: &Run, timeout: u64, args: &[&str]) -> Result<Vec<u8>> {
+    send_ui(run, timeout, args, None).map(|response| response.bytes)
 }
 
-pub fn ui(run: &Run, timeout: u64, args: &[&str]) -> Result<Vec<u8>> {
+struct UiOutput {
+    bytes: Vec<u8>,
+    launched_app: Option<String>,
+}
+
+fn send_ui(run: &Run, timeout: u64, args: &[&str], save: Option<&Path>) -> Result<UiOutput> {
     check_interrupted()?;
     if args.is_empty() || !(1..=999).contains(&timeout) {
         return Err(Error::usage(
@@ -131,27 +132,64 @@ pub fn ui(run: &Run, timeout: u64, args: &[&str]) -> Result<Vec<u8>> {
     if run.status()? != Status::Running {
         return Err(Error::blocked("ui requires a running guest"));
     }
+    let saved = save.map(reserve_ui).transpose()?;
     let launch = args.starts_with(&["app", "launch"]);
-    let mut response = match run.platform {
+    let response = match run.platform {
         Platform::Macos => macos::ui(run, timeout, args),
         Platform::Linux => linux_ui(run, timeout, args),
         Platform::Windows => windows::ui(run, timeout, args),
     };
-    check_interrupted()?;
-    if launch && args.contains(&"--json") {
-        // A successful SSH exit alone does not confirm the driver launched an app.
-        response = response.and_then(|bytes| match serde_json::from_slice::<Reply>(&bytes) {
-            Ok(reply) if reply.success => Ok(bytes),
-            _ => Err(Error::blocked("guest failed to confirm launch").with_stdout(bytes)),
-        });
+    if let Some(mut file) = saved {
+        file.write_all(match &response {
+            Ok(bytes) => bytes,
+            Err(error) => &error.stdout,
+        })?;
     }
+    check_interrupted()?;
+    let response = response.and_then(|bytes| {
+        // Linux and Windows always emit JSON. Peekaboo's plain output
+        // passes through to the caller without certifying a launch.
+        let launched_app = if launch
+            && (run.platform != Platform::Macos || args.contains(&"--json"))
+        {
+            let app = match launch_identity(&bytes) {
+                Ok(app) => app,
+                Err(error) => return Err(error.with_stdout(bytes)),
+            };
+            // Publish the identity and timestamp together after saving the reply.
+            check_interrupted()?;
+            run.update(json!({"app_launched":true, "app_launched_at":now(), "launched_app":app}))?;
+            Some(app)
+        } else {
+            None
+        };
+        Ok(UiOutput {
+            bytes,
+            launched_app,
+        })
+    });
     if response.is_err() {
         // Diagnostics are best effort. Preserve the driver's status and stdout.
         let _ = failed_ui(run, launch);
-    } else if launch {
-        run.update(json!({"app_launched":true, "app_launched_at":now()}))?;
     }
     response
+}
+
+fn launch_identity(bytes: &[u8]) -> Result<String> {
+    let reply = crate::json::parse_ui(bytes)?;
+    if reply["success"] != true {
+        return Err(Error::blocked("guest failed to confirm launch"));
+    }
+    let data = &reply["data"];
+    match first([&data["app_name"], &data["app"]]) {
+        Value::String(name) if !name.trim().is_empty() && !name.chars().any(char::is_control) => {
+            Ok(name.clone())
+        }
+        Value::Null if data["processId"].as_u64().is_some_and(|id| id > 0) => {
+            Ok(data["processId"].to_string())
+        }
+        _ => Err(Error::blocked("launch did not identify one app")),
+    }
 }
 
 fn linux_ui(run: &Run, timeout: u64, args: &[&str]) -> Result<Vec<u8>> {
@@ -225,6 +263,11 @@ struct Reply<T = IgnoredAny> {
 
 // Reserve before sending the command. Keep the driver's complete response
 // even when it fails, so a failed activation can be diagnosed without replay.
+fn reserve_ui(path: &Path) -> Result<File> {
+    File::create_new(path)
+        .map_err(|e| Error::blocked(format!("could not reserve {}: {e}", path.display())))
+}
+
 fn saved_ui<T: DeserializeOwned>(
     run: &Run,
     name: &str,
@@ -233,22 +276,21 @@ fn saved_ui<T: DeserializeOwned>(
 ) -> Result<Reply<T>> {
     check_interrupted()?;
     let path = evidence(run, &format!("{name}.json"))?;
-    let mut file = File::create_new(&path)
-        .map_err(|e| Error::blocked(format!("could not reserve {}: {e}", path.display())))?;
-    let result = ui(run, timeout, args);
+    let result = send_ui(run, timeout, args, Some(&path));
     let bytes = match &result {
-        Ok(bytes) => bytes,
+        Ok(output) => &output.bytes,
         Err(error) => &error.stdout,
     };
-    file.write_all(bytes)?;
     check_interrupted()?;
-    let mut reply: Reply<T> = serde_json::from_slice(bytes).map_err(|_| {
-        let reason = result
-            .as_ref()
-            .err()
-            .map_or("invalid UI response", |error| error.message.as_str());
-        Error::blocked(format!("{reason}; see {}", path.display()))
-    })?;
+    let mut reply: Reply<T> = crate::json::parse_ui(bytes)
+        .and_then(serde_json::from_value)
+        .map_err(|_| {
+            let reason = result
+                .as_ref()
+                .err()
+                .map_or("invalid UI response", |error| error.message.as_str());
+            Error::blocked(format!("{reason}; see {}", path.display()))
+        })?;
     reply.success &= result.is_ok();
     Ok(reply)
 }
@@ -284,8 +326,25 @@ mod tests {
     }
 
     #[test]
-    fn launch_identity_cannot_add_an_output_line() {
-        assert_eq!(launched_app(&json!({"processId":5150})).unwrap(), "5150");
-        assert!(launched_app(&json!({"app_name":"Fake\nAPP=Other"})).is_err());
+    fn a_successful_launch_requires_a_name_or_positive_process_id() {
+        for (data, expected) in [
+            (json!({"app":"Linux Demo"}), "Linux Demo"),
+            (json!({"app_name":"Mac Demo"}), "Mac Demo"),
+            (json!({"processId":5150}), "5150"),
+        ] {
+            let reply = json!({"success":true,"data":data}).to_string();
+            assert_eq!(launch_identity(reply.as_bytes()).unwrap(), expected);
+        }
+        for input in [
+            r#"{"success":false,"data":{"app":"Demo"}}"#,
+            r#"{"success":true,"data":{}}"#,
+            r#"{"success":true,"data":{"app":123}}"#,
+            r#"{"success":true,"data":{"processId":0}}"#,
+            r#"{"success":true,"data":{"processId":"not a pid"}}"#,
+            r#"{"success":true,"data":{"app_name":"Fake\nAPP=Other"}}"#,
+            r#"{"success":true,"data":{"app":"One","app":"Two"}}"#,
+        ] {
+            assert!(launch_identity(input.as_bytes()).is_err());
+        }
     }
 }

@@ -5,43 +5,46 @@ use std::{path::Path, process::Command};
 use serde_json::json;
 
 use crate::{
-    Backend, Error, Outcome, Platform, Result, Run, atomic_write, checked_path, env_or, now,
-    safe_name, safe_relative, sha256_file, transport, verify_transfer, workflow,
+    Backend, Error, Outcome, Platform, Result, Run, StagedArtifact, atomic_write, checked_path,
+    env_or, now, safe_name, safe_relative, transport, workflow,
 };
 
 const STAGING: &str = "/tmp/maclab-artifacts";
 
 pub fn install(run: &Run, artifact: &Path, app_name: &str) -> Result<String> {
-    let (output, architecture) = match run.platform {
-        Platform::Macos => macos(run, artifact, app_name)?,
-        Platform::Linux => linux(run, artifact, app_name)?,
-        Platform::Windows => return Err(Error::blocked("unsupported installer target")),
-    };
+    match run.platform {
+        Platform::Macos => macos(run, artifact, app_name),
+        Platform::Linux => linux(run, artifact, app_name),
+        Platform::Windows => Err(Error::blocked("unsupported installer target")),
+    }
+}
+
+fn record_install(
+    run: &Run,
+    artifact: &Path,
+    staged: StagedArtifact,
+    token: &str,
+    architecture: &str,
+) -> Result<()> {
     let mut metadata = json!({
         "artifact": checked_path(artifact)?,
         "artifact_architecture": architecture,
+        "installed_app": token,
         "installed_at": now(),
     });
     if run.linux_x64 {
         metadata["x64_emulated_smoke"] = true.into();
     }
-    run.update(metadata)?;
+    staged.publish(run, metadata)?;
     run.event(
         "Artifact installed",
         "Transferred and installed the supplied application artifact in the guest.",
         Outcome::Pass,
-    )?;
-    Ok(output)
+    )
 }
 
-fn stage(run: &Run, artifact: &Path, remote: &str) -> Result<()> {
-    let checksum = safe_relative(&run.result, "install/artifact.sha256")?;
-    run.update(json!({"install_start_at":now()}))?;
-    let hash = sha256_file(artifact)?;
-    atomic_write(
-        &checksum,
-        format!("{hash}  {}\n", checked_path(artifact)?).as_bytes(),
-    )?;
+fn stage(run: &Run, artifact: &Path, remote: &str) -> Result<StagedArtifact> {
+    let mut staged = StagedArtifact::new(artifact)?;
     transport::remote(run, &["/bin/mkdir", "-p", STAGING])
         .map_err(|_| Error::blocked("could not prepare the artifact staging directory"))?;
     transport::push(run, artifact, remote)?;
@@ -53,9 +56,9 @@ fn stage(run: &Run, artifact: &Path, remote: &str) -> Result<()> {
             .next()
             .filter(|_| !readback.contains(['\n', '\r']))
             .ok_or_else(|| Error::blocked("expected one artifact checksum from the guest"))?;
-        verify_transfer(run, &hash, actual, remote)?;
+        staged.verify(actual, remote)?;
     }
-    Ok(())
+    Ok(staged)
 }
 
 fn execute(run: &Run, args: &[&str]) -> Result<String> {
@@ -77,12 +80,12 @@ fn execute(run: &Run, args: &[&str]) -> Result<String> {
     String::from_utf8(log).map_err(|_| Error::blocked("installer returned invalid UTF-8"))
 }
 
-fn macos(run: &Run, artifact: &Path, app_name: &str) -> Result<(String, String)> {
+fn macos(run: &Run, artifact: &Path, app_name: &str) -> Result<String> {
     // Keep host filenames out of remote SCP and installer paths.
     const ZIP: &str = "/tmp/maclab-artifacts/artifact.zip";
     const DMG: &str = "/tmp/maclab-artifacts/artifact.dmg";
     let extension = artifact.extension().unwrap_or_default();
-    let (remote, guest_name) = if extension == "app" && artifact.is_dir() {
+    let (remote, guest_name, staged) = if extension == "app" && artifact.is_dir() {
         let bundle = artifact
             .file_stem()
             .and_then(|s| s.to_str())
@@ -100,7 +103,6 @@ fn macos(run: &Run, artifact: &Path, app_name: &str) -> Result<(String, String)>
         if !result.status.success() {
             return Err(Error::blocked("failed to package app bundle for transfer"));
         }
-        stage(run, &packaged, ZIP)?;
         (
             ZIP,
             if app_name.is_empty() {
@@ -108,6 +110,7 @@ fn macos(run: &Run, artifact: &Path, app_name: &str) -> Result<(String, String)>
             } else {
                 app_name
             },
+            stage(run, &packaged, ZIP)?,
         )
     } else {
         let remote = match extension.to_ascii_lowercase().to_str() {
@@ -119,8 +122,7 @@ fn macos(run: &Run, artifact: &Path, app_name: &str) -> Result<(String, String)>
                 ));
             }
         };
-        stage(run, artifact, remote)?;
-        (remote, app_name)
+        (remote, app_name, stage(run, artifact, remote)?)
     };
 
     let helper = "/tmp/maclab-install-artifact.zsh";
@@ -140,8 +142,8 @@ fn macos(run: &Run, artifact: &Path, app_name: &str) -> Result<(String, String)>
             "macOS installer did not identify one installed application",
         ));
     }
-    let architecture = mach_architecture(&output);
-    Ok((output, architecture.into()))
+    record_install(run, artifact, staged, token, mach_architecture(&output))?;
+    Ok(output)
 }
 
 fn mach_architecture(output: &str) -> &'static str {
@@ -209,7 +211,7 @@ impl LinuxPackage {
     }
 }
 
-fn linux(run: &Run, artifact: &Path, app_name: &str) -> Result<(String, String)> {
+fn linux(run: &Run, artifact: &Path, app_name: &str) -> Result<String> {
     if !artifact.symlink_metadata()?.is_file() {
         return Err(Error::blocked(
             "Linux artifacts must be regular non-symlink files",
@@ -230,20 +232,22 @@ fn linux(run: &Run, artifact: &Path, app_name: &str) -> Result<(String, String)>
         args.push("--linux-x64");
     }
 
-    stage(run, artifact, remote)?;
+    let staged = stage(run, artifact, remote)?;
     let output = execute(run, &args)?;
-    if !package.accepts_token(workflow::installed_field(&output, "INSTALLED_APP=")?) {
+    let token = workflow::installed_field(&output, "INSTALLED_APP=")?;
+    if !package.accepts_token(token) {
         return Err(Error::blocked(
             "Linux installer did not return a deterministic launch token",
         ));
     }
-    let architecture = workflow::installed_field(&output, "ARCHITECTURE=")?.to_owned();
-    if !package.accepts(run.backend, run.linux_x64, &architecture) {
+    let architecture = workflow::installed_field(&output, "ARCHITECTURE=")?;
+    if !package.accepts(run.backend, run.linux_x64, architecture) {
         return Err(Error::blocked(
             "Linux installer returned an incompatible artifact architecture",
         ));
     }
-    Ok((output, architecture))
+    record_install(run, artifact, staged, token, architecture)?;
+    Ok(output)
 }
 
 #[cfg(test)]

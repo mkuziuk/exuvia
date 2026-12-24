@@ -59,6 +59,38 @@ done
 [[ ! -s "$mock_root/ssh-windows-commands" && ! -s "$mock_root/scp-commands" ]]
 mv "$temp/valid-state.json" "$state_file"
 
+# A PE magic number alone is not a program. This was previously accepted as
+# a complete portable application despite missing all section bytes.
+first="$temp/first.exe"
+second="$temp/second.exe"
+mock_pe "$first" arm64
+mock_pe "$second" x64
+head -c 90 "$first" > "$temp/truncated.exe"
+install_args=(install --run-id windows-transport --app-name MaclabFixture --artifact)
+expect_exit 2 exuvia "$install_args[@]" "$temp/truncated.exe"
+[[ ! -s "$mock_root/ssh-windows-commands" && ! -s "$mock_root/scp-commands" ]]
+
+# A later failure before or after transfer must not pair the previous path
+# with a new checksum, installation time or architecture in the report.
+exuvia "$install_args[@]" "$first" >/dev/null
+first_hash=$(shasum -a 256 "$first" | awk '{print $1}')
+second_hash=$(shasum -a 256 "$second" | awk '{print $1}')
+checksum="$(result_for windows-transport)/install/artifact.sha256"
+jq -e --arg path "${first:A}" --arg hash "$first_hash" '
+  .artifact == $path and .artifact_sha256 == $hash and .artifact_architecture == "arm64"
+  and .installed_at and .install_start_at
+' "$state_file" >/dev/null
+cp "$state_file" "$temp/installed.json"
+MOCK_WINDOWS_FAIL_STAGING=1 expect_exit 2 exuvia "$install_args[@]" "$second"
+cmp "$state_file" "$temp/installed.json"
+[[ $(<"$checksum") == "$first_hash  ${first:A}" ]]
+# The mock guest reports ARM64 for an x64 file after the transfer.
+expect_exit 2 exuvia "$install_args[@]" "$second"
+cmp "$state_file" "$temp/installed.json"
+[[ $(<"$checksum") == "$first_hash  ${first:A}" ]]
+: > "$mock_root/ssh-windows-commands"
+: > "$mock_root/scp-commands"
+
 # Stale IPs survive in reports. They must not be used for a later connection.
 exuvia down --run-id windows-transport >/dev/null
 expect_exit 2 exuvia exec --run-id windows-transport -- hostname
@@ -77,6 +109,9 @@ fi
 # Windows report fidelity is explicit and secret-bearing omission language is
 # platform-correct rather than inherited from macOS.
 report=$(exuvia report --run-id windows-transport --status PASS --summary 'Windows mock smoke gate completed.')
+assert_file_contains "$report" "${first:A}"
+assert_file_contains "$report" "$first_hash"
+expect_exit 1 /usr/bin/grep -Fq -- "$second_hash" "$report"
 assert_file_contains "$report" 'Platform: `windows`'
 assert_file_contains "$report" 'Hypervisor: `fusion`'
 assert_file_contains "$report" 'Remote shell: `powershell.exe`'
