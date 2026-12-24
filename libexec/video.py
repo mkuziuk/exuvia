@@ -137,6 +137,7 @@ def ssh_frames(command, lock, windows=False, directory=None):
     with sp.Popen(command, stdin=sp.DEVNULL if windows else sp.PIPE,
                   stdout=sp.PIPE, bufsize=0, pass_fds=(lock,)) as source:
         received = 0
+        console_path = None
         try:
             if windows:
                 # The verified guest client has checked the console pipe's
@@ -146,6 +147,7 @@ def ssh_frames(command, lock, windows=False, directory=None):
                 require(header[0:1] == b"V" and 0 < pid < 2**31, "ssh-console-invalid")
                 if directory is not None:
                     with (directory / "console").open("x") as console:
+                        console_path = directory / "console"
                         json.dump({"id": session_id, "pid": pid}, console)
             while True:
                 deadline = time.monotonic() + FRAME_TIMEOUT
@@ -181,6 +183,8 @@ def ssh_frames(command, lock, windows=False, directory=None):
             require(code == 0, f"ssh-disconnected-exit-{code}")
         finally:
             close_process(source)
+            if console_path is not None:
+                console_path.unlink(missing_ok=True)
 
 
 def write_frame(encoder, frame):
@@ -300,7 +304,6 @@ def worker(directory, platform, lock, command):
                        "first_frame": (directory / "ready").exists()}, diagnostic)
         raise
     finally:
-        (directory / "console").unlink(missing_ok=True)
         if not (directory / "complete").exists():
             partial.unlink(missing_ok=True)
 

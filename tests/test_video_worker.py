@@ -106,6 +106,7 @@ out.write({reply!r})
                 else:
                     with self.assertRaises(video.RecordingError):
                         source.close()
+                self.assertFalse((self.directory / "console").exists())
 
     def test_rejects_unverified_console_before_accepting_frames(self):
         for header in (b"F" + bytes(4), b"V" + bytes(4), b"V" + b"\xff" * 4):
