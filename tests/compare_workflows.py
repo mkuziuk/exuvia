@@ -36,11 +36,16 @@ def checkout(work, name, tree):
     return path
 
 
-def sample(tree, env, count=False):
+def sample(tree, env, count=False, handoff=None):
     command = ["/bin/zsh", str(ROOT / "tests/benchmark_workflow.zsh"), "--include-x64"]
     if count:
         command.append("--count-jq")
-    data = subprocess.check_output([*command, str(tree)], env=env, text=True)
+    if handoff:
+        stage, destination = handoff
+        command.extend(["--handoff-after", stage, str(tree), str(destination)])
+    else:
+        command.append(str(tree))
+    data = subprocess.check_output(command, env=env, text=True)
     rows = list(csv.DictReader(data.splitlines(), delimiter="\t"))
     if [(row["platform"], row["stage"]) for row in rows] != [
             (platform, stage) for platform in PROFILES for stage in STAGES]:
@@ -48,13 +53,24 @@ def sample(tree, env, count=False):
     return rows
 
 
-def compare(work, baseline, samples):
+def fixtures(work, baseline):
     (work / "home").mkdir()
     (work / "bin").mkdir()
     (work / "bin/codex").symlink_to(ROOT / "tests/mocks/codex")
     env = {"HOME": str(work / "home"), "PATH": f"{work}/bin:{os.environ['PATH']}",
            "LANG": "en_US.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
     trees = [checkout(work, "before", baseline), checkout(work, "after", ROOT)]
+    return trees, env
+
+
+def check_handoffs(trees, env):
+    for (first, second), direction in ((trees, "baseline → current"), (trees[::-1], "current → baseline")):
+        for stage in ("create", "start", "timeline"):
+            sample(first, env, handoff=(stage, second))
+            print(f"PASS {direction} after {stage} on {len(PROFILES)} profiles", flush=True)
+
+
+def compare(trees, env, samples):
     # Instrumented runs count controller jq processes and warm the cache.
     # No counter, Git checkout or compilation is inside a timed interval.
     counts = {tree.name: sample(tree, env, count=True) for tree in trees}
@@ -83,16 +99,24 @@ def compare(work, baseline, samples):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline", type=Path, help="trusted, runnable previous checkout")
-    parser.add_argument("--samples", type=int, default=12, help="timed pairs, alternating order")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--samples", type=int, default=12, help="timed pairs, alternating order")
+    mode.add_argument("--handoffs", action="store_true", help="check both upgrade directions without timing")
     parser.add_argument("--json", action="store_true", help="include all timings in milliseconds")
     args = parser.parse_args()
+    if args.handoffs and args.json:
+        parser.error("--json requires timed samples")
     if args.samples < 2:
         parser.error("quartiles require at least two samples")
     for tree in (args.baseline, ROOT):
         if not (tree / "bin/exuvia").is_file():
             parser.error(f"not an Exuvia checkout: {tree}")
     with tempfile.TemporaryDirectory(prefix="exuvia-compare-") as directory:
-        rows = list(compare(Path(directory).resolve(), args.baseline.resolve(), args.samples))
+        trees, env = fixtures(Path(directory).resolve(), args.baseline.resolve())
+        if args.handoffs:
+            check_handoffs(trees, env)
+            return
+        rows = list(compare(trees, env, args.samples))
     if args.json:
         print(json.dumps(rows, indent=2))
         return

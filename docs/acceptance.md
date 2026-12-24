@@ -150,11 +150,14 @@ The paired benchmark takes a trusted previous checkout as its argument. Both ver
   baseline=$(mktemp -d)
   trap 'rm -rf "$baseline"' EXIT
   git archive cc9a6ff788a86c97a94d7f6a02789ac702675e01 | tar -xf - -C "$baseline"
+  python3 tests/compare_workflows.py "$baseline" --handoffs
   python3 tests/compare_workflows.py "$baseline" --samples 20
 )
 ```
 
-Add `--json` for the individual times and quartiles. Each total sums the elapsed time for `new-run`, `start`, `observe`, `timeline add` and `finish`. That includes Git, the command launcher, mock hypervisors and guest tools, collection, cleanup and reporting. The independent report rerender appears separately. A sample must produce the checkpoint files, a report, a passing outcome, verified deletion and a released platform lock. Both x64 cases must preserve the separate guest and app architectures.
+The `--handoffs` check switches controllers after run creation, startup or the timeline entry. It checks both directions on all five profiles, for 30 mock workflows. Keep one controller throughout a live run.
+
+Add `--json` to the timing command for the individual times and quartiles. Each total sums the elapsed time for `new-run`, `start`, `observe`, `timeline add` and `finish`. That includes Git, the command launcher, mock hypervisors and guest tools, collection, cleanup and reporting. The independent report rerender appears separately. A sample must produce the checkpoint files, a report, a passing outcome, verified deletion and a released platform lock. Both x64 cases must preserve the separate guest and app architectures.
 
 Use these measurements to compare controller overhead. They exclude real VM boot, networking, display rendering and application execution. Measuring those costs requires fresh live runs on the same host.
 

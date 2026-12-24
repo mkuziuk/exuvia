@@ -6,9 +6,20 @@ zmodload zsh/datetime
 
 count_jq=false
 profiles=(macos linux windows)
-zparseopts -D -E -count-jq=count_options -include-x64=x64_options
+handoff_after=""
+zparseopts -D -E -count-jq=count_options -include-x64=x64_options -handoff-after:=handoff
 (( ! $#count_options )) || count_jq=true
-(( $# <= 1 )) || { print -u2 'usage: benchmark_workflow.zsh [--count-jq] [--include-x64] [source-tree]'; exit 64; }
+if (( $#handoff )); then
+  (( $# == 2 && $#handoff == 2 && ! $#count_options )) && [[ $handoff[2] == (create|start|timeline) ]] || {
+    print -u2 'usage: benchmark_workflow.zsh [--include-x64] --handoff-after create|start|timeline first-tree second-tree'
+    exit 64
+  }
+  handoff_after=$handoff[2]
+  destination=${2:A}
+elif (( $# > 1 )); then
+  print -u2 'usage: benchmark_workflow.zsh [--count-jq] [--include-x64] [source-tree]'
+  exit 64
+fi
 root=${1:-${0:A:h:h}}
 typeset -gr MACLAB_HOME=${root:A}
 temp=$(mktemp -d /tmp/maclab-benchmark.XXXXXX)
@@ -58,8 +69,13 @@ measure() {
   : > "$mock_root/ssh-windows-commands"
   : > "$mock_root/scp-commands"
   start=$EPOCHREALTIME
-  exuvia "$@" >/dev/null
+  if [[ -n "$continuation" ]]; then
+    env MACLAB_HOME="$continuation" "$continuation/bin/exuvia" "$@" >/dev/null
+  else
+    exuvia "$@" >/dev/null
+  fi
   value=$(( (EPOCHREALTIME - start) * 1000 ))
+  [[ "$stage" != "$handoff_after" ]] || continuation=$destination
   if [[ "$count_jq" == true ]]; then value=$(wc -l < "$mock_root/jq-count"); fi
   ssh=$(cat "$mock_root/ssh-commands" "$mock_root/ssh-windows-commands" | wc -l)
   scp=$(wc -l < "$mock_root/scp-commands")
@@ -71,6 +87,7 @@ measure() {
 
 printf 'platform\tstage\t%s\tssh\tscp\n' "$metric"
 for profile in "${profiles[@]}"; do
+  continuation=""
   platform=${profile%-x64}
   flags=()
   case "$platform" in
