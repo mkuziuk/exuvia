@@ -319,7 +319,9 @@ pub fn up(run: &Run) -> Result<()> {
         .filter(|s| (60..=3600).contains(s))
         .ok_or_else(|| Error::blocked("invalid runner lease duration"))?;
     let payload_sha256 = fingerprint(&run.config)?;
-    run.begin()?;
+    // A disconnected SSH client cannot withdraw a request already in flight.
+    // Persist the recovery requirement before handing the worker any bytes.
+    run.begin_with(json!({"runner_start_fence_required":true}))?;
     let created = worker.call(
         Action::Up {
             payload_sha256,
@@ -428,6 +430,7 @@ fn cleanup_proven(result: &Value, keep: bool) -> bool {
     }
     let proof = &result["cleanup_proof"];
     result["status"] == "deleted"
+        && proof.get("never_created").is_none_or(|v| v == true)
         && ["domain_absent", "qemu_absent", "disk_absent"]
             .iter()
             .all(|k| proof[k] == true)
@@ -437,6 +440,17 @@ pub fn down(run: &Run, keep: bool) -> Result<()> {
     let state = run.state()?;
     let response = WorkerRun::new(run, &state)?.call(Action::Down { keep }, None)?;
     write_json(&run.result.join("runner-cleanup.json"), &response)?;
+    // Protocol 1 workers predating cancellation records could only prove
+    // absence at an instant. A real deleted run already reserves its ID.
+    let proof = &response["cleanup_proof"];
+    if state.get("runner_start_fence_required").is_some()
+        && proof["never_created"] == true
+        && proof["start_fenced"] != true
+    {
+        return Err(Error::blocked(
+            "runner did not fence the cancelled start. Update the worker and retry cleanup",
+        ));
+    }
     if !cleanup_proven(&response, keep) {
         return Err(Error::blocked("remote runner did not prove cleanup"));
     }
@@ -465,7 +479,12 @@ mod tests {
         }});
         assert!(cleanup_proven(&proof, false));
         assert!(!cleanup_proven(&proof, true));
-        for key in ["domain_absent", "disk_absent", "qemu_absent"] {
+        for key in [
+            "domain_absent",
+            "disk_absent",
+            "qemu_absent",
+            "never_created",
+        ] {
             for invalid in [Value::Null, json!(false), json!("true"), json!(1)] {
                 let mut corrupted = proof.clone();
                 corrupted["cleanup_proof"][key] = invalid;

@@ -43,6 +43,15 @@ def check(value, message):
         raise Blocked(message)
 
 
+def run_owner(request):
+    owner = request.get('owner')
+    try:
+        check(isinstance(owner, str) and str(uuid.UUID(owner)) == owner, 'invalid owner UUID')
+    except ValueError as error:
+        raise Blocked('invalid owner UUID') from error
+    return owner
+
+
 def sha256(path):
     h = hashlib.sha256()
     with open(path, 'rb') as stream:
@@ -139,6 +148,11 @@ class Runner:
     def record_path(self, run_id):
         check(isinstance(run_id, str) and ID.fullmatch(run_id), 'invalid run ID')
         return self.safe(self.root / 'runs' / run_id / 'state.json')
+
+    def cancellation_path(self, record):
+        # A leading dot cannot collide with a legal run ID. A single file in
+        # runs/ can be atomically published and synced without claiming a VM.
+        return self.safe(record.parent.with_name('.cancelled-' + record.parent.name + '.json'))
 
     def record(self, request):
         s = self.read(self.record_path(request.get('run_id')))
@@ -289,12 +303,12 @@ class Runner:
               'unexpected host integration in live domain')
 
     def up(self, request):
-        platform, owner, run_id = request.get('platform'), request.get('owner'), request.get('run_id')
-        check(isinstance(owner, str) and str(uuid.UUID(owner)) == owner, 'invalid owner UUID')
+        platform, owner, run_id = request.get('platform'), run_owner(request), request.get('run_id')
         lease_seconds = request.get('lease_seconds', LEASE_SECONDS)
         check(type(lease_seconds) is int and 60 <= lease_seconds <= 3600, 'invalid lease duration')
         record = self.record_path(run_id)
         check(not record.parent.exists(), 'remote run ID already exists')
+        check(not self.cancellation_path(record).exists(), 'remote start was cancelled')
         directory, manifest = self.template(platform)
         check(sha256(directory / 'manifest.json') == request.get('template_sha256'), 'selected template changed')
         name = ('maclab2-run-linux-' if platform == 'linux' else 'maclab-run-windows-') + run_id
@@ -381,21 +395,29 @@ class Runner:
                     check(name != s['vm_name'].encode(), 'named QEMU process still exists')
 
     def down(self, request):
-        # A controller may fail its doctor gate before creating a remote record.
-        # Prove absence without deleting anything or releasing another owner.
+        # A disconnected controller's down can reach the lock before its up.
+        # Never release a slot or delete anything for an unrecorded request.
         record = self.record_path(request.get('run_id'))
         if not record.exists():
             platform = request.get('platform')
             check(platform in ('linux', 'windows'), 'missing persisted platform')
             run_id = request['run_id']
+            identity = {'run_id': run_id, 'owner': run_owner(request), 'platform': platform}
+            fence = self.cancellation_path(record)
+            if fence.exists():
+                check(self.read(fence) == identity, 'cancelled run ownership mismatch')
             name = ('maclab2-run-linux-' if platform == 'linux' else 'maclab-run-windows-') + run_id
             check(not record.parent.exists() and name not in self.domain_names()
                   and not self.safe(self.root / 'vms' / run_id).exists(), 'unrecorded run assets exist')
             active = self.root / 'active.json'
             check(not active.exists() or self.read(active)['owner'] != 'run:' + run_id, 'unrecorded run still owns the host')
             self.qemu_absent({'vm_name': name})
-            return {'run_id': run_id, 'owner': request.get('owner'), 'platform': platform, 'status': 'deleted', 'cleanup_proof': {
-                'domain_absent': True, 'qemu_absent': True, 'disk_absent': True, 'never_created': True}}
+            # Under the same control lock as up, persist the reservation before
+            # reporting absence. Repeat the sync on a retry after a lost reply.
+            self.write(fence, identity)
+            return {**identity, 'status': 'deleted', 'cleanup_proof': {
+                'domain_absent': True, 'qemu_absent': True, 'disk_absent': True,
+                'never_created': True, 'start_fenced': True}}
         s = self.record(request)
         if s['status'] == 'deleted':
             check(s['uuid'] not in self.inventory() and s['vm_name'] not in self.domain_names()

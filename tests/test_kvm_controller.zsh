@@ -19,6 +19,7 @@ export MACLAB_MOCK_RUNNER_CALLS="$temp/runner-calls.jsonl"
 cat > "$MACLAB_RUNNER_SSH_BIN" <<'PY'
 #!/usr/bin/env python3
 import hashlib,json,os,re,sys,time,uuid
+from pathlib import Path
 r=json.load(sys.stdin)
 fault=os.environ.get('MOCK_RUNNER_FAULT')
 assert sys.argv[-2:]==['mock-runner.invalid','exec .local/share/maclab/bin/maclab-runner']
@@ -26,6 +27,13 @@ assert r['protocol']==1
 with open(os.environ['MACLAB_MOCK_RUNNER_CALLS'],'a') as f:
     f.write(json.dumps({'argv':sys.argv[1:], 'request':r})+'\n')
 action=r['action']
+template_hash='a'*64
+if fault=='delayed':
+    sys.path.insert(0,os.environ['MACLAB_HOME']+'/tests')
+    from test_kvm_runner import FakeLibvirt,fake_worker,kvm
+    root=Path(os.environ['MOCK_MACLAB_ROOT']).resolve()/'worker'
+    worker=fake_worker(root,FakeLibvirt(),lambda:1000)
+    template_hash=kvm.sha256(root/'template/manifest.json')
 if action in ('doctor','up','template-verify'):
     assert re.fullmatch('[a-f0-9]{64}',r['payload_sha256'])
 else:
@@ -38,13 +46,18 @@ if action in ('doctor','template-verify'):
     result={'architecture':'x86_64','hypervisor':'kvm'}
     if 'platform' in r:
         auth=hashlib.sha256(key).hexdigest() if fault!='wrong-key' else '0'*64
-        result.update(template_sha256='a'*64,manifest={'platform':r['platform'],
+        result.update(template_sha256=template_hash,manifest={'platform':r['platform'],
             'architecture':'x86_64','verified':True,'controller_public_key_sha256':auth})
 else:
     assert str(uuid.UUID(r['owner']))==r['owner']
     result={field:r[field] for field in ('run_id','owner','platform')}
     if action=='up':
-        assert r['template_sha256']=='a'*64 and r['lease_seconds']==120
+        assert r['template_sha256']==template_hash and r['lease_seconds']==120
+        if fault=='delayed':
+            (root/'pending.json').write_text(json.dumps(r))
+            time.sleep(15)
+            sys.exit(255)
+        if fault=='old-worker': sys.exit(255)
         prefix='maclab2-run-linux-' if r['platform']=='linux' else 'maclab-run-windows-'
         result.update(status='starting',vm_name=prefix+r['run_id'],template_sha256=r['template_sha256'])
         if fault=='wrong-clone': result['vm_name']='other'
@@ -55,13 +68,17 @@ else:
                       ip='192.168.153.11' if fault=='changed-ip' else ip)
     else:
         assert action=='down' and isinstance(r['keep'],bool)
-        if r['keep']:
+        if fault=='delayed':
+            result=worker.handle(r)
+        elif r['keep']:
             result.update(status='kept')
         else:
             result.update(status='deleted',cleanup_proof={'domain_absent':True,
                 'qemu_absent':True,'disk_absent':True})
             if fault=='missing-proof': del result['cleanup_proof']['qemu_absent']
             if fault=='wrong-type': result['cleanup_proof']['domain_absent']='true'
+            if fault in ('old-worker','bad-fence'): result['cleanup_proof']['never_created']=True
+            if fault=='bad-fence': result['cleanup_proof']['start_fenced']='true'
     if fault in ('owner','platform','run_id'): result[fault]='different'
 frame=json.dumps({'success':True,'protocol':2 if fault=='protocol' else 1,'result':result})
 if fault=='conflicting-proof':
@@ -148,7 +165,9 @@ PY
 # Exercise both remote startup paths and their rollback using only mocks.
 cp "$temp/worker-targets.json" "$MACLAB_TARGETS_FILE"
 exuvia template verify --platform linux >/dev/null
-exuvia new-run --repo "$repo" --platform linux --lease-seconds 120 --run-id kvm-mismatch >/dev/null
+for id in kvm-mismatch kvm-delayed kvm-unconfirmed kvm-previous; do
+  exuvia new-run --repo "$repo" --platform linux --lease-seconds 120 --run-id "$id" >/dev/null
+done
 for platform in linux windows; do
   for kind in up blocked; do
     exuvia new-run --repo "$repo" --platform "$platform" --lease-seconds 120 \
@@ -159,6 +178,61 @@ cp "$MACLAB_HOME/config/targets.json" "$MACLAB_TARGETS_FILE"
 exuvia doctor --run-id kvm-up-linux --host-only >/dev/null
 MOCK_RUNNER_FAULT=wrong-clone expect_exit 2 exuvia up --run-id kvm-mismatch
 jq -e '.status == "deleted" and .ip == null' "$(state_path kvm-mismatch)" >/dev/null
+
+# Terminate the controller after SSH accepted the entire up request. Let the
+# real worker with fake libvirt process down first, then deliver that same up.
+MOCK_RUNNER_FAULT=delayed "$MACLAB_HOME/bin/exuvia" up --run-id kvm-delayed >"$temp/late.log" 2>&1 &
+controller=$!
+for attempt in {1..200}; do
+  [[ ! -s "$mock_root/worker/pending.json" ]] || break
+  /bin/sleep 0.02
+done
+[[ -s "$mock_root/worker/pending.json" ]]
+kill -TERM "$controller"
+expect_exit 143 wait "$controller"
+jq -e '.status == "deleted" and .runner_start_fence_required == true' "$(state_path kvm-delayed)" >/dev/null
+jq -e '.cleanup_proof | .never_created and .start_fenced' "$(result_for kvm-delayed)/runner-cleanup.json" >/dev/null
+[[ ! -e "$state/active/linux" ]]
+python3 - "$mock_root/worker" <<'PY'
+import json,os,sys
+from pathlib import Path
+sys.path.insert(0,os.environ['MACLAB_HOME']+'/tests')
+from test_kvm_runner import FakeLibvirt,fake_worker,kvm
+root=Path(sys.argv[1]).resolve()
+request=json.loads((root/'pending.json').read_text())
+# Verify this payload really can start a guest on an uncancelled fixture.
+control=fake_worker(root/'control',FakeLibvirt(),lambda:1000)
+assert control.handle(request)['status']=='starting'
+assert control.handle({**request,'action':'down'})['status']=='deleted'
+hypervisor=FakeLibvirt()
+worker=fake_worker(root,hypervisor,lambda:1000)
+try:
+    worker.handle(request)
+except kvm.Blocked as error:
+    assert 'cancelled' in str(error)
+else:
+    raise AssertionError('late request started after proven cleanup')
+assert not hypervisor.domains and not (worker.root/'active.json').exists()
+assert not (worker.root/'vms'/request['run_id']).exists()
+PY
+
+# Old protocol-1 workers can prove a prior record absent. For a new start
+# without a reply, retain the lock until a durable cancellation is confirmed.
+file=$(state_path kvm-previous)
+jq '.status = "starting"' "$file" > "$file.tmp"
+mv "$file.tmp" "$file"
+mock_platform_owner linux kvm-previous
+MOCK_RUNNER_FAULT=old-worker exuvia cleanup --run-id kvm-previous >/dev/null
+MOCK_RUNNER_FAULT=old-worker expect_exit 2 exuvia up --run-id kvm-unconfirmed
+jq -e '.status == "cleanup_failed" and .runner_start_fence_required == true' "$(state_path kvm-unconfirmed)" >/dev/null
+[[ $(<"$state/active/linux/owner") == run:kvm-unconfirmed ]]
+MOCK_RUNNER_FAULT=bad-fence expect_exit 2 exuvia cleanup --run-id kvm-unconfirmed
+jq -e '.status == "cleanup_failed"' "$(state_path kvm-unconfirmed)" >/dev/null
+[[ $(<"$state/active/linux/owner") == run:kvm-unconfirmed ]]
+MOCK_RUNNER_FAULT=delayed exuvia cleanup --run-id kvm-unconfirmed >/dev/null
+jq -e '.status == "deleted"' "$(state_path kvm-unconfirmed)" >/dev/null
+[[ ! -e "$state/active/linux" ]]
+
 for platform in linux windows; do
   export MACLAB_SSH_BIN="$MACLAB_HOME/tests/mocks/ssh-$platform"
   id="kvm-blocked-$platform"

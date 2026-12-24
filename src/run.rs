@@ -278,10 +278,6 @@ impl Run {
         checked_identity(&record, self.platform, &self.id, cleanup)
     }
 
-    pub fn begin(&self) -> Result<()> {
-        self.begin_with(json!({}))
-    }
-
     pub fn begin_with(&self, mut extra: Value) -> Result<()> {
         crate::check_interrupted()?;
         crate::lock::require_owner(self)?;
