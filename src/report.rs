@@ -276,19 +276,20 @@ fn pass_blocker(s: &Value, video_valid: bool) -> Option<&'static str> {
 /// The shell wrote launch.json even when launch failed. Only a successful
 /// SSH call set app_launched, and only a parsed launch reply set launched_app.
 /// A standalone install need not have attempted a launch at all.
-fn legacy_launch(s: &Value, result: &Path) -> Result<bool> {
+fn legacy_launch(s: &Value, result: &Path, history: &timeline::History) -> Result<bool> {
     if s.get("launch_token").is_some()
         || s.get("artifact_sha256").is_some()
         || !s["artifact"].is_string()
     {
         return Ok(true);
     }
+    // Windows set installed_app even for a standalone install. On the
+    // other platforms it meant that the combined start was in progress.
+    let start = s.get("launched_app").is_some()
+        || (s["platform"] != "windows" && s.get("installed_app").is_some());
     let path = safe_relative(result, "evidence/launch.json")?;
     if !path.try_exists()? {
-        // The Windows installer itself recorded installed_app. On macOS
-        // and Linux only the shell's combined start command wrote it.
-        return Ok(s.get("launched_app").is_none()
-            && (s["platform"] == "windows" || s.get("installed_app").is_none()));
+        return Ok(!start);
     }
     if !path.is_file()
         || s["app_launched"] != true
@@ -299,8 +300,30 @@ fn legacy_launch(s: &Value, result: &Path) -> Result<bool> {
         return Ok(false);
     }
     let app = crate::workflow::launch_identity(&fs::read(path)?)?;
-    Ok(s.get("launched_app")
-        .is_none_or(|recorded| recorded == app.as_str()))
+    Ok(!start || (s["launched_app"] == app && history.legacy_start_completed()))
+}
+
+fn legacy_checksum_path(s: &Value, path: &str) -> bool {
+    if s["artifact"] == path {
+        return true;
+    }
+    // The shell packaged a macOS bundle with ditto before hashing it. The
+    // state preserved the original .app, but shasum named the temporary ZIP.
+    let Some((suffix, archive)) = path
+        .strip_prefix("/tmp/maclab-app.")
+        .and_then(|path| path.split_once('/'))
+    else {
+        return false;
+    };
+    s["platform"] == "macos"
+        && suffix.len() == 6
+        && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
+        && s["artifact"]
+            .as_str()
+            .and_then(|app| Path::new(app).file_name())
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".app"))
+            .is_some_and(|stem| !stem.is_empty() && archive.strip_suffix(".zip") == Some(stem))
 }
 
 // Old controllers replaced the checksum before uploading and the transcript
@@ -336,7 +359,7 @@ fn legacy_checksum(s: &Value, result: &Path) -> Option<String> {
     let line = fs::read_to_string(checksum).ok()?;
     let (digest, path) = line.trim_end_matches('\n').split_once("  ")?;
     (sha256_hex(digest)
-        && s["artifact"] == path
+        && legacy_checksum_path(s, path)
         && s.get("artifact_transferred_sha256")
             .is_none_or(|hash| hash == digest))
     .then(|| digest.to_owned())
@@ -383,10 +406,11 @@ pub fn report(
         video::check_absent(run).is_ok()
     };
     let result = run.results()?;
+    let history = timeline::render(&run.id, result)?;
     let checksum = artifact_checksum(&s, result)?;
     let blocked = pass_blocker(&s, video_valid)
         .or_else(|| {
-            (!matches!(legacy_launch(&s, result), Ok(true)))
+            (!matches!(legacy_launch(&s, result, &history), Ok(true)))
                 .then_some("The previous controller did not confirm the application launch.")
         })
         .or_else(|| {
@@ -422,7 +446,6 @@ pub fn report(
         ),
         None => "## Evidence".into(),
     });
-    timeline::render(&run.id, run.results()?)?;
     let saved = safe_relative(run.results()?, "executed-request.md")?;
     if let Some(path) = request
         && path.canonicalize()? != saved
@@ -489,7 +512,10 @@ mod tests {
         let path = root.path().join("evidence/launch.json");
         fs::create_dir(path.parent().unwrap()).unwrap();
         let mut state = json!({"artifact":"/tmp/build.deb","platform":"linux"});
-        let valid = |state: &Value| matches!(legacy_launch(state, root.path()), Ok(true));
+        let valid = |state: &Value| {
+            let history = timeline::render("test", root.path()).unwrap();
+            matches!(legacy_launch(state, root.path(), &history), Ok(true))
+        };
         assert!(valid(&state)); // Standalone installation.
         state["installed_app"] = json!("desktop:example");
         assert!(!valid(&state)); // Stopped before dispatch.
@@ -498,6 +524,19 @@ mod tests {
         state["app_launched"] = json!(true);
         state["app_launched_at"] = json!("2026-01-01T00:00:00Z");
         state["launched_app"] = json!("Fixture");
+        assert!(!valid(&state)); // Launch returned but activation failed.
+        timeline::add(
+            "test",
+            root.path(),
+            "App launched",
+            "Launched the installed app and waited for the driver to report readiness.",
+            Outcome::Pass,
+            "",
+            "",
+        )
+        .unwrap();
+        assert!(valid(&state));
+        state["platform"] = json!("macos");
         assert!(valid(&state));
         for reply in [
             "",
@@ -508,10 +547,40 @@ mod tests {
             fs::write(&path, reply).unwrap();
             assert!(!valid(&state));
         }
+        fs::write(&path, r#"{"success":true,"data":{"app":"Fixture"}}"#).unwrap();
+        timeline::add(
+            "test",
+            root.path(),
+            "Artifact installed",
+            "Reinstalled.",
+            Outcome::Pass,
+            "",
+            "",
+        )
+        .unwrap();
+        assert!(!valid(&state)); // A prior launch no longer proves readiness.
         fs::remove_file(&path).unwrap();
         assert!(valid(
             &json!({"platform":"windows","artifact":"fixture.msi","installed_app":"App.exe"})
         ));
+    }
+
+    #[test]
+    fn legacy_bundle_checksum_matches_only_the_shell_staging_path() {
+        let mut state = json!({"platform":"macos","artifact":"/build/Test App.app"});
+        let staged = "/tmp/maclab-app.G8x0nQ/Test App.zip";
+        assert!(legacy_checksum_path(&state, staged));
+        for path in [
+            "/tmp/maclab-app.G8x0nQ/Other.zip",
+            "/tmp/maclab-app.G8x0nQ/extra/Test App.zip",
+            "/tmp/maclab-app.G8x0nQX/Test App.zip",
+            "/tmp/other.G8x0nQ/Test App.zip",
+            "/build/Test App.zip",
+        ] {
+            assert!(!legacy_checksum_path(&state, path));
+        }
+        state["platform"] = json!("linux");
+        assert!(!legacy_checksum_path(&state, staged));
     }
 
     #[test]

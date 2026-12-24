@@ -36,6 +36,8 @@ Run IDs match `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`: 1–128 characters, beginning 
 
 `new-run` atomically reserves the state directory, refuses a pre-existing result directory, and is failure-atomic: if initialization fails, it removes only the exact run and result paths it created. A caller-supplied duplicate or generated collision has exactly one winner. Legacy records use their historical identities only for cleanup and cannot proceed through `up`.
 
+When finishing a run begun with the shell controller, keep the original evidence, timeline and file timestamps. The report checks a combined `start` against the launch reply and the completed launch event after the last installation. On macOS that event also confirms activation. The shell hashed the temporary ZIP it created for a `.app` bundle. The report marks the checksum `unverified` if it cannot tie the hash to the installed build. Missing launch proof or an unverified installation blocks a passing verdict.
+
 ## Guest video
 
 The `--record-video` option samples the whole local guest desktop, including dialogs and notifications outside the tested window. It opens no host folder share and captures neither the Mac desktop nor audio. The host encodes the sampled frames as H.264 in an MP4 file. Capture and encoding add work and the sampling rate can vary.
