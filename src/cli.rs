@@ -277,7 +277,7 @@ impl Secret {
             Self::Type { name, field } => (field, Some(name)),
             Self::Clear(field) => (field, None),
         };
-        let run = Run::operational(cfg, &field.run_id)?;
+        let run = Run::guest(cfg, &field.run_id)?;
         secret::action(
             &run,
             &field.app,
@@ -310,6 +310,7 @@ impl Report {
         } else if stage == Status::Running {
             let collected = run
                 .check_operational()
+                .and_then(|_| run.require_running())
                 .and_then(|_| collect::collect(&run, &logs.app, &logs.bundle_id));
             if let Err(e) = collected {
                 let _ = writeln!(io::stderr(), "BLOCKED: {e}");
@@ -478,7 +479,7 @@ pub fn run() -> Result<()> {
 
 impl Command {
     fn execute(self, cfg: Config) -> Result<()> {
-        let open = |id: &str| Run::operational(&cfg, id);
+        let guest = |id: &str| Run::guest(&cfg, id);
         match self {
             Self::StateDir | Self::FusionProbe(_) => unreachable!(),
             Self::NewRun { platform, options } => new_run(cfg, platform, options)?,
@@ -493,14 +494,18 @@ impl Command {
                 let file = Run::path(&cfg, &arg.run_id)?;
                 println!("{}", serde_json::to_string_pretty(&read_json(&file)?)?);
             }
-            Self::Up(arg) => lifecycle::up(&open(&arg.run_id)?)?,
-            Self::Start(arg) => workflow::start(&open(&arg.run_id)?, &arg.artifact, &arg.app_name)?,
+            Self::Up(arg) => lifecycle::up(&Run::operational(&cfg, &arg.run_id)?)?,
+            Self::Start(arg) => workflow::start(
+                &Run::operational(&cfg, &arg.run_id)?,
+                &arg.artifact,
+                &arg.app_name,
+            )?,
             Self::Install(arg) => {
-                let output = install(&open(&arg.run_id)?, &arg.artifact, &arg.app_name)?;
+                let output = install(&guest(&arg.run_id)?, &arg.artifact, &arg.app_name)?;
                 io::stdout().write_all(output.as_bytes())?;
             }
             Self::Exec { run_id, command } => {
-                let run = open(&run_id)?;
+                let run = guest(&run_id)?;
                 let words: Vec<_> = command.iter().map(String::as_str).collect();
                 let status = transport::foreground(&mut transport::command(&run, &words)?)?;
                 if !status.success() {
@@ -519,7 +524,7 @@ impl Command {
             } => {
                 let words: Vec<_> = command.iter().map(String::as_str).collect();
                 let output =
-                    workflow::ui(&open(&run_id)?, timeout.unwrap_or(cfg.ui_timeout), &words)?;
+                    workflow::ui(&guest(&run_id)?, timeout.unwrap_or(cfg.ui_timeout), &words)?;
                 io::stdout().write_all(&output)?;
             }
             Self::Observe {
@@ -531,27 +536,27 @@ impl Command {
             } => {
                 println!(
                     "{}",
-                    workflow::observe(&open(&run_id)?, &name, &app, &window_title, &window_id)?
+                    workflow::observe(&guest(&run_id)?, &name, &app, &window_title, &window_id)?
                 );
             }
             Self::Push {
                 run_id,
                 local,
                 remote,
-            } => transport::push(&open(&run_id)?, &local, &remote)?,
+            } => transport::push(&guest(&run_id)?, &local, &remote)?,
             Self::Pull {
                 run_id,
                 remote,
                 result_relative,
             } => {
-                let run = open(&run_id)?;
+                let run = guest(&run_id)?;
                 let dest = safe_relative(&run.result, &result_relative)?;
                 transport::pull(&run, &remote, &dest)?;
                 println!("{}", dest.display());
             }
             Self::Secret(action) => action.execute(&cfg)?,
             Self::Collect { run_id, logs } => {
-                let run = open(&run_id)?;
+                let run = guest(&run_id)?;
                 collect::collect(&run, &logs.app, &logs.bundle_id)?;
                 println!("{}", run.result.display());
             }

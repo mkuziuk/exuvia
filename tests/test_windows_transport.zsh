@@ -14,8 +14,7 @@ state_file=$(state_path windows-transport)
 tmp_state="$state_file.tmp.test"
 /usr/bin/jq '
   .ip = "192.0.2.20"
-  | .status = "deleted"
-  | .finished_at = .started_at
+  | .status = "running"
   | .secret_bearing = true
   | .secret_uses = [{alias:"fixture.password",used_at:.started_at}]
   | .guest_version = "Windows 11 Pro"
@@ -57,6 +56,14 @@ for invalid in '.ssh_user = "-invalid"' '.remote_shell = "unknown"' '.ip = "192.
 done
 [[ ! -s "$mock_root/ssh-windows-commands" && ! -s "$mock_root/scp-commands" ]]
 mv "$temp/valid-state.json" "$state_file"
+
+# Stale IPs survive in reports. They must not be used for a later connection.
+exuvia down --run-id windows-transport >/dev/null
+expect_exit 2 exuvia exec --run-id windows-transport -- hostname
+expect_exit 2 exuvia push --run-id windows-transport "$repo/README.md" 'C:\Windows\Temp\sample.txt'
+expect_exit 2 exuvia pull --run-id windows-transport 'C:\Windows\Temp\sample.txt' evidence/sample.txt
+expect_exit 2 exuvia collect --run-id windows-transport
+[[ ! -s "$mock_root/ssh-windows-commands" && ! -s "$mock_root/scp-commands" ]]
 
 # No VMware credentials may appear in any lifecycle invocation.
 if /usr/bin/grep -Eq -- '(^| )-(vp|gu|gp)( |$)' "$mock_root"/{vmrun,vmcli}-commands 2>/dev/null ||

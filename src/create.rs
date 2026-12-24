@@ -3,6 +3,7 @@
 
 mod repo;
 
+use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -27,12 +28,17 @@ enum Destination {
 struct Reservation {
     path: PathBuf,
     directory: File,
-    destination: Destination,
+    contents: Vec<(OsString, File)>,
     committed: bool,
 }
 
 impl Reservation {
-    fn reserve(parent: &Path, id: &str, destination: Destination) -> Result<Self> {
+    fn reserve(
+        parent: &Path,
+        id: &str,
+        destination: Destination,
+        prepare: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<Self> {
         let path = parent.join(id);
         // Hold the original directory open *before* claiming the public name.
         // A later replacement at that name never inherits rollback authority.
@@ -44,6 +50,19 @@ impl Reservation {
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(stage.path())?;
+        // Build all evidence under a private sibling. Never expose a partially
+        // populated result or write through a name another creator has won.
+        prepare(stage.path())?;
+        check_interrupted()?;
+        let mut contents = Vec::new();
+        for entry in fs::read_dir(stage.path())? {
+            let entry = entry?;
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(entry.path())?;
+            contents.push((entry.file_name(), file));
+        }
         renameat_with(CWD, stage.path(), CWD, &path, RenameFlags::NOREPLACE).map_err(
             |e| match (e, &destination) {
                 (rustix::io::Errno::EXIST, Destination::State) => {
@@ -59,7 +78,7 @@ impl Reservation {
         Ok(Self {
             path,
             directory,
-            destination,
+            contents,
             committed: false,
         })
     }
@@ -83,14 +102,25 @@ impl Drop for Reservation {
         if self.committed || self.verify().is_err() {
             return;
         }
-        let cleanup = match self.destination {
-            // Until commit there should be no state. Leave foreign data alone
-            // even if it appeared inside our reservation while Git was running.
-            Destination::State if self.path.join("state.json").symlink_metadata().is_ok() => return,
-            Destination::State => fs::remove_dir(&self.path),
-            Destination::Results => fs::remove_dir_all(&self.path),
-        };
-        if let Err(e) = cleanup {
+        // A failed state commit can race another writer adding files to
+        // the published result. Remove only entries we actually staged.
+        for (name, handle) in &self.contents {
+            let path = self.path.join(name);
+            let (Ok(saved), Ok(current)) = (handle.metadata(), path.symlink_metadata()) else {
+                continue;
+            };
+            if (saved.dev(), saved.ino()) != (current.dev(), current.ino()) {
+                continue;
+            }
+            if saved.is_dir() {
+                let _ = fs::remove_dir(path); // only if still empty
+            } else {
+                let _ = fs::remove_file(path);
+            }
+        }
+        if let Err(e) = fs::remove_dir(&self.path)
+            && e.kind() != ErrorKind::DirectoryNotEmpty
+        {
             let _ = writeln!(
                 io::stderr(),
                 "could not roll back {}: {e}",
@@ -179,32 +209,32 @@ fn initial_record(
 
 pub fn new_run(cfg: &Config, target: Target, options: NewRun) -> Result<()> {
     let id = &options.id;
-    let mut run = Reservation::reserve(&cfg.state.join("runs"), id, Destination::State)?;
+    let mut run =
+        Reservation::reserve(&cfg.state.join("runs"), id, Destination::State, |_| Ok(()))?;
     let repo = repo::Snapshot::capture(&options.repo)?;
     run.verify()?;
     let parent = result_parent(&cfg.results, &repo.slug, &repo.revision)?;
-    let mut result = Reservation::reserve(&parent, id, Destination::Results)?;
-    let record = initial_record(cfg, &target, &options, &repo, &result.path)?;
-    for child in ["evidence", "install", "logs"] {
-        DirBuilder::new()
-            .mode(0o700)
-            .create(result.path.join(child))?;
-    }
-    OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(result.path.join("known_hosts"))?;
-    timeline::add(
-        id,
-        &result.path,
-        "Run created",
-        "Created an isolated functional test run and captured the repository state.",
-        Outcome::Pass,
-        "",
-        "",
-    )?;
-    repo.save(&options.repo, &result.path)?;
+    let record = initial_record(cfg, &target, &options, &repo, &parent.join(id))?;
+    let mut result = Reservation::reserve(&parent, id, Destination::Results, |stage| {
+        for child in ["evidence", "install", "logs"] {
+            DirBuilder::new().mode(0o700).create(stage.join(child))?;
+        }
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(stage.join("known_hosts"))?;
+        timeline::add(
+            id,
+            stage,
+            "Run created",
+            "Created an isolated functional test run and captured the repository state.",
+            Outcome::Pass,
+            "",
+            "",
+        )?;
+        repo.save(&options.repo, stage)
+    })?;
 
     run.verify()?;
     result.verify()?;
@@ -256,7 +286,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         for link in [false, true] {
             let id = format!("owned-{link}");
-            let owned = Reservation::reserve(root.path(), &id, Destination::Results).unwrap();
+            let owned =
+                Reservation::reserve(root.path(), &id, Destination::Results, |_| Ok(())).unwrap();
             let path = root.path().join(&id);
             let moved = root.path().join(format!("moved-{link}"));
             fs::rename(&path, &moved).unwrap();
@@ -269,7 +300,9 @@ mod tests {
             assert!(owned.verify().is_err());
             drop(owned);
             assert_eq!(fs::read(path.join("sentinel")).unwrap(), b"keep");
-            let Err(conflict) = Reservation::reserve(root.path(), &id, Destination::Results) else {
+            let Err(conflict) =
+                Reservation::reserve(root.path(), &id, Destination::Results, |_| Ok(()))
+            else {
                 panic!("reused an existing result path");
             };
             assert_eq!(conflict.code, 64);
@@ -277,9 +310,29 @@ mod tests {
     }
 
     #[test]
+    fn published_rollback_removes_only_the_files_it_staged() {
+        let root = tempfile::tempdir().unwrap();
+        let result = Reservation::reserve(root.path(), "id", Destination::Results, |stage| {
+            fs::create_dir(stage.join("logs"))?;
+            fs::write(stage.join("ours"), "ours")?;
+            fs::write(stage.join("replaced"), "ours")?;
+            Ok(())
+        })
+        .unwrap();
+        let path = result.path.clone();
+        fs::remove_file(path.join("replaced")).unwrap();
+        fs::write(path.join("replaced"), "new").unwrap();
+        fs::write(path.join("logs/foreign"), "keep").unwrap();
+        drop(result);
+        assert!(!path.join("ours").exists());
+        assert_eq!(fs::read(path.join("replaced")).unwrap(), b"new");
+        assert_eq!(fs::read(path.join("logs/foreign")).unwrap(), b"keep");
+    }
+
+    #[test]
     fn rollback_never_removes_an_unexpected_state_record() {
         let root = tempfile::tempdir().unwrap();
-        let run = Reservation::reserve(root.path(), "id", Destination::State).unwrap();
+        let run = Reservation::reserve(root.path(), "id", Destination::State, |_| Ok(())).unwrap();
         let record = run.path.join("state.json");
         fs::write(&record, "foreign state").unwrap();
         drop(run);

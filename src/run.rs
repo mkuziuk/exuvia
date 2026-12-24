@@ -55,6 +55,9 @@ struct Header {
 
 impl Header {
     fn parse(record: &Value, id: &str) -> Result<(Target, bool, PathBuf)> {
+        if !record.is_object() {
+            return Err(Error::blocked("expected a JSON object for run state"));
+        }
         let header = Self::deserialize(record)
             .map_err(|_| Error::blocked("invalid recorded execution mode"))?;
         if header.run_id.as_deref().is_some_and(|stored| stored != id)
@@ -116,8 +119,31 @@ impl Run {
         Ok(run)
     }
 
+    pub fn guest(cfg: &Config, id: &str) -> Result<Self> {
+        let run = Self::operational(cfg, id)?;
+        run.require_running()?;
+        Ok(run)
+    }
+
+    pub fn require_running(&self) -> Result<()> {
+        if self.status()? != Status::Running {
+            return Err(Error::blocked("this command requires a running guest"));
+        }
+        self.check_access(&self.state()?)
+    }
+
+    /// Old records can lack a reservation. Every new controller startup
+    /// persists its intent before claiming the slot and must still own it.
+    pub fn check_access(&self, state: &Value) -> Result<()> {
+        if !crate::lock::owns(self)? && state.get("start_requested_at").is_some() {
+            return Err(Error::blocked("run lost its platform reservation"));
+        }
+        Ok(())
+    }
+
     pub fn check_operational(&self) -> Result<()> {
-        checked_identity(&self.state()?, self.platform, &self.id, false)?;
+        let state = self.state()?;
+        checked_identity(&state, self.platform, &self.id, false)?;
         if self.backend == Backend::Fusion {
             crate::fusion::recorded_vmx(self, false)?;
         }
@@ -216,7 +242,10 @@ impl Run {
             return Err(Error::failed("state update must be a JSON object"));
         };
         self.modify(|state| {
-            state.as_object_mut().unwrap().extend(fields);
+            state
+                .as_object_mut()
+                .ok_or_else(|| Error::blocked("invalid run state"))?
+                .extend(fields);
             Ok(())
         })
     }

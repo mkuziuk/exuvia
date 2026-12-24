@@ -8,6 +8,8 @@ The Rust controller holds an exclusive lock on the run directory during each mod
 
 For an interrupted run, inspect `bin/exuvia status --run-id <id>` and use `bin/exuvia cleanup --run-id <id>` from the same checkout. If the results directory is missing or redirected, cleanup writes its proof in the run's state directory. A missing evidence directory blocks a passing report. A clone whose ownership cannot be proved keeps its reservation for investigation. Never remove an owner file or clone by hand.
 
+The previous shell controller reserved a platform before checking whether the VM name was available. If it stopped with status `created`, a matching VM could have existed before the run. Cleanup checks for absence and leaves any such VM untouched, even when the owner file matches.
+
 Existing KVM runs retain their recorded worker. Lease renewal and cleanup support the previous protocol 1 worker. For KVM doctor, new starts and template work, deploy the matching worker files from this checkout.
 
 Each run owns its result directory, state file, VM identity, launch label, and SSH `known_hosts` file. Do not substitute the old shared `$MACLAB_KNOWN_HOSTS`. Concurrent Keychain reads are allowed, but a locked login Keychain may prompt or report `BLOCKED` independently in each session.

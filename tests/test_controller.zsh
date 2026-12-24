@@ -85,17 +85,43 @@ exuvia cleanup --run-id "$id" >/dev/null
 jq -e '.status == "deleted" and .video.status == "failed"' "$record" >/dev/null
 [[ ! -e "$state/active/linux" && ! -e "$destination" ]]
 
-# The old controller could crash after cloning but before leaving "created".
-# A refused retry must preserve its ownership evidence for cleanup.
-id=$(new_run_for linux old-locked)
-mkdir "$state/active/linux"
-print -r -- "run:$id" > "$state/active/linux/owner"
-print -r -- "maclab2-run-linux-$id" >> "$mock_root/vms"
-expect_exit 2 exuvia up --run-id "$id"
-jq -e 'has("start_requested_at") | not' "$(state_path "$id")" >/dev/null
-exuvia cleanup --run-id "$id" >/dev/null
-expect_exit 1 /usr/bin/grep -Fxq "maclab2-run-linux-$id" "$mock_root/vms"
-[[ ! -e "$state/active/linux" ]]
+# The shell locked the platform before the inventory check. A crash there
+# leaves the same record as a crash during clone. Neither gives us proof
+# that a same-named destination belongs to this run.
+for platform in macos linux windows; do
+  id=$(new_run_for "$platform" "old-locked-$platform")
+  record=$(state_path "$id")
+  mkdir "$state/active/$platform"
+  print -r -- "run:$id" > "$state/active/$platform/owner"
+  if [[ "$platform" == windows ]]; then
+    vmx=$(jq -er .vmx_path "$record")
+    mkdir -p "${vmx:h}"
+    print -r -- keep > "$vmx"
+  else
+    vm=$(jq -er .vm_name "$record")
+    cp "$mock_root/vms" "$temp/before"
+    print -r -- "$vm" >> "$mock_root/vms"
+  fi
+  : > "$mock_root/tart-commands"
+  : > "$mock_root/vmcli-commands"
+  : > "$mock_root/launchctl-commands"
+  expect_exit 2 exuvia up --run-id "$id"
+  expect_exit 2 exuvia cleanup --run-id "$id"
+  expect_exit 2 exuvia down --run-id "$id"
+  jq -e '.status == "created" and (has("start_requested_at") | not)' "$record" >/dev/null
+  [[ $(<"$state/active/$platform/owner") == "run:$id" ]]
+  [[ ! -s "$mock_root/launchctl-commands" && ! -s "$mock_root/vmcli-commands" ]]
+  expect_exit 1 /usr/bin/grep -Eq '^(stop|delete) ' "$mock_root/tart-commands"
+  if [[ "$platform" == windows ]]; then
+    [[ $(<"$vmx") == keep ]]
+    mv "${vmx:h}" "$temp/foreign-windows"
+  else
+    /usr/bin/grep -Fxq "$vm" "$mock_root/vms"
+    mv "$temp/before" "$mock_root/vms"
+  fi
+  exuvia cleanup --run-id "$id" >/dev/null
+  [[ ! -e "$state/active/$platform" ]]
+done
 
 # Losing stdout between collection and teardown must never leave a VM.
 id=$(new_run_for linux closed-output)

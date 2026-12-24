@@ -66,9 +66,19 @@ SH
 MACLAB_STATE_DIR="${temp:A}/template state" zsh "$temp/activate.zsh" prepare >/dev/null
 : > "$mock_root/close-requests"
 
+# The shell wrote "starting" once it had actually cloned the guest.
+# A platform lock by itself could predate the destination check.
+prepare_started_run() {
+  local file
+  new_run_for "$1" "$2" >/dev/null
+  file=$(state_path "$2")
+  /usr/bin/jq '.status = "starting"' "$file" > "$file.tmp"
+  /bin/mv "$file.tmp" "$file"
+}
+
 prepare_windows_clone() {
   local id=$1 file vmx
-  new_run_for windows "$id" >/dev/null
+  prepare_started_run windows "$id"
   file=$(state_path "$id")
   vmx=$(/usr/bin/jq -r .vmx_path "$file")
   mkdir -p "${vmx:h}" "$state/active/windows"
@@ -80,7 +90,7 @@ prepare_windows_clone() {
 
 prepare_legacy_macos_state() {
   local id=$1 vm=$2 file tmp
-  new_run_for macos "$id" >/dev/null
+  prepare_started_run macos "$id"
   file=$(state_path "$id")
   tmp="$file.tmp.legacy"
   /usr/bin/jq --arg vm "$vm" --arg label "com.maclab.vm.$id" '
@@ -174,7 +184,7 @@ exuvia cleanup --run-id fusion-failure >/dev/null
 # Unsafe paths fail before vmcli receives any destructive instruction or
 # vmrun receives an inventory request.
 unsafe_id=fusion-unsafe
-new_run_for windows "$unsafe_id" >/dev/null
+prepare_started_run windows "$unsafe_id"
 unsafe_file=$(state_path "$unsafe_id")
 unsafe_tmp="$unsafe_file.tmp"
 /usr/bin/jq --arg path "$temp/outside.vmx" '.vmx_path = $path' "$unsafe_file" > "$unsafe_tmp"
@@ -211,6 +221,8 @@ legacy_windows_tmp="$legacy_windows_file.tmp"
 expect_exit 2 env MACLAB_SSH_BIN="$MACLAB_HOME/tests/mocks/ssh-windows" \
   "$MACLAB_HOME/bin/exuvia" up --run-id "$legacy_windows_id"
 expect_exit 1 /usr/bin/grep -Fq -- ' Snapshot Clone ' "$mock_root/vmcli-commands"
+/usr/bin/jq '.status = "starting"' "$legacy_windows_file" > "$legacy_windows_tmp"
+/bin/mv "$legacy_windows_tmp" "$legacy_windows_file"
 mkdir -p "$legacy_windows_dir" "$state/active/windows"
 : > "$legacy_windows_vmx"
 print -r -- "$legacy_windows_id" > "$state/active/windows/owner"
@@ -223,7 +235,7 @@ exuvia cleanup --run-id "$legacy_windows_id" >/dev/null
 # directory. A symlinked `vms/windows` root cannot redirect cleanup outside
 # state even when the recorded lexical VMX path otherwise looks exact.
 root_link_id=fusion-root-link
-new_run_for windows "$root_link_id" >/dev/null
+prepare_started_run windows "$root_link_id"
 root_link_file=$(state_path "$root_link_id")
 root_link_vmx=$(/usr/bin/jq -r .vmx_path "$root_link_file")
 outside_root="$temp/outside-windows-root"
@@ -248,7 +260,7 @@ mkdir -p "$state/vms/windows"
 # The per-run clone directory itself cannot be a symlink either. Cleanup must
 # reject it before vmrun and leave its external target untouched.
 run_link_id=fusion-run-link
-new_run_for windows "$run_link_id" >/dev/null
+prepare_started_run windows "$run_link_id"
 run_link_file=$(state_path "$run_link_id")
 run_link_vmx=$(/usr/bin/jq -r .vmx_path "$run_link_file")
 outside_run="$temp/outside-run-link"
@@ -270,7 +282,7 @@ expect_exit 2 exuvia cleanup --run-id "$run_link_id"
 # Containment is insufficient: the recorded path must equal the sole VMX
 # identity derived from run ID and VM name, not just any .vmx beneath it.
 wrong_name_id=fusion-contained-wrong-name
-new_run_for windows "$wrong_name_id" >/dev/null
+prepare_started_run windows "$wrong_name_id"
 wrong_name_file=$(state_path "$wrong_name_id")
 wrong_name_dir=$(/usr/bin/jq -r .vm_dir "$wrong_name_file")
 wrong_name_vmx="$wrong_name_dir/merely-contained.vmx"
@@ -370,7 +382,7 @@ assert_file_contains "$mock_root/vmrun-commands" '-T fusion list'
 # name. Cleaning historical macOS run `run-linux-x` cannot touch a concurrent
 # v2 Linux run `x`, even though their pre-hardening identities collided.
 linux_collision_id=x
-new_run_for linux "$linux_collision_id" >/dev/null
+prepare_started_run linux "$linux_collision_id"
 linux_collision_vm=$(/usr/bin/jq -r .vm_name "$(state_path "$linux_collision_id")")
 [[ "$linux_collision_vm" == maclab2-run-linux-x ]]
 print -r -- "$linux_collision_vm" >> "$mock_root/vms"
@@ -462,7 +474,7 @@ expect_exit 1 /usr/bin/grep -Fxq maclab2-run-linux-ip-interrupted "$mock_root/vm
 # Tart inventory failures are unverifiable cleanup, never absence. Linux keeps
 # its owner until a later retry can prove the VM was deleted.
 linux_id=linux-inventory-failure
-new_run_for linux "$linux_id" >/dev/null
+prepare_started_run linux "$linux_id"
 linux_vm=$(/usr/bin/jq -r .vm_name "$(state_path "$linux_id")")
 print -r -- "$linux_vm" >> "$mock_root/vms"
 mkdir -p "$state/active/linux"
@@ -476,7 +488,7 @@ exuvia cleanup --run-id "$linux_id" >/dev/null
 
 # Malformed running-state JSON also cannot be interpreted as "stopped".
 json_id=linux-invalid-inventory-json
-new_run_for linux "$json_id" >/dev/null
+prepare_started_run linux "$json_id"
 json_vm=$(/usr/bin/jq -r .vm_name "$(state_path "$json_id")")
 print -r -- "$json_vm" >> "$mock_root/vms"
 mkdir -p "$state/active/linux"

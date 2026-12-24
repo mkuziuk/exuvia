@@ -148,7 +148,7 @@ expect_exit 64 exuvia new-run --repo "$repo" --run-id "$atomic_failure_id"
 [[ ! -e "$state/runs/$atomic_failure_id" ]]
 [[ -f "$atomic_failure_result/pre-existing" ]]
 
-# Deliver TERM from the final Git evidence command, after both reservations.
+# Deliver TERM from the final Git evidence command during private staging.
 # State must remain unpublished until the evidence is complete. An interrupted
 # controller must roll back only its own directories and permit the ID to retry.
 owned_failure_id=owned-result-rollback
@@ -158,7 +158,11 @@ cat > "$temp/interrupt/git" <<'GIT'
 #!/bin/zsh
 set -eu
 if [[ ${3:-} == diff && ${4:-} == --stat ]]; then
-  [[ -f "$result/known_hosts" && -d "$reservation" && ! -e "$reservation/state.json" ]]
+  [[ ! -e "$result" && -d "$reservation" && ! -e "$reservation/state.json" ]]
+  if [[ ${race:-} == yes ]]; then
+    mkdir -p "$result/logs"
+    print -r -- keep > "$result/logs/foreign"
+  fi
   touch "$marker"
   kill -TERM "$PPID"
   exit 0
@@ -175,6 +179,13 @@ expect_exit 143 env real_git="$(command -v git)" PATH="$temp/interrupt:$PATH" \
 [[ ! -e "$owned_failure_result" ]]
 [[ $(new_run_for macos "$owned_failure_id") == "$owned_failure_id" ]]
 
+# A destination that appears before publication belongs to somebody else.
+foreign="${default_result:h}/late-result"
+expect_exit 143 env real_git="$(command -v git)" PATH="$temp/interrupt:$PATH" \
+  race=yes result="$foreign" reservation="$state/runs/late-result" \
+  marker="$temp/interrupted" "$MACLAB_HOME/bin/exuvia" new-run --repo "$repo" --run-id late-result
+[[ $(<"$foreign/logs/foreign") == keep && ! -e "$state/runs/late-result" ]]
+
 # Persisted state is authoritative. Every run-scoped command must reject an
 # attempt to select a second platform.
 expect_exit 64 exuvia status --run-id linux-platform --platform macos
@@ -189,6 +200,7 @@ legacy_file=$(state_path "$legacy_id")
 legacy_tmp="$legacy_file.tmp"
 /usr/bin/jq --arg id "$legacy_id" '
   del(.platform,.identity_schema)
+  | .status = "running"
   | .vm_name = ("maclab-" + $id)
   | .launch_label = ("com.maclab.vm." + $id)
 ' "$legacy_file" > "$legacy_tmp"

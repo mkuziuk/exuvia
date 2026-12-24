@@ -75,6 +75,12 @@ impl Connection {
         }
         let state = run.state()?;
         checked_identity(&state, run.platform, &run.id, signals::cleaning())?;
+        if !signals::cleaning() {
+            if !matches!(state["status"].as_str(), Some("starting" | "running")) {
+                return Err(Error::blocked("the recorded guest is no longer active"));
+            }
+            run.check_access(&state)?;
+        }
         // If -i names a missing file, OpenSSH can fall back to default keys.
         if !run.config.ssh_key.is_file() {
             return Err(Error::blocked("dedicated guest SSH key is missing"));

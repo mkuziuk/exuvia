@@ -36,9 +36,8 @@ pub fn up(run: &Run) -> Result<()> {
         video::preflight(&run.config)?;
     }
 
-    // Older controllers could die after cloning, before writing "starting".
-    // This marker distinguishes their created+locked records from a new
-    // controller interrupted during preflight, before it could own a guest.
+    // Never overwrite evidence from an interrupted start. The marker lets
+    // cleanup release this controller's preflight lock after a collision.
     if lock::owns(run)? {
         return Err(Error::blocked(
             "this run still holds its platform lock. Use cleanup first",
@@ -111,8 +110,10 @@ fn teardown(run: &Run, keep: bool) -> Result<()> {
     let state = run.state()?;
     let owned = lock::owns(run)?;
     let status = run.status()?;
-    let preflight =
-        status == Status::Created && (!owned || state.get("start_requested_at").is_some());
+    // The shell acquired its lock before checking the destination and
+    // wrote "starting" only after a successful clone. A lock with "created"
+    // is therefore ambiguous. Only check for absence, never stop or delete.
+    let preflight = status == Status::Created;
     if preflight || status == Status::Deleted {
         // A refused start and an already deleted guest convey no authority to
         // remove an existing destination, even when it has the expected name.
@@ -133,7 +134,7 @@ fn teardown(run: &Run, keep: bool) -> Result<()> {
             }
         };
         if !absent || keep {
-            if owned && preflight {
+            if owned && preflight && state.get("start_requested_at").is_some() {
                 lock::release(run)?;
             }
             return Err(Error::blocked(

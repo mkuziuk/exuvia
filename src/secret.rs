@@ -1,9 +1,8 @@
 //! Keychain access and field selection. No credential may enter a command
 //! argument, environment variable, state file, log, or error message.
 use crate::{
-    Config, Error, Outcome, Platform, Result, Run, Status, check_interrupted, collect, create,
-    env_or, lifecycle, lock, now, read_json, safe_name, safe_relative, signals, tart, transport,
-    video, windows,
+    Config, Error, Outcome, Platform, Result, Run, check_interrupted, collect, create, env_or,
+    lifecycle, now, read_json, safe_name, safe_relative, signals, tart, transport, video, windows,
 };
 use serde_json::{Value, json};
 use std::io::{self, IsTerminal, Read};
@@ -308,12 +307,6 @@ pub fn action(
             "expected a single-line app and a secure field ID",
         ));
     }
-    if run.status()? != Status::Running {
-        return Err(Error::blocked("secret actions require a running guest"));
-    }
-    // Older runs can lack a reservation. A *different* owner, however,
-    // would prevent us from tearing down after an unconfirmed clear.
-    lock::owns(run)?;
     if !snapshot
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
