@@ -8,7 +8,7 @@ use clap::Subcommand;
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     net::Ipv4Addr,
     path::{Path, PathBuf},
 };
@@ -16,6 +16,10 @@ use std::{
 #[derive(Subcommand)]
 pub enum Probe {
     ProvisionHash,
+    VmxProcesses {
+        app: PathBuf,
+        vmx: PathBuf,
+    },
     VmxHash {
         vmx: PathBuf,
     },
@@ -39,7 +43,18 @@ pub enum Probe {
 impl Probe {
     pub fn execute(self, home: &Path) -> Result<()> {
         let value = match self {
-            Self::ProvisionHash => provision_hash(home)?,
+            Self::ProvisionHash => {
+                crate::config::check_pins(home)?;
+                provision_hash(home)?
+            }
+            Self::VmxProcesses { app, vmx } => {
+                let mut listing = Vec::new();
+                io::stdin().read_to_end(&mut listing)?;
+                for pid in super::process::vmx_pids(&listing, &app, &vmx)? {
+                    writeln!(io::stdout(), "{pid}")?;
+                }
+                return Ok(());
+            }
             Self::VmxHash { vmx } => configuration_hash(&vmx)?,
             Self::Identity { vmx } => {
                 let (mac, uuid) = identity(&vmx)?;

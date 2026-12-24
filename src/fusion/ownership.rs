@@ -144,10 +144,6 @@ fn inventory_absent(data: &[u8], vmx: &Path) -> Result<bool> {
 }
 
 impl Fusion<'_> {
-    fn has_process(&self, vmx: &Path) -> Result<bool> {
-        Ok(!self.shared(&["pids", checked_path(vmx)?])?.is_empty())
-    }
-
     fn power(&self, vmx: &Path, log: &Path) -> Result<Power> {
         power_state(&self.cli(vmx, &["Power", "query"], Some(log))?)
     }
@@ -263,7 +259,7 @@ pub fn down(run: &Run, keep: bool) -> Result<()> {
         fusion.stop(run, &vmx, &log)?;
         verify()?;
         if !keep {
-            let _ = fusion.shared(&["close", checked_path(&vmx)?]);
+            fusion.close_console(&vmx);
         }
         // Repeat the proofs after the optional console operation. No decision
         // to delete is based on the exit status of a stop request.

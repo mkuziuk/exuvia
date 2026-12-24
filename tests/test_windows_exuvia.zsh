@@ -49,6 +49,13 @@ prepare_mock_windows_vm() {
     print -r -- "  105 $executable /other/clone.vmx"
   }
   [[ $(windows_fusion_vmx_processes "$vmx") == $'101\n102' ]]
+  function /bin/ps {
+    [[ "$*" == '-axww -o comm=' ]] || return 1
+    print -r -- "$MACLAB_FUSION_APP/Contents/MacOS/VMware Fusion"
+  }
+  windows_fusion_app_running
+  function /bin/ps { print -r -- 'not a process row'; }
+  expect_exit 1 windows_fusion_vmx_processes "$vmx"
   unsetopt pipefail
   function /bin/ps { return 1; }
   expect_exit 1 windows_fusion_vmx_processes "$vmx"

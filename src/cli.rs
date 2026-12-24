@@ -469,7 +469,6 @@ pub fn run() -> Result<()> {
             | Command::Up(_)
             | Command::Doctor { .. }
             | Command::Template(_)
-            | Command::FusionProbe(_)
     ) {
         config::check_pins(&home)?;
     }

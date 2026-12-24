@@ -2,6 +2,7 @@
 //! communication always uses the same key-only transport as the UI adapter.
 mod ownership;
 mod probe;
+mod process;
 mod readiness;
 mod template;
 
@@ -26,6 +27,7 @@ use std::{
 
 struct Fusion<'a> {
     home: &'a Path,
+    app: PathBuf,
     vmcli: PathBuf,
     vmrun: PathBuf,
     external: bool,
@@ -42,7 +44,7 @@ impl<'a> Fusion<'a> {
                 "set both MACLAB_VMCLI_BIN and MACLAB_VMRUN_BIN or neither",
             ));
         }
-        let app = env_or("MACLAB_FUSION_APP", "/Applications/VMware Fusion.app");
+        let app = env_or("MACLAB_FUSION_APP", process::DEFAULT_APP);
         let binary = |name: &str, override_path: &str| -> Result<PathBuf> {
             if !override_path.is_empty() {
                 return command_path(override_path);
@@ -61,6 +63,7 @@ impl<'a> Fusion<'a> {
                 .ends_with("VMware Fusion.app/Contents/Library/vmrun");
         Ok(Self {
             home: &cfg.home,
+            app: std::fs::canonicalize(&app).unwrap_or(std::path::absolute(&app)?),
             vmcli: cli,
             vmrun: inventory,
             external,
@@ -69,7 +72,7 @@ impl<'a> Fusion<'a> {
 
     /// The template builder shares the host's service and process checks.
     /// Both the script and the list of operations are fixed.
-    fn shared(&self, args: &[&str]) -> Result<String> {
+    fn shared(&self, args: &[&str]) -> Result<()> {
         const PROBES: &str = r#"
 typeset -gr MACLAB_HOME=$1
 shift
@@ -77,10 +80,7 @@ source "$MACLAB_HOME/config/pins.zsh"
 source "$MACLAB_HOME/libexec/windows-fusion.zsh"
 case "$1" in
   capabilities) windows_fusion_capabilities ;;
-  running) windows_fusion_app_running ;;
-  pids) windows_fusion_vmx_processes "$2" ;;
   clear) windows_fusion_clear_stopped_process "$2" "$3" ;;
-  close) windows_fusion_close_window "$2" ;;
   *) exit 64 ;;
 esac"#;
         let output = Command::new("/bin/zsh")
@@ -97,18 +97,6 @@ esac"#;
             } else {
                 message.trim().to_owned()
             }));
-        }
-        Ok(String::from_utf8(output.stdout)
-            .map_err(|_| Error::blocked("invalid Fusion proof output"))?
-            .trim_end_matches(['\r', '\n'])
-            .to_owned())
-    }
-
-    // With Fusion closed, both tools report running VMs as stopped.
-    fn require_service(&self) -> Result<()> {
-        if !self.external {
-            self.shared(&["running"])
-                .map_err(|_| Error::blocked("the VMware Fusion application must be running"))?;
         }
         Ok(())
     }
@@ -166,7 +154,7 @@ fn host(cfg: &Config) -> Result<Fusion<'_>> {
         ));
     }
     let fusion = Fusion::new(cfg)?;
-    for program in [&cfg.ssh_bin[..], &cfg.scp_bin, "/usr/bin/perl"] {
+    for program in [&cfg.ssh_bin[..], &cfg.scp_bin] {
         need_command(program)?;
     }
     cfg.require_keys()?;

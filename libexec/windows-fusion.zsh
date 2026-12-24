@@ -56,15 +56,11 @@ windows_fusion_vmcli() {
 # tools, so this is a hard prerequisite rather than a convenience.
 windows_fusion_app_running() {
   local listing line
-  listing=$(/bin/ps -axo command= 2>/dev/null) || return 1
-  # Matched line by line rather than through `grep -q`: callers run under
-  # `pipefail`, and grep -q exits at the first hit, which leaves ps killed by
-  # SIGPIPE and the whole pipeline reporting 141 on success. Matching on the
-  # bundle's executable suffix also keeps an application installed outside
-  # /Applications valid, while the pattern's end anchor keeps a shell command
-  # that merely mentions the path from counting as the application itself.
+  # comm is the executable path. A shell argument mentioning Fusion
+  # must never count as a running application.
+  listing=$(/bin/ps -axww -o comm= 2>/dev/null) || return 1
   while IFS= read -r line; do
-    [[ "$line" == *"/VMware Fusion.app/Contents/MacOS/VMware Fusion" ]] && return 0
+    [[ "$line" == /*"/VMware Fusion.app/Contents/MacOS/VMware Fusion" ]] && return 0
   done <<< "$listing"
   return 1
 }
@@ -183,16 +179,7 @@ windows_fusion_vmx_processes() {
   # A failed or truncated process listing cannot prove the VM stopped.
   setopt localoptions pipefail
   local vmx=$1 app=${MACLAB_FUSION_APP:-/Applications/VMware Fusion.app}
-  /bin/ps -axww -o pid=,command= | /usr/bin/perl -e '
-    my ($bundle, $vmx) = @ARGV;
-    my $default = "/Applications/VMware Fusion.app";
-    while (<STDIN>) {
-      next unless /^\s*(\d+)\s+(.+)$/;
-      my ($pid, $command) = ($1, $2);
-      next unless $command =~ m{^(?:\Q$bundle\E|\Q$default\E)/Contents/Library/vmware-vmx(?:\s.+)?\s\Q$vmx\E$};
-      print "$pid\n";
-    }
-  ' "${app:A}" "$vmx"
+  /bin/ps -axww -o pid=,command= | windows_fusion_probe vmx-processes "${app:A}" "$vmx"
 }
 
 windows_fusion_clear_stopped_process() {
