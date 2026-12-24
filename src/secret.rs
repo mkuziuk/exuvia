@@ -306,6 +306,17 @@ impl<'a> Field<'a> {
     }
 }
 
+fn unsafe_credential(run: &Run, reason: &str) -> Result<()> {
+    // Disk or timeline errors must never strand a VM containing a value.
+    let _ = run.update(json!({"secret_cleanup":"unsafe", "secret_failure":reason}));
+    let _ = run.event("Credential safety blocked", reason, Outcome::Blocked);
+    lifecycle::down(run, false)?;
+    check_interrupted()?;
+    Err(Error::blocked(format!(
+        "{reason}. The disposable VM was deleted without further capture"
+    )))
+}
+
 fn clear(run: &Run, target: Option<&Field<'_>>) -> Result<()> {
     // Never propagate SSH stdout or stderr from a secure field operation.
     let attempt = || -> Result<()> {
@@ -339,16 +350,7 @@ fn clear(run: &Run, target: Option<&Field<'_>>) -> Result<()> {
         })
     };
     if signals::cleanup(attempt).is_err() {
-        let reason = "the verified secure field could not be cleared";
-        // Disk or timeline errors must never strand a VM containing a value.
-        let _ = run.update(json!({"secret_cleanup":"unsafe", "secret_failure":reason}));
-        let _ = run.event("Credential safety blocked",
-            "The verified secure field could not be cleared; no further visual evidence was captured.",
-            Outcome::Blocked);
-        lifecycle::down(run, false)?;
-        return Err(Error::blocked(format!(
-            "{reason}; the disposable VM was deleted without further capture"
-        )));
+        return unsafe_credential(run, "The verified secure field could not be cleared");
     }
     Ok(())
 }
@@ -408,6 +410,11 @@ pub fn action(
     validate_name(name)?;
     let service = service(state["secret_scope"].as_str().unwrap_or_default())?;
     crate::run::secret_bearing(&state)?; // Fail closed on a malformed omission policy.
+    if crate::run::untracked_credential(&state) {
+        return Err(Error::blocked(
+            "earlier credential fields are unknown. Use cleanup to delete this guest",
+        ));
+    }
     video::before_credential(run)?;
     collect::purge(run)?;
     let value = lookup(&run.config, &service, name)?;
@@ -442,11 +449,14 @@ pub fn action(
     })?;
     // Discard all guest output, even on failure. If publishing the entry
     // confirmation fails, the caller cannot know it is safe to submit.
-    let sent = field
-        .send(run, Some(&value))
-        .map_err(|_| Error::blocked("credential transfer failed"));
+    let sent = field.send(run, Some(&value));
     drop(value);
-    let confirmed = sent.and_then(|_| check_interrupted()).and_then(|_| {
+    if sent.is_err() {
+        // A remote helper may be completing after SSH has failed locally.
+        // No subsequent clear can prove that it ran after that delivery.
+        return unsafe_credential(run, "Credential delivery was not confirmed");
+    }
+    let confirmed = check_interrupted().and_then(|_| {
         run.event(
             "Credential entered",
             "Entered an explicitly authorized Keychain credential into a verified secure field; value omitted.",

@@ -427,6 +427,16 @@ pub fn unconfirmed_credential(state: &Value) -> bool {
         || state.get("secret_cleanup").is_some_and(|v| v != "safe")
 }
 
+/// Shell runs recorded aliases but no field identities. Initializing a new
+/// empty list would lose earlier entries. Video omission alone precedes the
+/// first lookup and can legitimately leave the run marked sensitive.
+pub fn untracked_credential(state: &Value) -> bool {
+    state["secret_bearing"] == true
+        && state.get("secret_pending_fields").is_none()
+        && !(state["video"]["status"] == "omitted"
+            && state["secret_uses"].as_array().is_some_and(Vec::is_empty))
+}
+
 /// Missing fields on a pre-credentials record are safe. Contradictions must
 /// never re-enable diagnostics after a controller has recorded credential use.
 pub fn secret_bearing(state: &Value) -> Result<bool> {

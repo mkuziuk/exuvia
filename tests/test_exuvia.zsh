@@ -218,7 +218,7 @@ output=$(MACLAB_SECURITY_BIN="$temp/failed-security" exuvia "${type_args[@]}" 2>
 [[ "$(/usr/bin/jq -r .secret_bearing "$state/runs/$secret_id/state.json")" == false ]]
 
 # Pause a mock transport at delivery. The omission policy and purge must
-# already be in force, and an interrupt must clear the field before exiting.
+# already be in force. An interrupt without confirmation requires deletion.
 mkdir -p "$secret_result/logs" "$secret_result/crashes"
 touch "$secret_result/logs/app-unified.log" "$secret_result/logs/processes.txt" "$secret_result/crashes/fixture"
 cat > "$temp/secret-ssh" <<'MOCK'
@@ -252,17 +252,28 @@ expect_exit 2 exuvia collect --run-id "$secret_id"
 kill -TERM "$controller"
 rc=0
 wait "$controller" || rc=$?
-[[ $rc == 143 && -s "$mock_root/secret-clear-argv" ]]
-jq -e '.secret_cleanup == "safe"' "$state/runs/$secret_id/state.json" >/dev/null
+[[ $rc == 143 && ! -s "$mock_root/secret-clear-argv" ]]
+jq -e '.secret_cleanup == "unsafe" and .status == "deleted"' "$state/runs/$secret_id/state.json" >/dev/null
+
+next_secret_run() {
+  local form="$secret_result/evidence/login-form.json"
+  secret_id=$(new_run)
+  secret_result=$(jq -r .result_dir "$state/runs/$secret_id/state.json")
+  exuvia up --run-id "$secret_id" >/dev/null
+  cp "$form" "$secret_result/evidence/login-form.json"
+  type_args=(secret type --run-id "$secret_id" --name fixture.password --app 'Maclab Fixture'
+    --snapshot evidence/login-form.json --element-id elem-secure)
+}
 
 # Suppress both streams even if a failed guest helper echoes its input.
-/bin/rm -f "$mock_root/secret-clear-argv"
+next_secret_run
 rc=0
 output=$(original_ssh="$MACLAB_SSH_BIN" MACLAB_SSH_BIN="$temp/secret-ssh" MOCK_SECRET_TYPE_FAIL=1 \
   exuvia "${type_args[@]}" 2>&1) || rc=$?
-[[ $rc == 2 && "$output" != *"$sentinel"* && -s "$mock_root/secret-clear-argv" ]]
-[[ "$(/usr/bin/jq -r .secret_bearing "$state/runs/$secret_id/state.json")" == true ]]
+[[ $rc == 2 && "$output" != *"$sentinel"* && ! -s "$mock_root/secret-clear-argv" ]]
+jq -e '.secret_bearing and .secret_cleanup == "unsafe" and .status == "deleted"' "$state/runs/$secret_id/state.json" >/dev/null
 
+next_secret_run
 secret_output=$(exuvia "${type_args[@]}")
 [[ "$secret_output" == PASS ]]
 print -r -- "$sentinel" > "$mock_root/expected-secret-stdin"

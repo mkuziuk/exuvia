@@ -99,6 +99,38 @@ clear_field ControlB
 jq -e '.secret_pending_fields == [] and .secret_cleanup == "safe" and .secret_field_cleared_at' "$record" >/dev/null
 exuvia down --run-id "$id" >/dev/null
 
+# A shell run has no way to identify all previously populated fields.
+# Never reset that history to an empty form or trust a legacy safe flag.
+new_form linux upgraded
+enter_field ControlA
+jq 'del(.secret_pending_fields)' "$record" > "$record.tmp"
+mv "$record.tmp" "$record"
+: > "$mock_root/security-args"
+expect_exit 2 enter_field ControlB
+[[ ! -s "$mock_root/security-args" ]]
+jq '.secret_cleanup="safe"' "$record" > "$record.tmp"
+mv "$record.tmp" "$record"
+expect_exit 2 exuvia down --run-id "$id" --keep-on-failure
+exuvia cleanup --run-id "$id" >/dev/null
+
+# SSH accepted the input, but the operation may still be pending in the
+# guest after the timeout. A clear would race it and cannot prove safety.
+new_form linux lost-delivery
+cat > "$temp/lost-delivery" <<'MOCK'
+#!/bin/zsh
+set -eu
+if [[ "$*" == *'type-secret.sh type '* ]]; then
+  /bin/cat >/dev/null
+  touch "$MOCK_MACLAB_ROOT/input-received"
+  exec /bin/sleep 5
+fi
+exec "$MACLAB_HOME/tests/mocks/ssh-linux" "$@"
+MOCK
+chmod +x "$temp/lost-delivery"
+MACLAB_SSH_TIMEOUT_SECONDS=1 MACLAB_SSH_BIN="$temp/lost-delivery" expect_exit 2 enter_field ControlA
+[[ -e "$mock_root/input-received" && ! -s "$mock_root/secret-clear-argv" ]]
+assert_unsafe_deletion
+
 # Kill only the controller under test after its final SSH request arrives,
 # before the helper confirms either action. SIGKILL skips signal recovery.
 cat > "$temp/unacknowledged" <<'MOCK'

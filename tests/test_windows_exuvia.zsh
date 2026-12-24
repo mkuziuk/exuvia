@@ -685,15 +685,6 @@ PY
 [[ -s "$mock_root/windows-secret-clear-argv" ]]
 jq -e '.secret_cleanup == "safe"' "$(state_path "$install_id")" >/dev/null
 
-# A successful bridge response for the wrong action cannot prove entry.
-# The controller must clear the same field on that uncertain result.
-: > "$mock_root/windows-secret-clear-argv"
-MOCK_WINDOWS_WRONG_SECRET_ACK=1 expect_exit 2 exuvia secret type \
-  --run-id "$install_id" --name fixture.password --app MaclabFixture \
-  --snapshot evidence/login-form.json --element-id PasswordInput
-[[ -s "$mock_root/windows-secret-clear-argv" ]]
-jq -e '.secret_bearing and .secret_cleanup == "safe"' "$(state_path "$install_id")" >/dev/null
-
 : > "$mock_root/ssh-windows-commands"
 exuvia collect --run-id "$install_id" --app MaclabFixture >/dev/null
 [[ -f "$secret_result/logs/sensitive-evidence-skipped.txt" ]]
@@ -702,21 +693,25 @@ expect_exit 1 /usr/bin/grep -Eq 'Get-WinEvent|Windows\\\\WER' "$mock_root/ssh-wi
 [[ ! -e "$secret_result/logs/windows-error-reporting.json" ]]
 exuvia cleanup --run-id "$install_id" >/dev/null
 
-# If both uncertain entry and secure clear fail, cleanup dispatches to Fusion
-# and deletes the Windows clone before any further capture.
-unsafe_id=windows-secret-unsafe
-new_run_for windows "$unsafe_id" >/dev/null
-update_state "$unsafe_id" '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at |
-  .windows_app = "MaclabFixture" | .windows_hwnd = "0x00123456" | .windows_window_title = "Maclab Fixture"'
-unsafe_result=$(result_for "$unsafe_id")
-/bin/cp "$secret_result/evidence/login-form.json" "$unsafe_result/evidence/login-form.json"
-prepare_mock_windows_vm "$unsafe_id"
-expect_exit 2 env MOCK_WINDOWS_SECRET_TYPE_FAIL=1 MOCK_WINDOWS_SECRET_CLEAR_FAIL=1 \
-  "$MACLAB_HOME/bin/exuvia" secret type --run-id "$unsafe_id" --name fixture.password \
-  --app MaclabFixture --snapshot evidence/login-form.json --element-id PasswordInput
-[[ $(/usr/bin/jq -r .status "$(state_path "$unsafe_id")") == deleted ]]
-[[ $(/usr/bin/jq -r .secret_cleanup "$(state_path "$unsafe_id")") == unsafe ]]
-[[ ! -e "$(/usr/bin/jq -r .vm_dir "$(state_path "$unsafe_id")")" ]]
+# A failed or mismatched delivery acknowledgement cannot be repaired
+# by a second request. No clear can exclude a later delivery.
+for fault in MOCK_WINDOWS_SECRET_TYPE_FAIL MOCK_WINDOWS_WRONG_SECRET_ACK; do
+  unsafe_id="windows-$fault"
+  : > "$mock_root/windows-secret-clear-argv"
+  new_run_for windows "$unsafe_id" >/dev/null
+  update_state "$unsafe_id" '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at |
+    .windows_app = "MaclabFixture" | .windows_hwnd = "0x00123456" | .windows_window_title = "Maclab Fixture"'
+  unsafe_result=$(result_for "$unsafe_id")
+  /bin/cp "$secret_result/evidence/login-form.json" "$unsafe_result/evidence/login-form.json"
+  prepare_mock_windows_vm "$unsafe_id"
+  expect_exit 2 env "$fault=1" \
+    "$MACLAB_HOME/bin/exuvia" secret type --run-id "$unsafe_id" --name fixture.password \
+    --app MaclabFixture --snapshot evidence/login-form.json --element-id PasswordInput
+  [[ ! -s "$mock_root/windows-secret-clear-argv" ]]
+  [[ $(/usr/bin/jq -r .status "$(state_path "$unsafe_id")") == deleted ]]
+  [[ $(/usr/bin/jq -r .secret_cleanup "$(state_path "$unsafe_id")") == unsafe ]]
+  [[ ! -e "$(/usr/bin/jq -r .vm_dir "$(state_path "$unsafe_id")")" ]]
+done
 
 # If the observed window changes, never send a clear to a different target.
 # Unprovable clearing still requires teardown and blocks a passing report.

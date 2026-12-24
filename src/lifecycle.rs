@@ -110,6 +110,7 @@ fn teardown(run: &Run, keep: bool) -> Result<()> {
     let state = run.state()?;
     if keep
         && (crate::run::unconfirmed_credential(&state)
+            || crate::run::untracked_credential(&state)
             || (crate::run::secret_bearing(&state)? && state["secret_cleanup"] != "safe"))
     {
         return Err(Error::blocked(
