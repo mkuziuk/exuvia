@@ -408,8 +408,48 @@ pub fn pull(run: &Run, remote: &str, destination: &Path) -> Result<()> {
     transfer(run, &destination, remote, Direction::Pull)
 }
 
-/// SCP chooses the leaf name for a directory pull. Give it an empty tree,
-/// then check every actual destination before merging into existing evidence.
+// Keep each previous file in the staging tree until the complete merge
+// succeeds. Swapping it back restores the original inode, mode and contents.
+struct Incoming {
+    source: PathBuf,
+    relative: PathBuf,
+    previous: Option<(u64, u64)>,
+    incoming: (u64, u64),
+}
+
+fn file_id(path: &Path) -> Result<Option<(u64, u64)>> {
+    match path.symlink_metadata() {
+        Ok(meta) => Ok(Some((meta.dev(), meta.ino()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+impl Incoming {
+    fn publish(&self, run: &Run, undo: bool) -> Result<()> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        let destination = pull_destination(run, &self.relative)?;
+        let (source, target) = if undo {
+            (&destination, &self.source)
+        } else {
+            (&self.source, &destination)
+        };
+        if file_id(source)? != Some(self.incoming) || file_id(target)? != self.previous {
+            return Err(Error::blocked("guest transfer destination changed"));
+        }
+        let flags = if self.previous.is_some() {
+            RenameFlags::EXCHANGE
+        } else {
+            RenameFlags::NOREPLACE
+        };
+        renameat_with(CWD, source, CWD, target, flags).map_err(std::io::Error::from)?;
+        Ok(())
+    }
+}
+
+/// SCP chooses the leaf name for a directory pull. Validate the entire
+/// received tree before touching any existing evidence. Move new subtrees
+/// as units and merge only directories already present on both sides.
 pub fn pull_evidence(run: &Run, remote: &str, relative: &str) -> Result<PathBuf> {
     let destination = pull_destination(run, Path::new(relative))?;
     let stage = tempfile::tempdir_in(run.results()?)?;
@@ -419,22 +459,55 @@ pub fn pull_evidence(run: &Run, remote: &str, relative: &str) -> Result<PathBuf>
     }
     transfer(run, &source, remote, Direction::Pull)?;
 
-    let mut pending = vec![(source, PathBuf::from(relative))];
-    while let Some((from, path)) = pending.pop() {
+    let mut changes = Vec::new();
+    let mut pending = vec![(source, PathBuf::from(relative), false)];
+    while let Some((from, path, covered)) = pending.pop() {
         check_interrupted()?;
         let to = pull_destination(run, &path)?;
         let meta = from.symlink_metadata()?;
+        let previous = file_id(&to)?;
+        if previous.is_some() && meta.is_dir() != to.is_dir() {
+            return Err(Error::blocked("guest transfer file type conflict"));
+        }
         if meta.is_dir() {
-            fs::create_dir_all(&to)?;
-            for entry in fs::read_dir(from)? {
+            for entry in fs::read_dir(&from)? {
                 let entry = entry?;
-                pending.push((entry.path(), path.join(entry.file_name())));
+                pending.push((
+                    entry.path(),
+                    path.join(entry.file_name()),
+                    covered || previous.is_none(),
+                ));
             }
-        } else if meta.is_file() && meta.nlink() == 1 {
-            fs::create_dir_all(to.parent().unwrap())?;
-            fs::rename(from, to)?;
-        } else {
+        } else if !meta.is_file() || meta.nlink() != 1 {
             return Err(Error::blocked("unexpected file type in guest transfer"));
+        }
+        if !covered && (!meta.is_dir() || previous.is_none()) {
+            changes.push(Incoming {
+                source: from,
+                relative: path,
+                previous,
+                incoming: (meta.dev(), meta.ino()),
+            });
+        }
+    }
+
+    // Keep publication and rollback order independent of the filesystem's
+    // directory iteration order.
+    changes.sort_unstable_by(|a, b| a.relative.cmp(&b.relative));
+    fs::create_dir_all(destination.parent().unwrap())?;
+    for (i, change) in changes.iter().enumerate() {
+        if let Err(error) = check_interrupted().and_then(|_| change.publish(run, false)) {
+            let mut restored = true;
+            for prior in changes[..i].iter().rev() {
+                restored &= prior.publish(run, true).is_ok();
+            }
+            if !restored {
+                return Err(Error::blocked(format!(
+                    "evidence changed during rollback. Preserved previous files in {}",
+                    stage.keep().display()
+                )));
+            }
+            return Err(error);
         }
     }
     Ok(destination)

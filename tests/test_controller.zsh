@@ -80,6 +80,11 @@ set -eu
 dest=${@[-1]}
 if [[ -d "$dest" ]]; then
   mkdir -p "$dest/group"
+  print -r -- replacement > "$dest/group/earlier.txt"
+  if [[ ${MOCK_RECEIVE_GROUP:-0} == 1 ]]; then
+    mkdir "$dest/group/later"
+    print -r -- replacement > "$dest/group/later/last.txt"
+  fi
   dest="$dest/group/guest.txt"
 fi
 print -r -- incoming > "$dest"
@@ -93,12 +98,26 @@ MOCK_RECEIVE_EXIT=1 expect_exit 2 "${receive[@]}" evidence/last.txt
 expect_exit 64 "${receive[@]}" "$destination/evidence/last.txt"
 expect_exit 2 "${receive[@]}" known_hosts
 mkdir -p "$destination/evidence/group"
+print -r -- prior > "$destination/evidence/group/earlier.txt"
 print -r -- untouched > "$temp/unrelated"
 ln -s "$temp/unrelated" "$destination/evidence/group/guest.txt"
 expect_exit 2 "${receive[@]}" evidence
 [[ $(<"$temp/unrelated") == untouched ]]
+[[ $(<"$destination/evidence/group/earlier.txt") == prior ]]
 rm "$destination/evidence/group/guest.txt"
+# Both replacements pass preflight, then the last rename fails. Restore
+# the previous file and remove the new sibling before returning the error.
+group="$destination/evidence/group"
+mkdir "$group/later"
+print -r -- prior > "$group/later/last.txt"
+(
+  trap 'chmod u+w "$group/later"' EXIT
+  chmod u-w "$group/later"
+  MOCK_RECEIVE_GROUP=1 expect_exit 2 "${receive[@]}" evidence
+)
+[[ $(<"$group/earlier.txt") == prior && $(<"$group/later/last.txt") == prior && ! -e "$group/guest.txt" ]]
 "${receive[@]}" evidence >/dev/null
+[[ $(<"$group/earlier.txt") == replacement ]]
 [[ $(<"$destination/evidence/group/guest.txt") == incoming ]]
 
 # Redirecting evidence must never redirect cleanup writes, strand the guest
