@@ -203,7 +203,7 @@ pub fn install(run: &Run, mut staged: StagedArtifact, app_name: &str) -> Result<
     if !app_name.is_empty() {
         args.extend(["-AppName", app_name]);
     }
-    let output = transport::output(run, &args, None);
+    let output = staged.invoke(run, &args);
 
     // Keep the run-scoped MSI log even when resolution or the installer
     // fails. Credentials disable this evidence, including on later installs.

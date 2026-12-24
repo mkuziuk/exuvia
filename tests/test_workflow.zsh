@@ -235,6 +235,30 @@ exuvia install --run-id "$id" --artifact "$temp/all.deb" >/dev/null
 jq -e '(.app_launched or .launched_app or .app_launched_at or .launch_token) | not' "$(state_path "$id")" >/dev/null
 expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Stale
 
+# A dropped reply is different from a transfer failure. The installer
+# already ran, so even a new launch of the old token proves no checksum.
+id=$(new_run_for linux dropped-receipt)
+exuvia start --run-id "$id" --artifact "$temp/all.deb" >/dev/null
+cat > "$temp/lost-receipt" <<'MOCK'
+#!/bin/zsh
+set -eu
+if [[ "$*" == *'install-artifact.sh '* ]]; then
+  "$MACLAB_HOME/tests/mocks/ssh-linux" "$@" > "$work/receipt"
+  exit 255
+fi
+exec "$MACLAB_HOME/tests/mocks/ssh-linux" "$@"
+MOCK
+chmod +x "$temp/lost-receipt"
+cp "$temp/all.deb" "$temp/second.deb"
+print v2 >> "$temp/second.deb"
+work="$temp" MACLAB_SSH_BIN="$temp/lost-receipt" expect_exit 255 exuvia install --run-id "$id" --artifact "$temp/second.deb"
+cmp "$mock_root/linux-upload" "$temp/second.deb"
+assert_file_contains "$temp/receipt" INSTALLED_APP=
+jq -e '.install_pending and (.app_launched | not) and (.artifact | endswith("/all.deb"))' "$(state_path "$id")" >/dev/null
+exuvia ui --run-id "$id" -- app launch "$(jq -r .installed_app "$(state_path "$id")")" --json >/dev/null
+expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Unconfirmed
+assert_file_contains "$(result_for "$id")/report.md" 'last guest installation was never confirmed'
+
 # A refused destination is not owned, even when it matches the run identity.
 id=$(new_run_for linux collision)
 print -r -- maclab2-run-linux-collision >> "$mock_root/vms"

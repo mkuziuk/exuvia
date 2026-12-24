@@ -58,8 +58,8 @@ fn stage(run: &Run, staged: &mut StagedArtifact, remote: &str) -> Result<()> {
     Ok(())
 }
 
-fn execute(run: &Run, args: &[&str]) -> Result<String> {
-    let output = transport::output(run, args, None)?;
+fn execute(run: &Run, staged: &StagedArtifact, args: &[&str]) -> Result<String> {
+    let output = staged.invoke(run, args)?;
     let log_file = safe_relative(run.results()?, "install/install.txt")?;
     // Diagnostics are evidence, never a source of installation tokens.
     let mut log = output.stdout;
@@ -110,7 +110,7 @@ fn macos(run: &Run, mut staged: StagedArtifact, app_name: &str) -> Result<String
         &run.config.home.join("libexec/install-artifact.zsh"),
         helper,
     )?;
-    let output = execute(run, &["/bin/zsh", helper, remote, guest_name])?;
+    let output = execute(run, &staged, &["/bin/zsh", helper, remote, guest_name])?;
     let token = workflow::installed_field(&output, "INSTALLED_APP=")?;
     if !token
         .strip_prefix("/Applications/")
@@ -207,7 +207,7 @@ fn linux(run: &Run, mut staged: StagedArtifact, app_name: &str) -> Result<String
     }
 
     stage(run, &mut staged, remote)?;
-    let output = execute(run, &args)?;
+    let output = execute(run, &staged, &args)?;
     let token = workflow::installed_field(&output, "INSTALLED_APP=")?;
     if !package.accepts_token(token) {
         return Err(Error::blocked(

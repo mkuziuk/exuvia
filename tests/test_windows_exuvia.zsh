@@ -569,12 +569,13 @@ assert_file_contains "$mock_root/scp-commands" \
   'C:/ProgramData/maclab/runs/windows-install/install/msiexec.log'
 MOCK_WINDOWS_PE_ARCH=x64 expect_exit 2 exuvia install --run-id "$install_id" --artifact "$exe" --app-name MaclabFixture
 mock_pe "$exe" x64
-env MOCK_WINDOWS_PE_ARCH=x64 "$MACLAB_HOME/bin/exuvia" install --run-id "$install_id" \
-  --artifact "$exe" --app-name MaclabFixture >/dev/null
-/usr/bin/jq -e '.artifact_architecture == "x64" and .x64_emulated_smoke == true' \
-  "$(state_path "$install_id")" >/dev/null
 expect_exit 2 env MOCK_WINDOWS_PE_ARCH=x86_64 "$MACLAB_HOME/bin/exuvia" install \
   --run-id "$install_id" --artifact "$exe" --app-name MaclabFixture
+jq -e '.install_pending' "$(state_path "$install_id")" >/dev/null
+env MOCK_WINDOWS_PE_ARCH=x64 "$MACLAB_HOME/bin/exuvia" install --run-id "$install_id" \
+  --artifact "$exe" --app-name MaclabFixture >/dev/null
+/usr/bin/jq -e '.artifact_architecture == "x64" and .x64_emulated_smoke == true and (has("install_pending") | not)' \
+  "$(state_path "$install_id")" >/dev/null
 for artifact in "$msix" "$appx" "$zip" "$unknown"; do
   : > "$mock_root/scp-commands"
   expect_exit 2 exuvia install --run-id "$install_id" --artifact "$artifact" --app-name MaclabFixture

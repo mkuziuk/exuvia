@@ -249,6 +249,9 @@ fn pass_blocker(s: &Value, video_valid: bool) -> Option<&'static str> {
             return Some("Application setup did not complete.");
         }
     }
+    if s.get("install_pending").is_some() {
+        return Some("The last guest installation was never confirmed.");
+    }
     if s.get("blocked_reason").is_some() {
         return Some("Startup was blocked.");
     }
@@ -384,6 +387,7 @@ mod tests {
             json!({"ready_at":null}),
             json!({"ready_at":"invalid"}),
             json!({"blocked_reason":"startup failed"}),
+            json!({"install_pending":"2025-01-01T00:00:00Z"}),
             json!({"app_start_requested_at":"2025-01-01T00:00:00Z"}),
             json!({"app_start_completed_at":"2025-01-01T00:00:00Z"}),
             json!({"secret_pending_fields":["bad"]}),

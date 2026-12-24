@@ -115,6 +115,31 @@ impl StagedArtifact {
         Ok(())
     }
 
+    /// Once the installer can change the guest, a lost SSH reply cannot
+    /// prove the previously launched build is still installed. Keep its
+    /// checksum as history, but retire its launch and window before sending.
+    pub fn invoke(&self, run: &Run, args: &[&str]) -> Result<std::process::Output> {
+        run.modify(|state| {
+            let record = state
+                .as_object_mut()
+                .ok_or_else(|| Error::blocked("invalid run state"))?;
+            record.insert("install_pending".into(), json!(self.started_at));
+            for key in [
+                "app_launched",
+                "app_launched_at",
+                "launched_app",
+                "launch_token",
+                "windows_hwnd",
+                "windows_window_title",
+                "windows_app",
+            ] {
+                record.remove(key);
+            }
+            Ok(())
+        })?;
+        crate::transport::output(run, args, None)
+    }
+
     pub fn publish(self, run: &Run, mut metadata: Value) -> Result<()> {
         let artifact = checked_path(&self.source)?;
         metadata["artifact"] = json!(artifact);
@@ -152,19 +177,7 @@ impl StagedArtifact {
             let record = state
                 .as_object_mut()
                 .ok_or_else(|| Error::blocked("invalid run state"))?;
-            // A successful installation invalidates every prior launch and
-            // window, even if the package happens to reuse the same token.
-            for key in [
-                "app_launched",
-                "app_launched_at",
-                "launched_app",
-                "launch_token",
-                "windows_hwnd",
-                "windows_window_title",
-                "windows_app",
-            ] {
-                record.remove(key);
-            }
+            record.remove("install_pending");
             let Value::Object(fields) = metadata else {
                 return Err(Error::blocked("invalid installation metadata"));
             };

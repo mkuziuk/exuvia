@@ -222,6 +222,9 @@ for artifact in "$archive" "$flatpak" "$snap"; do
 done
 expect_exit 2 env MOCK_LINUX_INSTALL_ARCH=x86_64 "$MACLAB_HOME/bin/exuvia" \
   install --run-id "$install_id" --artifact "$deb" --app-name 'Maclab Fixture'
+jq -e '.install_pending' "$(state_path "$install_id")" >/dev/null
+exuvia install --run-id "$install_id" --artifact "$deb" --app-name 'Maclab Fixture' >/dev/null
+jq -e 'has("install_pending") | not' "$(state_path "$install_id")" >/dev/null
 : > "$mock_root/scp-commands"
 expect_exit 2 exuvia install --run-id "$install_id" --artifact "$symlink" --app-name 'Maclab Fixture'
 [[ ! -s "$mock_root/scp-commands" ]]
