@@ -119,6 +119,37 @@ expect_exit 1 /usr/bin/grep -Fxq "$vmx" "$mock_root/vmcli-powered"
 [[ ! -e "$state/active/windows" ]]
 [[ ! -s "$mock_root/tart-commands" ]]
 
+# Simulate losing the final directory removal after the VMX is gone.
+# The confirmed shutdown is valid only for the original directory.
+for residue in empty disk; do
+  id="fusion-interrupted-$residue"
+  vmx=$(prepare_windows_clone "$id")
+  dir=${vmx:h}
+  (
+    trap 'chmod u+w "${dir:h}"' EXIT
+    chmod u-w "${dir:h}"
+    expect_exit 2 exuvia cleanup --run-id "$id"
+  )
+  [[ ! -e "$vmx" && -d "$dir" && $(<"$state/active/windows/owner") == "run:$id" ]]
+  jq -e '.status == "cleanup_failed" and .fusion_delete_directory.ino' "$(state_path "$id")" >/dev/null
+  if [[ "$residue" == disk ]]; then
+    touch "$dir/leftover.vmdk"
+    mv "$dir" "$temp/owned-clone"
+    mkdir "$dir"
+    print unrelated > "$dir/other"
+    expect_exit 2 exuvia cleanup --run-id "$id"
+    [[ $(<"$dir/other") == unrelated && -f "$temp/owned-clone/leftover.vmdk" ]]
+    mv "$dir" "$temp/foreign-clone"
+    mv "$temp/owned-clone" "$dir"
+    print -r -- "$vmx" >> "$mock_root/vmrun-running"
+    expect_exit 2 exuvia cleanup --run-id "$id"
+    [[ -f "$dir/leftover.vmdk" ]]
+    : > "$mock_root/vmrun-running"
+  fi
+  exuvia cleanup --run-id "$id" >/dev/null
+  [[ ! -e "$dir" && ! -e "$state/active/windows" ]]
+done
+
 # A failed guaranteed-soft request falls back to vmcli hard stop. Disk removal
 # requires an exact `PowerState: off`; vmrun remains post-delete evidence only.
 hard_fallback_vmx=$(prepare_windows_clone fusion-hard-fallback)

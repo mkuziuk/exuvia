@@ -55,7 +55,12 @@ fn destination(run: &Run, cleanup: bool) -> Result<(PathBuf, Value)> {
             // controller has to record one when it leaves preflight.
             None => state["status"] == "created" || state.get("start_requested_at").is_none(),
         };
-        if !metadata.is_dir() || !matches {
+        if !metadata.is_dir()
+            || !matches
+            || state
+                .get("fusion_delete_directory")
+                .is_some_and(|id| *id != directory_id(&metadata))
+        {
             return Err(Error::blocked(
                 "cannot verify the recorded Windows clone directory",
             ));
@@ -218,7 +223,7 @@ impl Fusion<'_> {
         Ok(())
     }
 
-    fn prove_absent(&self, run: &Run, vmx: &Path) -> Result<bool> {
+    fn not_running(&self, run: &Run, vmx: &Path) -> Result<bool> {
         self.require_service()?;
         if self.has_process(vmx)? {
             return Ok(false);
@@ -233,9 +238,11 @@ impl Fusion<'_> {
             ));
         }
         self.require_service()?;
-        Ok(inventory_absent(&output.stdout, vmx)?
-            && recorded_vmx(run, true)? == vmx
-            && disk_absent(vmx)?)
+        Ok(inventory_absent(&output.stdout, vmx)? && recorded_vmx(run, true)? == vmx)
+    }
+
+    fn prove_absent(&self, run: &Run, vmx: &Path) -> Result<bool> {
+        Ok(self.not_running(run, vmx)? && disk_absent(vmx)?)
     }
 }
 
@@ -303,26 +310,42 @@ pub fn down(run: &Run, keep: bool) -> Result<()> {
             return Ok(());
         }
         crate::lock::require_owner(run)?;
+        // Recursive deletion can remove the VMX before the last disk file.
+        // Only this exact directory has passed the power and process proofs.
+        run.update(json!({"fusion_delete_directory":original}))?;
+        verify()?;
         fs::remove_dir_all(dir)?;
     } else if keep {
         return Err(Error::blocked("cannot retain a missing Windows clone"));
     } else if dir.try_exists()? {
-        // A failed clone may never have produced a VMX. Only a fresh,
-        // recorded, still empty reservation can be removed in this case.
+        let directory = open_directory(dir)?;
+        let original = directory_id(&directory.metadata()?);
         let (recorded, state) = destination(run, true)?;
+        let resuming =
+            clone_confirmed(&state) && state.get("fusion_delete_directory") == Some(&original);
+        // Without proof of an interrupted deletion, only a fresh, empty
+        // reservation that never acquired a VMX can be removed.
+        let unused = state.get("fusion_directory") == Some(&original)
+            && state.get("clone_type").is_none()
+            && fs::read_dir(dir)?.next().is_none();
         if recorded != vmx
-            || state.get("fusion_directory").is_none()
-            || state.get("clone_type").is_some()
-            || fs::read_dir(dir)?.next().is_some()
+            || !(resuming || unused)
+            || (resuming && !fusion.not_running(run, &vmx)?)
             || fusion.has_process(&vmx)?
             || recorded_vmx(run, true)? != vmx
+            || vmx.try_exists()?
+            || directory_id(&dir.symlink_metadata()?) != original
         {
             return Err(Error::blocked(
                 "cannot prove ownership of the partial Windows clone",
             ));
         }
         crate::lock::require_owner(run)?;
-        fs::remove_dir(dir)?;
+        if resuming {
+            fs::remove_dir_all(dir)?;
+        } else {
+            fs::remove_dir(dir)?;
+        }
     }
     if !fusion.prove_absent(run, &vmx)? {
         return Err(Error::blocked(
