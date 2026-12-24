@@ -11,7 +11,8 @@
 
 <p align="center">
   Give Codex a fresh desktop for every test.<br>
-  Test macOS, Ubuntu and Windows builds in disposable VMs on one Apple silicon Mac.
+  Test macOS, Ubuntu and Windows builds in disposable VMs on one Apple silicon Mac.<br>
+  Run <a href="#test-x64-apps-on-apple-silicon">x64 apps</a> on Ubuntu with Rosetta and on Windows 11 with built-in emulation.
 </p>
 
 <p align="center">
@@ -104,7 +105,16 @@ You can also [launch from Terminal](docs/install.md#test-another-repository). Us
 | Ubuntu with `--linux-x64` | ARM64 · Tart · Rosetta | amd64 DEB, x86_64 AppImage |
 | Windows 11 | ARM64 · VMware Fusion · WinApp | ARM64 or x64 MSI, portable EXE |
 
-Keep Fusion open during Windows tests. Installer EXEs are unsupported. Linux and Windows run x64 applications under translation. Native x64 performance, drivers, GPU behavior and Wayland need separate testing.
+Keep Fusion open during Windows tests. Installer EXEs are unsupported. Ubuntu uses X11. Wayland needs separate testing.
+
+### Test x64 apps on Apple silicon
+
+Both guests run ARM64 operating systems. Translation lets you check whether your x64 app installs, launches and responds to input. Use native x64 hardware to test drivers, GPU behavior and performance.
+
+- **Ubuntu** — Ask `$exuvia` for Ubuntu x64 or pass `--platform linux --linux-x64` to the launcher. The [Rosetta template](docs/install.md#3-prepare-ubuntu-for-x64-apps) runs amd64 DEBs and x86_64 AppImages.
+- **Windows 11** — Use `--platform windows`. [Windows on Arm](docs/install.md#windows-11-arm) automatically emulates x64 apps. For a portable EXE, supply its executable name with `--app-name`.
+
+In [live tests](docs/acceptance.md#live-results), Exuvia typed and cleared text in an amd64 Ubuntu editor and verified that an x64 Windows app updated its status after a button click.
 
 Exuvia is experimental. See [what’s been tested](docs/acceptance.md) and [how to contribute](CONTRIBUTING.md).
 
