@@ -462,6 +462,17 @@ pub fn run() -> Result<()> {
         return Ok(());
     };
     let home = config::checkout()?;
+    if matches!(
+        command,
+        Command::NewRun { .. }
+            | Command::Start(_)
+            | Command::Up(_)
+            | Command::Doctor { .. }
+            | Command::Template(_)
+            | Command::FusionProbe(_)
+    ) {
+        config::check_pins(&home)?;
+    }
     if let Command::FusionProbe(probe) = command {
         return probe.execute(&home);
     }

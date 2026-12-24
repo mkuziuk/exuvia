@@ -85,7 +85,9 @@ fn call(host: &str, mut request: Value, timeout: Option<Duration>) -> Result<Val
             error
         }
     })?;
-    let reply: Response = serde_json::from_slice(&output.stdout)
+    // The nested owner and cleanup proof must be unambiguous too.
+    let reply: Response = crate::json::parse(&output.stdout)
+        .and_then(serde_json::from_value)
         .map_err(|_| Error::blocked(format!("invalid response from runner {host}")))?;
     if !output.status.success() || reply.protocol != PROTOCOL || !reply.success {
         let detail: String = reply
@@ -403,7 +405,7 @@ $items = @(Get-CimInstance SoftwareLicensingProduct | Where-Object {
 if ($items.Count -ne 1) { throw "Ambiguous Windows license" }
 $items[0] | Select-Object LicenseStatus,GracePeriodRemaining,EvaluationEndDate | ConvertTo-Json -Compress"#,
     )?;
-    let license: Value = serde_json::from_str(&response)?;
+    let license = crate::json::parse(response.as_bytes())?;
     write_json(&run.result.join("windows-license.json"), &license)?;
     match license["LicenseStatus"].as_u64() {
         Some(1) => Ok(version),

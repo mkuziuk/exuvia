@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 use zeroize::Zeroizing;
 
 const MAX_BYTES: usize = 4096;
@@ -271,7 +272,7 @@ impl<'a> Field<'a> {
         // These helpers communicate success by exit status alone. Never
         // buffer guest output, even if a failed helper echoes its input.
         command.stdout(Stdio::null()).stderr(Stdio::null());
-        if !transport::status(&mut command, input)?.success() {
+        if !transport::status(&mut command, input, Duration::from_secs(30))?.success() {
             return Err(Error::blocked("secure field operation failed"));
         }
         Ok(())

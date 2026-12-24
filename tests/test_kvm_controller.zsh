@@ -63,7 +63,10 @@ else:
             if fault=='missing-proof': del result['cleanup_proof']['qemu_absent']
             if fault=='wrong-type': result['cleanup_proof']['domain_absent']='true'
     if fault in ('owner','platform','run_id'): result[fault]='different'
-print(json.dumps({'success':True,'protocol':2 if fault=='protocol' else 1,'result':result}))
+frame=json.dumps({'success':True,'protocol':2 if fault=='protocol' else 1,'result':result})
+if fault=='conflicting-proof':
+    frame=frame.replace('"qemu_absent": true', '"qemu_absent": false, "qemu_absent": true')
+print(frame)
 PY
 chmod 755 "$MACLAB_RUNNER_SSH_BIN"
 for platform in linux windows; do
@@ -218,7 +221,7 @@ SH
       jq -e '.runner_lease_at == 0' "$file" >/dev/null
     done
     [[ ! -s "$mock_root/ssh-commands" ]]
-    for fault in missing-proof wrong-type owner protocol; do
+    for fault in missing-proof wrong-type conflicting-proof owner protocol; do
       MOCK_RUNNER_FAULT=$fault expect_exit 2 exuvia down --run-id "$id"
       jq -e '.status == "cleanup_failed"' "$file" >/dev/null
       [[ $(<"$state/active/$platform/owner") == "run:$id" ]]

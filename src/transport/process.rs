@@ -34,8 +34,12 @@ pub(crate) fn exchange(
 
 // Diagnostics go to private files and secure field output goes to /dev/null.
 // The caller sets both destinations before starting the process.
-pub(crate) fn status(command: &mut Command, input: Option<&[u8]>) -> Result<ExitStatus> {
-    execute(command, Mode::Redirected(input), None, |_| Ok(())).map(|(status, _)| status)
+pub(crate) fn status(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<ExitStatus> {
+    execute(command, Mode::Redirected(input), Some(timeout), |_| Ok(())).map(|(status, _)| status)
 }
 
 pub(crate) fn foreground(command: &mut Command) -> Result<ExitStatus> {
@@ -267,7 +271,8 @@ mod tests {
         assert_eq!(
             status(
                 Command::new("/bin/sh").args(["-c", "read line && exit 42"]),
-                Some(b"fixture\n")
+                Some(b"fixture\n"),
+                Duration::from_secs(5)
             )
             .unwrap()
             .code(),

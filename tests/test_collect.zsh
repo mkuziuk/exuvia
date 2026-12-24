@@ -145,6 +145,22 @@ partial=("$(result_for "$id")"/logs/*(ND))
 (( ${#partial} == 0 ))
 jq -e '.status == "deleted" and .outcome == "BLOCKED" and .collected_at == null' "$record" >/dev/null
 
+# A live SSH process can also stop responding without an interrupt. Each
+# probe has a deadline, so finish can still reap the group and delete the VM.
+id=$(new_run_for linux stalled-collection)
+export record=$(state_path "$id") bank="$temp/stalled" mock=held
+mkdir "$bank"
+jq '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at' "$record" > "$record.tmp"
+mv "$record.tmp" "$record"
+MACLAB_SSH_TIMEOUT_SECONDS=1 expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Stalled
+for child in "$bank"/child.*; do
+  if kill -0 "$(<"$child")" 2>/dev/null; then
+    print -u2 'Diagnostic child survived a timed-out finish'
+    exit 1
+  fi
+done
+jq -e '.status == "deleted" and .outcome == "BLOCKED" and .collected_at == null' "$record" >/dev/null
+
 # KVM probes share the worker's lease. Exercise the public command after a
 # target change, and require a single renewal and serial calls through its
 # tunnel. Older records with no explicit backend also stay serial.

@@ -62,6 +62,17 @@ pub fn checkout() -> Result<PathBuf> {
         .ok_or_else(|| Error::blocked("cannot locate the Exuvia checkout. Set MACLAB_HOME"))
 }
 
+/// Template tools read the pins from disk. Refuse to start work with a
+/// controller built for a different set, without gating recovery on a build.
+pub fn check_pins(home: &Path) -> Result<()> {
+    if fs::read(home.join("config/pins.zsh"))? != include_bytes!("../config/pins.zsh") {
+        return Err(Error::blocked(
+            "controller pins changed. Rebuild with cargo build --locked --release --target-dir target",
+        ));
+    }
+    Ok(())
+}
+
 /// The checkout launcher and template tools share this selection. Resolve it
 /// here as well when the compiled binary is invoked directly.
 pub fn state_dir(home: &Path) -> Result<PathBuf> {

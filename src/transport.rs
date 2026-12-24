@@ -17,6 +17,12 @@ use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+// Cleanup masks interruption while clearing a secure field. A stuck SCP
+// or chmod helper must still yield to the guest deletion path.
+fn cleanup_deadline() -> Option<Instant> {
+    signals::cleaning().then(|| Instant::now() + Duration::from_secs(30))
+}
+
 pub fn user<'a>(run: &'a Run, state: &'a Value) -> Result<&'a str> {
     let user = match state.get("ssh_user") {
         Some(name) => name.as_str(),
@@ -221,7 +227,7 @@ exit $code"#);
 }
 
 pub fn command(run: &Run, args: &[&str]) -> Result<Command> {
-    guest_command(run, args, None)
+    guest_command(run, args, cleanup_deadline())
 }
 
 fn guest_command(run: &Run, args: &[&str], deadline: Option<Instant>) -> Result<Command> {
@@ -265,6 +271,7 @@ pub(crate) fn output_until(
     deadline: Option<Instant>,
     input: Option<&[u8]>,
 ) -> Result<Output> {
+    let deadline = deadline.or_else(cleanup_deadline);
     let mut ssh = guest_command(run, args, deadline)?;
     let remaining = deadline.map(|end| end.saturating_duration_since(Instant::now()));
     exchange(&mut ssh, input, remaining)
@@ -339,7 +346,8 @@ fn transfer(run: &Run, local: &Path, remote: &str, direction: Direction) -> Resu
         }
         _ => remote.to_owned(),
     };
-    let guest = Connection::load(run, None)?;
+    let deadline = cleanup_deadline();
+    let guest = Connection::load(run, deadline)?;
     let mut scp = Command::new(&run.config.scp_bin);
     scp.args(&guest.options);
     if matches!(direction, Direction::Pull) || local.is_dir() {
@@ -356,7 +364,8 @@ fn transfer(run: &Run, local: &Path, remote: &str, direction: Direction) -> Resu
         Direction::Push => scp.arg(local).arg(target),
         Direction::Pull => scp.arg(target).arg(local),
     };
-    let output = exchange(&mut scp, None, None)?;
+    let remaining = deadline.map(|end| end.saturating_duration_since(Instant::now()));
+    let output = exchange(&mut scp, None, remaining)?;
     if !output.status.success() {
         return Err(Error::blocked("guest file transfer failed"));
     }

@@ -40,7 +40,7 @@ fn worker(run: &Run, action: &str, args: &[String]) -> Result<Value> {
     if !output.status.success() {
         return Err(Error::blocked("could not verify guest recording"));
     }
-    Ok(serde_json::from_slice(&output.stdout)?)
+    Ok(crate::json::parse(&output.stdout)?)
 }
 
 pub fn start(run: &Run) -> Result<()> {

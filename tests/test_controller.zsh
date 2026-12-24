@@ -12,6 +12,15 @@ export MACLAB_JQ_BIN=/usr/bin/false
 [[ $("$MACLAB_HOME/bin/maclab" state-dir) == "$state" ]]
 [[ $("$MACLAB_HOME/target/release/exuvia" state-dir) == "$state" ]]
 
+# A build from another set of pins must not select a template. Existing
+# state and cleanup stay available while the new binary is being built.
+mkdir -p "$temp/changed/config"
+cp "$MACLAB_HOME/config/pins.zsh" "$temp/changed/config/pins.zsh"
+print -r -- '# changed pins' >> "$temp/changed/config/pins.zsh"
+stale=(env MACLAB_HOME="$temp/changed" "$MACLAB_HOME/target/release/exuvia")
+expect_exit 2 "${stale[@]}" new-run --repo "$repo" --run-id stale
+[[ ! -e "$state/runs/stale" ]]
+
 # Both a conflicting target and a conflicting persisted route must fail
 # before reserving a destination or probing any adapter.
 print -r -- '{"linux":{"host":"local","host":"other","hypervisor":"kvm","architecture":"x86_64"}}' > "$temp/targets"
@@ -139,10 +148,11 @@ expect_exit 2 exuvia report --run-id "$id" --status PASS_WITH_RETRY --summary Re
 # Read only settings used by the command. UI configuration must not bar
 # status or recovery, and a bullet in free text must not break finish.
 id=$(new_run_for linux unrelated-timeouts)
+expect_exit 2 "${stale[@]}" up --run-id "$id"
 exuvia up --run-id "$id" >/dev/null
-MACLAB_UI_TIMEOUT_SECONDS=0 exuvia status --run-id "$id" >/dev/null
+MACLAB_UI_TIMEOUT_SECONDS=0 "${stale[@]}" status --run-id "$id" >/dev/null
 MACLAB_UI_TIMEOUT_SECONDS=0 MACLAB_SESSION_TIMEOUT_SECONDS=invalid \
-  exuvia cleanup --run-id "$id" >/dev/null
+  "${stale[@]}" cleanup --run-id "$id" >/dev/null
 [[ ! -e "$state/active/linux" ]]
 id=$(new_run_for linux free-text)
 exuvia up --run-id "$id" >/dev/null

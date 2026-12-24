@@ -9,6 +9,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::PathBuf;
 use std::thread;
+use std::time::Duration;
 
 /// The same policy runs before credential delivery and on later collection.
 /// Never follow a guest-provided link when removing previous diagnostics.
@@ -110,12 +111,13 @@ impl Diagnostics<'_> {
         check_interrupted()?;
         let path = self.dir.join(name);
         let mut command = transport::command(self.run, args)?;
+        let timeout = Duration::from_secs(self.run.config.ssh_timeout()?);
         // Stream large logs straight to private files. A nonzero probe exit
         // is useful evidence. Keep CLIXML and other stderr out of JSON.
         let status = atomic_file(&path, |out| {
             command.stdout(out.try_clone()?);
             let mut capture =
-                |err: &mut File| transport::status(command.stderr(err.try_clone()?), None);
+                |err: &mut File| transport::status(command.stderr(err.try_clone()?), None, timeout);
             if name.ends_with(".json") {
                 atomic_file(&path.with_extension("stderr.log"), capture)
             } else {
