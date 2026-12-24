@@ -109,7 +109,16 @@ pub(crate) fn installed_field<'a>(output: &'a str, prefix: &str) -> Result<&'a s
 }
 
 pub fn ui(run: &Run, timeout: u64, args: &[&str]) -> Result<Vec<u8>> {
-    send_ui(run, timeout, args, None).map(|response| response.bytes)
+    let response = send_ui(run, timeout, args, None)?;
+    if run.platform == Platform::Windows && args.starts_with(&["see"]) {
+        let reply = crate::json::parse_ui(&response.bytes)?;
+        let data = &reply["data"];
+        let app = data["app"]
+            .as_str()
+            .ok_or_else(|| Error::blocked("missing Windows app"))?;
+        windows::confirm_observation(run, app, &data["windows"])?;
+    }
+    Ok(response.bytes)
 }
 
 struct UiOutput {

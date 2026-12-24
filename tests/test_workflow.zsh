@@ -40,6 +40,8 @@ summary=$(exuvia observe --run-id "$id" --name ready --window-title 'Maclab Fixt
 jq -e '.window_id == "atspi:0/1" and .controls[0].id == "atspi:0/1/4" and .remaining == 0' <<< "$summary" >/dev/null
 [[ -s "$result/evidence/ready.png" && -s "$result/evidence/ready.json" ]]
 expect_exit 2 exuvia observe --run-id "$id" --name other-app --app Unrelated
+jq -e '.success == false and .checkpoint_rejected' "$result/evidence/other-app.json" >/dev/null
+[[ ! -e "$result/evidence/other-app.png" ]]
 [[ $(grep -c '/usr/bin/id -u admin' "$mock_root/ssh-commands") == 1 ]]
 
 # A nested UIA group uses two JSON containers per level. Keep the whole
@@ -80,6 +82,7 @@ MOCK
 chmod +x "$temp/partial-scp"
 MACLAB_SCP_BIN="$temp/partial-scp" expect_exit 2 exuvia observe --run-id "$id" --name partial
 [[ ! -e "$result/evidence/partial.png" && -s "$result/evidence/partial.json" ]]
+jq -e '.success == false and .checkpoint_rejected and .data.snapshot_id' "$result/evidence/partial.json" >/dev/null
 
 # Rename the public evidence directory while SCP is writing. Verify both
 # symlinks and ordinary directories fail without receiving the transfer.
@@ -499,6 +502,26 @@ jq -e '.arguments[0] == "5150" and .arguments[1] == "title=Maclab Fixture"' "$mo
 expect_exit 2 exuvia observe --run-id "$id" --name wrong-process --app 4242
 MOCK_WRONG_PNG_SIZE=1 expect_exit 2 exuvia observe --run-id "$id" --name wrong-size
 [[ ! -e "$(result_for "$id")/evidence/wrong-size.png" ]]
+# Neither a rejected snapshot of the existing window nor a new HWND with a
+# rejected screenshot can authorize lookup or change the Windows target.
+cat > "$temp/other-window" <<'MOCK'
+#!/bin/zsh
+set -euo pipefail
+"$MACLAB_HOME/tests/mocks/ssh-windows" "$@" | sed 's/0x00123456/0x00ABCDEF/g'
+MOCK
+chmod +x "$temp/other-window"
+MACLAB_SSH_BIN="$temp/other-window" MOCK_WRONG_PNG_SIZE=1 \
+  expect_exit 2 exuvia observe --run-id "$id" --name other-window
+jq -e '.windows_hwnd == "0x00123456"' "$(state_path "$id")" >/dev/null
+rm -f "$mock_root/security-args"
+: > "$mock_root/windows-bridge-requests"
+for rejected in wrong-size other-window; do
+  jq -e '.success == false and .checkpoint_rejected and .data.ui_elements' \
+    "$(result_for "$id")/evidence/$rejected.json" >/dev/null
+  expect_exit 2 exuvia secret type --run-id "$id" --name fixture.password --app 5150 \
+    --snapshot "evidence/$rejected.json" --element-id PasswordInput
+done
+[[ ! -e "$mock_root/security-args" && ! -s "$mock_root/windows-bridge-requests" ]]
 MOCK_INVALID_PNG_DATA=1 expect_exit 2 exuvia observe --run-id "$id" --name broken-stream
 [[ ! -e "$(result_for "$id")/evidence/broken-stream.png" ]]
 exuvia finish --run-id "$id" --status PASS --summary Done >/dev/null

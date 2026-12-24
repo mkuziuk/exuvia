@@ -43,6 +43,34 @@ impl<'a> Directory<'a> {
         Ok(path)
     }
 
+    pub fn reserve(&self, name: &str) -> Result<File> {
+        use rustix::fs::{Mode, OFlags, openat};
+        self.path()?;
+        if name.contains('/') {
+            return Err(Error::blocked("expected one evidence filename"));
+        }
+        openat(
+            &self.fd,
+            name,
+            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map(File::from)
+        .map_err(|e| Error::blocked(format!("could not reserve {name}: {e}")))
+    }
+
+    pub fn verify(&self, name: &str, file: &File) -> Result<()> {
+        let source = safe_relative(&self.path()?, name)?.symlink_metadata()?;
+        let original = file.metadata()?;
+        if !source.is_file()
+            || source.nlink() != 1
+            || (source.dev(), source.ino()) != (original.dev(), original.ino())
+        {
+            return Err(Error::blocked("evidence file was replaced"));
+        }
+        Ok(())
+    }
+
     pub fn replace(&self, stage: &Self, temp: NamedTempFile, name: &str) -> Result<()> {
         self.publish(stage, temp, name, false)
     }
@@ -63,15 +91,12 @@ impl<'a> Directory<'a> {
             return Err(Error::blocked("unexpected staging directory"));
         }
         let dest = safe_relative(&self.path()?, name)?;
-        let source = temp.path().symlink_metadata()?;
-        let original = temp.as_file().metadata()?;
-        if !source.is_file()
-            || source.nlink() != 1
-            || (source.dev(), source.ino()) != (original.dev(), original.ino())
-        {
-            return Err(Error::blocked("evidence staging file was replaced"));
-        }
-        let from = temp.path().file_name().unwrap();
+        let from = temp
+            .path()
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| Error::blocked("invalid evidence filename"))?;
+        stage.verify(from, temp.as_file())?;
         let to = dest.file_name().unwrap();
         if exclusive {
             rustix::fs::renameat_with(

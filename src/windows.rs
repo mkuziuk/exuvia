@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 pub use helpers::{helper, ship_helpers};
 pub use install::{check_artifact, install};
 pub use normalize::normalize;
-pub use ui::ui;
+pub use ui::{confirm_observation, ui};
 
 const GUEST_ROOT: &str = r"C:\ProgramData\maclab";
 const BRIDGE: &str = "bridge-client.ps1";

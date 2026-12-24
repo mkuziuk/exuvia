@@ -168,6 +168,7 @@ impl<'a> Field<'a> {
             .filter(|element| element["id"] == id);
         let element = matches.next().ok_or_else(invalid_field)?;
         if snapshot["success"] != true
+            || snapshot.get("checkpoint_rejected").is_some()
             || snapshot_id.is_empty()
             || [title, snapshot_id, id]
                 .iter()

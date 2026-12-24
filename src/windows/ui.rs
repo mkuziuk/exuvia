@@ -119,9 +119,13 @@ fn see(run: &Run, timeout: u64, args: &[&str]) -> Result<Value> {
     }
     tree["app"] = json!(app);
     tree["screenshot"] = image;
-    let normalized = normalize(run, "see", tree, true)?;
-    window.persist(run, app)?;
-    Ok(normalized)
+    normalize(run, "see", tree, true)
+}
+
+/// A caller that also fetches the image must first check the requested
+/// target, decode the transfer and finish writing both evidence files.
+pub fn confirm_observation(run: &Run, app: &str, windows: &Value) -> Result<()> {
+    Window::parse(one_window(windows)?)?.persist(run, app)
 }
 
 /// This file is also retained after an unsuccessful launch. Select only

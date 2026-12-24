@@ -1,4 +1,4 @@
-use super::{evidence, first, macos, saved_ui};
+use super::{Reply, evidence, first, macos, send_ui};
 use crate::{
     Error, Platform, Result, Run, Status, check_interrupted, evidence::Directory, safe_name,
     transport,
@@ -6,7 +6,7 @@ use crate::{
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 
 pub fn checkpoint_name(name: &str) -> Result<()> {
@@ -49,27 +49,27 @@ pub fn observe(run: &Run, name: &str, app: &str, title: &str, window: &str) -> R
     if !window.is_empty() {
         args.extend(["--window-id", window]);
     }
-    let data = checkpoint.capture(&args)?;
-    let id = first([
-        &data.window_id,
-        &data.observation["target"]["window_id"],
-        &data.windows[0]["hwnd"],
-    ]);
-    let reported = match run.platform {
-        Platform::Macos => data.application_name.as_deref(),
-        Platform::Linux | Platform::Windows => data.app.as_deref(),
-    };
-    if reported != Some(app)
-        || (!title.is_empty() && data.window_title.as_deref() != Some(title))
-        || (!window.is_empty() && !same_id(id, window))
-    {
-        return Err(Error::blocked("screenshot target did not match"));
+    let data = checkpoint.capture_checked(&args, |data| {
+        let reported = match run.platform {
+            Platform::Macos => data.application_name.as_deref(),
+            Platform::Linux | Platform::Windows => data.app.as_deref(),
+        };
+        if reported != Some(app)
+            || (!title.is_empty() && data.window_title.as_deref() != Some(title))
+            || (!window.is_empty() && !same_id(data.id(), window))
+        {
+            return Err(Error::blocked("screenshot target did not match"));
+        }
+        Ok(())
+    })?;
+    if run.platform == Platform::Windows {
+        crate::windows::confirm_observation(run, app, &data.windows)?;
     }
 
     let mut controls = data.ui_elements.iter().filter_map(control);
     let shown: Vec<_> = controls.by_ref().take(32).collect();
     Ok(json!({
-        "app": app, "window_title":data.window_title, "window_id":id,
+        "app": app, "window_title":data.window_title, "window_id":data.id(),
         "snapshot_id":data.snapshot_id, "screenshot":checkpoint.png,
         "accessibility":checkpoint.png.with_extension("json"), "controls":shown, "remaining":controls.count()
     }))
@@ -102,6 +102,14 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
+    fn id(&self) -> &Value {
+        first([
+            &self.window_id,
+            &self.observation["target"]["window_id"],
+            &self.windows[0]["hwnd"],
+        ])
+    }
+
     fn image(&self) -> Option<&str> {
         self.screenshot_raw
             .as_deref()
@@ -134,13 +142,22 @@ impl<'a> Checkpoint<'a> {
     }
 
     pub(super) fn capture(&self, target: &[&str]) -> Result<Snapshot> {
+        self.capture_checked(target, |_| Ok(()))
+    }
+
+    fn capture_checked(
+        &self,
+        target: &[&str],
+        verify: impl FnOnce(&Snapshot) -> Result<()>,
+    ) -> Result<Snapshot> {
         let Self {
             run,
             name,
             png,
             directory,
         } = self;
-        directory.path()?;
+        let receipt = format!("{name}.json");
+        let mut file = directory.reserve(&receipt)?;
         let filename = format!("maclab-{}-{name}.png", run.id);
         let remote = match run.platform {
             Platform::Windows => format!(r"C:\Windows\Temp\{filename}"),
@@ -149,24 +166,62 @@ impl<'a> Checkpoint<'a> {
         let mut args = vec!["see"];
         args.extend_from_slice(target);
         args.extend(["--json", "--path", &remote]);
-        let reply = saved_ui::<Snapshot>(run, name, run.config.ui_timeout()?, &args)?;
-        let data = reply
-            .data
-            .filter(|d| reply.success && !d.snapshot_id.is_empty() && d.image() == Some(&remote))
-            .ok_or_else(|| {
-                Error::blocked(format!(
-                    "incomplete capture; see {}",
-                    png.with_extension("json").display()
-                ))
-            })?;
-        let expected = (run.platform == Platform::Windows).then(|| {
-            (
-                data.screenshot["width"].as_u64().unwrap_or_default(),
-                data.screenshot["height"].as_u64().unwrap_or_default(),
-            )
-        });
-        receive_png(directory, &remote, png, expected)?;
-        Ok(data)
+        // The raw driver's success alone must never authorize a credential.
+        // Until the target and the downloaded image agree, the reserved
+        // file stays empty, including across an interrupted transfer.
+        let response = send_ui(run, run.config.ui_timeout()?, &args, None);
+        let bytes = match &response {
+            Ok(output) => &output.bytes,
+            Err(error) => &error.stdout,
+        };
+        let result = (|| {
+            check_interrupted()?;
+            if let Err(error) = &response {
+                return Err(Error::blocked(&error.message));
+            }
+            let reply: Reply<Snapshot> = serde_json::from_value(crate::json::parse_ui(bytes)?)?;
+            let data = reply
+                .data
+                .filter(|d| {
+                    reply.success && !d.snapshot_id.is_empty() && d.image() == Some(&remote)
+                })
+                .ok_or_else(|| {
+                    Error::blocked(format!(
+                        "incomplete capture; see {}",
+                        png.with_extension("json").display()
+                    ))
+                })?;
+            verify(&data)?;
+            directory.verify(&receipt, &file)?;
+            let expected = (run.platform == Platform::Windows).then(|| {
+                (
+                    data.screenshot["width"].as_u64().unwrap_or_default(),
+                    data.screenshot["height"].as_u64().unwrap_or_default(),
+                )
+            });
+            receive_png(directory, &remote, png, expected)?;
+            Ok(data)
+        })();
+        directory.verify(&receipt, &file)?;
+        match result {
+            Ok(data) => {
+                file.write_all(bytes)?;
+                directory.verify(&receipt, &file)?;
+                Ok(data)
+            }
+            Err(error) => {
+                // Retain the observation for diagnosis, explicitly marked as
+                // rejected even when the driver reported success.
+                let mut failed = crate::json::parse_ui(bytes)
+                    .ok()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
+                failed["success"] = json!(false);
+                failed["checkpoint_rejected"] = json!(true);
+                serde_json::to_writer(file, &failed)?;
+                Err(error)
+            }
+        }
     }
 }
 
