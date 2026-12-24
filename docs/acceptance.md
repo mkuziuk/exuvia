@@ -130,11 +130,46 @@ Inspect both printed screenshots. The secure field must be empty before entry, n
 
 ## Timing checks
 
+For a quick VM-free sample, [build the controller](install.md#build-the-controller) and run these commands from the repository root.
+
 ```sh
 zsh tests/benchmark_workflow.zsh
 zsh tests/benchmark_workflow.zsh --count-jq
 ```
 
-The benchmark uses the installed Codex CLI for its version check. The first command measures one mock workflow per platform, from run creation through launch, observation, timeline entry, diagnostics, deletion and reporting. A separate report render is outside the total. The second command counts controller `jq` invocations instead of measuring time. Both include mock SSH and SCP counts.
+The first command measures one mock workflow per platform with the installed Codex CLI for the version check. The second counts controller `jq` invocations. Both include SSH and SCP counts. Add `--include-x64` to exercise the translated Ubuntu and Windows app profiles as well.
 
-To compare revisions, pass a trusted checkout path as the final argument. Alternate revisions on the same host, keep recording off and compare medians from several runs. These measurements include mock overhead. Measure real boot, network and GUI latency with a live guest.
+### Compare the two controllers
+
+The paired benchmark takes a trusted previous checkout as its argument. Both versions use the same mock programs and version-only Codex stub, with temporary state and recording off. Each controller uses its own helpers and configuration. The driver counts `MACLAB_JQ_BIN` calls during separate warm-up runs, checks that SSH and SCP counts remain stable, then alternates which revision runs first in each pair.
+
+```sh
+(
+  set -e
+  cargo build --locked --release --target-dir target
+  baseline=$(mktemp -d)
+  trap 'rm -rf "$baseline"' EXIT
+  git archive cc9a6ff788a86c97a94d7f6a02789ac702675e01 | tar -xf - -C "$baseline"
+  python3 tests/compare_workflows.py "$baseline" --samples 20
+)
+```
+
+Add `--json` for the individual times and quartiles. Each total sums the elapsed time for `new-run`, `start`, `observe`, `timeline add` and `finish`. That includes Git, the command launcher, mock hypervisors and guest tools, collection, cleanup and reporting. The independent report rerender appears separately. A sample must produce the checkpoint files, a report, a passing outcome, verified deletion and a released platform lock. Both x64 cases must preserve the separate guest and app architectures.
+
+Use these measurements to compare controller overhead. They exclude real VM boot, networking, display rendering and application execution. Measuring those costs requires fresh live runs on the same host.
+
+### Measured controller performance
+
+The table compares the [shell controller](https://github.com/mkuziuk/exuvia/commit/cc9a6ff788a86c97a94d7f6a02789ac702675e01) (`cc9a6ff`) with the [Rust release build](https://github.com/mkuziuk/exuvia/commit/1050c0396bc2c0ee89fc8c881efb9c4ba5a647f8) (`1050c03`) on an Apple M4 Max running macOS 27.3 (26C62), Rust 1.97.1 and Apple jq 1.7.1. Each row covers 20 alternating pairs. Times are medians in milliseconds with the 25th and 75th percentiles in parentheses. Speedup is the shell median divided by the Rust median. Counts show shell → Rust, or one number where both made the same number of calls.
+
+| Mock workflow | Shell, ms | Rust, ms | Speedup | Controller jq calls | SSH calls | SCP calls |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| macOS | 679.0 (674.9–681.5) | 234.2 (233.3–237.1) | 2.90× | 90 → 0 | 19 | 6 |
+| Ubuntu | 664.0 (660.8–679.2) | 230.3 (228.6–233.8) | 2.88× | 91 → 0 | 26 → 25 | 2 |
+| Windows | 1677.4 (1671.1–1685.7) | 994.5 (989.0–1002.4) | 1.69× | 144 → 0 | 17 | 7 |
+| Ubuntu, amd64 app | 699.2 (693.3–718.4) | 248.1 (245.8–251.0) | 2.82× | 96 → 0 | 28 → 27 | 2 |
+| Windows, x64 app | 1685.2 (1679.3–1706.9) | 989.3 (987.2–993.8) | 1.70× | 144 → 0 | 17 | 7 |
+
+The Ubuntu fixture uses an architecture-independent DEB by default and an amd64 DEB with Rosetta. The Windows fixtures simulate ARM64 and x64 MSI packages. Both x64 profiles use ARM64 guests. The Linux controller reuses the desktop user ID verified during readiness, saving one SSH call. The jq count covers the controller's configured JSON tool. Mock programs and template maintenance can still use jq.
+
+[Individual timings](controller-benchmark.csv) include every measured stage, pair number, and order within the pair. The separate `report_ms` column is excluded from `total_ms`. Each column is rounded independently to 0.1 ms.

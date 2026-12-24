@@ -14,6 +14,8 @@ The runner builds the release controller and its unit tests from `Cargo.lock`, t
 
 The suites use temporary state, simulated hypervisors and a version-only Codex stub. The final check [replays the public screenshots](docs/example/replay.py) with FFmpeg. They require no guest images, personal keys or Codex account. Add a regression test that fails before your fix. Keep live guest and Keychain checks out of CI.
 
+- For controller changes, start with [the command definitions](src/cli.rs), [run state](src/run.rs) and [lifecycle](src/lifecycle.rs). The controller reads the target map at creation. Later commands use the persisted target. Preserve unknown fields when updating old records.
+- Keep template pins in [one place](config/pins.zsh). The build imports literal assignments from that file. Rebuild after a pin change. Use [the paired benchmark](docs/acceptance.md#timing-checks) to compare a release build with the previous controller.
 - For the Codex skill, edit [the tracked skill](skills/exuvia/SKILL.md). The repo discovery path is a relative symlink. Keep the two result schemas in sync.
 - For a new desktop behavior, describe the explicit expectation, artifact provenance, stop conditions and allowed actions in a [protocol](tests/exuvia/). Keep checkpoints independent of window ordering.
 - For VM lifecycle changes, check startup failures, concurrent ownership, cleanup and evidence. Preserve recorded identities and the checks that prove a clone is gone.

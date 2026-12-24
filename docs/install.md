@@ -47,6 +47,8 @@ cargo build --locked --release --target-dir target &&
 
 The first build downloads the dependencies pinned in `Cargo.lock`. The launcher runs `target/release/exuvia` directly. Keep the binary with its checkout so it can find the templates and guest helpers. Cargo is only needed for building and testing. Template setup and some host tools still use system `jq`.
 
+If the checkout's template pins change, the binary refuses to create or start a run until you rebuild. You can still inspect an existing run and use `cleanup` with its original state directory.
+
 An existing checkout keeps its state, verified templates and `bin/maclab` compatibility link. Finish any active work before updating. For an interrupted run, use the same state directory and follow the [recovery procedure](runner-reference.md#ownership-and-concurrency).
 
 ### Use the skill in other projects
