@@ -92,8 +92,12 @@ cmp "$state_file" "$temp/installed.json"
 [[ $(<"$checksum") == "$first_hash  ${first:A}" ]]
 # The mock guest reports ARM64 for an x64 file after the transfer.
 expect_exit 2 exuvia "$install_args[@]" "$second"
-cmp "$state_file" "$temp/installed.json"
+jq -e --slurpfile previous "$temp/installed.json" \
+  '.install_pending and (del(.install_pending) == $previous[0])' "$state_file" >/dev/null
 [[ $(<"$checksum") == "$first_hash  ${first:A}" ]]
+# A new verified installation is required before this run can pass.
+exuvia "$install_args[@]" "$first" >/dev/null
+jq -e 'has("install_pending") | not' "$state_file" >/dev/null
 : > "$mock_root/ssh-windows-commands"
 : > "$mock_root/scp-commands"
 
