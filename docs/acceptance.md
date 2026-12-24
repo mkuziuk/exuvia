@@ -163,19 +163,19 @@ Use these measurements to compare controller overhead. They exclude real VM boot
 
 ### Measured controller performance
 
-The table compares the [shell controller](https://github.com/mkuziuk/exuvia/commit/cc9a6ff788a86c97a94d7f6a02789ac702675e01) (`cc9a6ff`) with the [Rust release build](https://github.com/mkuziuk/exuvia/commit/1050c0396bc2c0ee89fc8c881efb9c4ba5a647f8) (`1050c03`) on an Apple M4 Max running macOS 27.3 (26C62), Rust 1.97.1 and Apple jq 1.7.1. Each profile ran in two batches of 20 alternating pairs. The repeat used a fresh build of [the documentation update](https://github.com/mkuziuk/exuvia/commit/3825815f326c51296418529d7593dc1533ee231c) (`3825815`). Both builds produced byte-for-byte identical controller binaries.
+The table compares the [shell controller](https://github.com/mkuziuk/exuvia/commit/cc9a6ff788a86c97a94d7f6a02789ac702675e01) (`cc9a6ff`) with the [Rust release build](https://github.com/mkuziuk/exuvia/commit/f9adbb733e830e9644aa96e8285739a6316f59a2) (`f9adbb7`) on an Apple M4 Max running macOS 27.3 (26C62), Rust 1.97.1 and Apple jq 1.7.1. Both batches used the same controller binary and clean source archives. Each batch ran 20 alternating pairs per profile.
 
 The first two timing columns give the initial medians in milliseconds and the 25th to 75th percentiles in parentheses. Each speedup is the shell median divided by the Rust median for that batch. Counts match across batches and show shell → Rust, or one number where both made the same number of calls.
 
 | Mock workflow | Shell, ms | Rust, ms | Speedup | Repeat speedup | Controller jq calls | SSH calls | SCP calls |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| macOS | 679.0 (674.9–681.5) | 234.2 (233.3–237.1) | 2.90× | 2.79× | 90 → 0 | 19 | 6 |
-| Ubuntu | 664.0 (660.8–679.2) | 230.3 (228.6–233.8) | 2.88× | 2.75× | 91 → 0 | 26 → 25 | 2 |
-| Windows | 1677.4 (1671.1–1685.7) | 994.5 (989.0–1002.4) | 1.69× | 1.67× | 144 → 0 | 17 | 7 |
-| Ubuntu, amd64 app | 699.2 (693.3–718.4) | 248.1 (245.8–251.0) | 2.82× | 2.73× | 96 → 0 | 28 → 27 | 2 |
-| Windows, x64 app | 1685.2 (1679.3–1706.9) | 989.3 (987.2–993.8) | 1.70× | 1.68× | 144 → 0 | 17 | 7 |
+| macOS | 668.1 (666.0–669.7) | 232.5 (230.0–233.9) | 2.87× | 2.85× | 90 → 0 | 19 | 6 |
+| Ubuntu | 656.4 (652.8–661.3) | 229.4 (227.5–232.4) | 2.86× | 2.85× | 91 → 0 | 26 → 25 | 2 |
+| Windows | 1691.6 (1687.2–1695.3) | 1015.0 (1012.4–1016.9) | 1.67× | 1.67× | 144 → 0 | 17 | 7 |
+| Ubuntu, amd64 app | 687.0 (684.7–691.8) | 245.4 (243.5–246.2) | 2.80× | 2.81× | 96 → 0 | 28 → 27 | 2 |
+| Windows, x64 app | 1689.8 (1687.2–1697.4) | 1015.2 (1011.1–1017.5) | 1.66× | 1.67× | 144 → 0 | 17 | 7 |
 
-Rust finished faster in all 200 pairs. Median times for both controllers were 19–27% higher in the repeat. The paired speedups were more stable than the absolute timings. These results measure the mock workflow on this host.
+Rust finished faster in all 200 pairs. The `start` command accounted for the largest drop in median time on every profile. The speedup for each profile changed by less than 1% between batches. These results measure the mock workflow on this host.
 
 The Ubuntu fixture uses an architecture-independent DEB by default and an amd64 DEB with Rosetta. The Windows fixtures simulate ARM64 and x64 MSI packages. Both x64 profiles use ARM64 guests. The Linux controller reuses the desktop user ID verified during readiness, saving one SSH call. The jq count covers the controller's configured JSON tool. Mock programs and template maintenance can still use jq.
 
