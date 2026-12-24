@@ -250,10 +250,7 @@ fn pass_blocker(s: &Value, video_valid: bool) -> Option<&'static str> {
     if s.get("blocked_reason").is_some() {
         return Some("Startup was blocked.");
     }
-    if secret_bearing(s).is_err()
-        || s.get("secret_cleanup").is_some_and(|v| v != "safe")
-        || s.get("secret_failure").is_some()
-    {
+    if secret_bearing(s).is_err() || crate::run::unconfirmed_credential(s) {
         return Some("Credential safety could not be proved.");
     }
     if s.get("collect_start_at").is_some() && !timestamp("collected_at") {

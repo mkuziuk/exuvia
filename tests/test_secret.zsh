@@ -88,6 +88,40 @@ clear_field ControlB
 jq -e '.secret_pending_fields == [] and .secret_cleanup == "safe" and .secret_field_cleared_at' "$record" >/dev/null
 exuvia down --run-id "$id" >/dev/null
 
+# Kill only the controller under test after its final SSH request arrives,
+# before the helper confirms either action. SIGKILL skips signal recovery.
+cat > "$temp/unacknowledged" <<'MOCK'
+#!/bin/zsh
+set -eu
+case "$*" in
+  *'type-secret.sh type'*) /bin/cat >/dev/null ;;
+  *'type-secret.sh clear'*) ;;
+  *) exec "$MACLAB_HOME/tests/mocks/ssh-linux" "$@" ;;
+esac
+[[ $PPID == "$MOCK_CONTROLLER_PID" ]] || exit 1
+kill -KILL "$MOCK_CONTROLLER_PID"
+MOCK
+chmod +x "$temp/unacknowledged"
+for operation in type clear; do
+  new_form linux "interrupted-$operation"
+  args=(--name fixture.password)
+  if [[ "$operation" == clear ]]; then
+    enter_field ControlA
+    args=()
+  fi
+  rc=0
+  MACLAB_SSH_BIN="$temp/unacknowledged" /bin/zsh -c 'export MOCK_CONTROLLER_PID=$$; exec "$@"' test \
+    "$MACLAB_HOME/bin/exuvia" secret "$operation" "${args[@]}" "${field_args[@]}" --element-id ControlA >/dev/null || rc=$?
+  [[ $rc == 137 ]]
+  jq -e '.secret_bearing and .secret_cleanup == "unconfirmed"' "$record" >/dev/null
+  expect_exit 2 exuvia exec --run-id "$id" -- /usr/bin/true
+  expect_exit 2 exuvia down --run-id "$id" --keep-on-failure
+  expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Interrupted
+  jq -e '.status == "deleted" and .outcome == "BLOCKED"' "$record" >/dev/null
+  [[ ! -e "$state/active/linux" ]]
+  expect_exit 2 exuvia report --run-id "$id" --status PASS --summary Retry
+done
+
 # An interrupted or timed-out recovery cannot retain a populated guest.
 # Each individual macOS helper would fit in two seconds. The pair must
 # share one budget. Linux and Windows stall inside the final SSH command.

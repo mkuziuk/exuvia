@@ -109,8 +109,7 @@ pub fn down(run: &Run, keep: bool) -> Result<()> {
 fn teardown(run: &Run, keep: bool) -> Result<()> {
     let state = run.state()?;
     if keep
-        && (state.get("secret_cleanup").is_some_and(|v| v != "safe")
-            || state.get("secret_failure").is_some()
+        && (crate::run::unconfirmed_credential(&state)
             || (crate::run::secret_bearing(&state)? && state["secret_cleanup"] != "safe"))
     {
         return Err(Error::blocked(

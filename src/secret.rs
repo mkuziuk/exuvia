@@ -312,6 +312,8 @@ fn clear(run: &Run, target: Option<&Field<'_>>) -> Result<()> {
         {
             return Err(invalid_field());
         }
+        // A killed controller cannot know whether the guest cleared the field.
+        run.update(json!({"secret_cleanup":"unconfirmed"}))?;
         field.send(run, None)?;
         run.modify(|s| {
             let fields = s["secret_pending_fields"]
@@ -321,6 +323,10 @@ fn clear(run: &Run, target: Option<&Field<'_>>) -> Result<()> {
             if fields.is_empty() {
                 s["secret_field_cleared_at"] = json!(now());
                 s["secret_cleanup"] = json!("safe");
+            } else {
+                s.as_object_mut()
+                    .ok_or_else(invalid_field)?
+                    .remove("secret_cleanup");
             }
             Ok(())
         })
@@ -395,19 +401,16 @@ pub fn action(
     validate_name(name)?;
     let service = service(state["secret_scope"].as_str().unwrap_or_default())?;
     crate::run::secret_bearing(&state)?; // Fail closed on a malformed omission policy.
-    if state.get("secret_failure").is_some()
-        || state.get("secret_cleanup").is_some_and(|v| v != "safe")
-    {
-        return Err(Error::blocked("previous credential cleanup failed"));
-    }
     video::before_credential(run)?;
     collect::purge(run)?;
     let value = lookup(&run.config, &service, name)?;
 
-    // Persist the omission policy *before* any bytes can reach SSH. A crash
-    // during an uncertain transfer must not re-enable diagnostic capture.
+    // A previous clear cannot attest to a new entry. Persist this marker
+    // before starting SSH so a crash permits only teardown, never a pass.
+    check_interrupted()?;
     run.modify(|state| {
         state["secret_bearing"] = json!(true);
+        state["secret_cleanup"] = json!("unconfirmed");
         if state.get("secret_pending_fields").is_none() {
             state["secret_pending_fields"] = json!([]);
         }
@@ -418,9 +421,7 @@ pub fn action(
         if !fields.contains(&target) {
             fields.push(target);
         }
-        // A previous clear cannot prove the new entry empty.
         if let Some(record) = state.as_object_mut() {
-            record.remove("secret_cleanup");
             record.remove("secret_field_cleared_at");
         }
         if state.get("secret_uses").is_none() {
@@ -432,7 +433,6 @@ pub fn action(
             .push(json!({"alias":name, "used_at":now()}));
         Ok(())
     })?;
-    check_interrupted()?;
     // Discard all guest output, even on failure. If publishing the entry
     // confirmation fails, the caller cannot know it is safe to submit.
     let sent = field
@@ -445,6 +445,10 @@ pub fn action(
             "Entered an explicitly authorized Keychain credential into a verified secure field; value omitted.",
             Outcome::Pass,
         )?;
+        run.modify(|s| {
+            s.as_object_mut().ok_or_else(invalid_field)?.remove("secret_cleanup");
+            Ok(())
+        })?;
         check_interrupted()?;
         Ok(writeln!(io::stdout(), "PASS")?)
     });

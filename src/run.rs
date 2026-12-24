@@ -147,6 +147,11 @@ impl Run {
         if state["status"] != Status::Running.as_str() {
             return Err(Error::blocked("this command requires a running guest"));
         }
+        if unconfirmed_credential(&state) {
+            return Err(Error::blocked(
+                "credential operation did not complete. Use cleanup to delete this guest",
+            ));
+        }
         crate::lock::require_owner(self)
     }
 
@@ -385,6 +390,11 @@ impl Run {
     pub fn event(&self, title: &str, description: &str, outcome: Outcome) -> Result<()> {
         timeline::add(&self.id, &self.result, title, description, outcome, "", "")
     }
+}
+
+pub fn unconfirmed_credential(state: &Value) -> bool {
+    state.get("secret_failure").is_some()
+        || state.get("secret_cleanup").is_some_and(|v| v != "safe")
 }
 
 /// Missing fields on a pre-credentials record are safe. Contradictions must
