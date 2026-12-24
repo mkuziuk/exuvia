@@ -18,7 +18,9 @@ Local diagnostic probes can run concurrently. KVM probes run in sequence so they
 
 `start` records completion only after a verified installation, launch identity and final application confirmation. Interrupted setup cannot pass on a later `finish` or `report`. The report pairs the installed artifact with its recorded checksum, even after a subsequent staging attempt fails.
 
-For runs started by the shell controller, the reporter checks the saved launch reply against the recorded launch status. It also checks that the checksum belongs to the installed path and precedes the successful installer transcript within the recorded installation interval. A failed transfer can replace the checksum before the guest has seen a new build, even within the same second. If these records cannot be reconciled, the report marks the checksum unverified and blocks a passing verdict. Keep the original evidence files and their modification times when upgrading.
+For runs begun with the shell controller, keep the original evidence, timeline and file timestamps. The report checks a combined `start` against the saved launch reply, command status and completed launch event after the last installation. On macOS that event also confirms activation. Missing launch proof blocks a passing verdict.
+
+A failed shell transfer can replace the checksum before the guest receives a new build, even within the same second. The report checks that the checksum matches the installed path and predates the successful installer transcript within the recorded installation interval. For a macOS `.app`, the shell hashed a temporary ZIP with the same base name. If the report cannot tie the hash to the installed build, it marks the checksum `unverified` and blocks a passing verdict.
 
 An individual launch retires the previous launch receipt before dispatch. If the command fails or its reply is lost, the run needs a confirmed launch before it can pass. Plain Peekaboo output is useful for diagnosis. Use `--json` to confirm the launch on macOS. On Windows, launch requires the exact token from the latest verified installation. Reinstalling also clears the active window. A window list alone cannot make an earlier instance eligible for input.
 
@@ -35,8 +37,6 @@ Run IDs match `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`: 1–128 characters, beginning 
 - Windows: `maclab-run-windows-<run-id>` at `.state/vms/windows/<run-id>/maclab-run-windows-<run-id>.vmx`.
 
 `new-run` atomically reserves the state directory, refuses a pre-existing result directory, and is failure-atomic: if initialization fails, it removes only the exact run and result paths it created. A caller-supplied duplicate or generated collision has exactly one winner. Legacy records use their historical identities only for cleanup and cannot proceed through `up`.
-
-When finishing a run begun with the shell controller, keep the original evidence, timeline and file timestamps. The report checks a combined `start` against the launch reply and the completed launch event after the last installation. On macOS that event also confirms activation. The shell hashed the temporary ZIP it created for a `.app` bundle. The report marks the checksum `unverified` if it cannot tie the hash to the installed build. Missing launch proof or an unverified installation blocks a passing verdict.
 
 ## Guest video
 
