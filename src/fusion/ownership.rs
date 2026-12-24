@@ -228,9 +228,10 @@ impl Fusion<'_> {
         if self.has_process(vmx)? {
             return Ok(false);
         }
-        let output = Command::new(&self.vmrun)
-            .args(["-T", "fusion", "list"])
-            .output()?;
+        let output = transport::vm_probe(
+            self.config,
+            Command::new(&self.vmrun).args(["-T", "fusion", "list"]),
+        )?;
         append_log(&run.recovery_dir().join("cleanup.log"), &output.stderr);
         if !output.status.success() {
             return Err(Error::blocked(

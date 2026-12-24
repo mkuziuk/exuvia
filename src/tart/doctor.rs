@@ -119,7 +119,7 @@ pub fn doctor(
         )));
     }
     let tart = binary(cfg)?;
-    let output = Command::new(&tart).arg("--version").output()?;
+    let output = crate::transport::vm_probe(cfg, Command::new(&tart).arg("--version"))?;
     let reported = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() || reported.trim() != pins::TART_VERSION {
         return Err(Error::blocked(format!(
@@ -152,7 +152,7 @@ pub fn doctor(
                 ));
             }
         }
-        if inventory(&tart, name)? == Power::Absent {
+        if inventory(cfg, &tart, name)? == Power::Absent {
             return Err(Error::blocked(format!(
                 "template {name} is missing; see docs/template-setup.md"
             )));

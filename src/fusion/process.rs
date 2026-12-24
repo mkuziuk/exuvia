@@ -82,7 +82,7 @@ impl Fusion<'_> {
         let _ = transport::exchange(
             Command::new(env_or("MACLAB_OSASCRIPT_BIN", "/usr/bin/osascript"))
                 .args(["-l", "JavaScript"])
-                .arg(self.home.join("libexec/close-fusion-window.js"))
+                .arg(self.config.home.join("libexec/close-fusion-window.js"))
                 .arg(vmx),
             None,
             Some(Duration::from_secs(3)),

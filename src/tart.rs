@@ -59,10 +59,11 @@ fn inventory_entry(bytes: &[u8], name: &str) -> Result<Power> {
     Ok(power)
 }
 
-fn inventory(binary: &Path, name: &str) -> Result<Power> {
-    let output = Command::new(binary)
-        .args(["list", "--source", "local", "--format", "json"])
-        .output()?;
+fn inventory(cfg: &crate::Config, binary: &Path, name: &str) -> Result<Power> {
+    let output = transport::vm_probe(
+        cfg,
+        Command::new(binary).args(["list", "--source", "local", "--format", "json"]),
+    )?;
     if !output.status.success() {
         return Err(Error::blocked("Tart inventory could not be read"));
     }
@@ -71,7 +72,7 @@ fn inventory(binary: &Path, name: &str) -> Result<Power> {
 
 pub fn absent(run: &Run) -> Result<bool> {
     let id = run.identity(true)?;
-    Ok(inventory(&doctor::binary(&run.config)?, &id.vm)? == Power::Absent)
+    Ok(inventory(&run.config, &doctor::binary(&run.config)?, &id.vm)? == Power::Absent)
 }
 
 fn logged(run: &Run, command: &mut Command, path: &Path) -> bool {
@@ -97,7 +98,7 @@ pub fn up(run: &Run) -> Result<()> {
     let binary = doctor::binary(cfg)?;
     let (source, _) = template(run.platform, run.linux_x64)?;
     let id = run.identity(false)?;
-    if inventory(&binary, &id.vm)? != Power::Absent {
+    if inventory(cfg, &binary, &id.vm)? != Power::Absent {
         return Err(Error::blocked(format!(
             "Tart destination VM {} already exists",
             id.vm
@@ -222,7 +223,7 @@ fn clone_confirmed(record: &Value) -> bool {
 pub fn down(run: &Run, keep: bool) -> Result<()> {
     let id = run.identity(true)?;
     let binary = doctor::binary(&run.config)?;
-    let initial = inventory(&binary, &id.vm)?;
+    let initial = inventory(&run.config, &binary, &id.vm)?;
     if !clone_confirmed(&run.state()?) {
         if initial == Power::Absent && !keep {
             return Ok(());
@@ -254,7 +255,7 @@ pub fn down(run: &Run, keep: bool) -> Result<()> {
 
     // Requery after launchctl removal. Neither a successful stop nor silence
     // from a failed inventory proves that a guest is safe to remove.
-    match inventory(&binary, &id.vm)? {
+    match inventory(&run.config, &binary, &id.vm)? {
         Power::Running => return Err(Error::blocked("Tart VM is still running after stop")),
         Power::Absent => {
             if initial != Power::Absent {
@@ -281,7 +282,7 @@ pub fn down(run: &Run, keep: bool) -> Result<()> {
         Command::new(&binary).args(["delete", &id.vm]),
         &log_file,
     );
-    let after = inventory(&binary, &id.vm)?;
+    let after = inventory(&run.config, &binary, &id.vm)?;
     if after != Power::Absent {
         // A rejected delete followed immediately by the same stopped
         // inventory is retryable. An uncertain delete is absence-only.

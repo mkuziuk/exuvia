@@ -35,6 +35,20 @@ enum Mode<'a> {
     Redirected(Option<&'a [u8]>),
 }
 
+/// An unresponsive inventory cannot prove that a guest is absent. Only
+/// bound read-only queries here. Clone and power mutations inherit the run
+/// lock and must retain it even if the controller is interrupted.
+pub(crate) fn vm_probe(cfg: &crate::Config, command: &mut Command) -> Result<Output> {
+    let limit = Duration::from_secs(cfg.vm_timeout().unwrap_or(30));
+    exchange(command, None, Some(limit)).map_err(|error| {
+        if error.code == 124 {
+            Error::blocked("hypervisor query timed out")
+        } else {
+            error
+        }
+    })
+}
+
 pub(crate) fn exchange(
     command: &mut Command,
     input: Option<&[u8]>,

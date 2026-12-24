@@ -119,6 +119,45 @@ expect_exit 1 /usr/bin/grep -Fxq "$vmx" "$mock_root/vmcli-powered"
 [[ ! -e "$state/active/windows" ]]
 [[ ! -s "$mock_root/tart-commands" ]]
 
+# A hung read must return control with the reservation intact. In particular,
+# vmrun can stall after the VMX is gone but before deletion has been proved.
+cat > "$temp/slow-probe" <<'SH'
+#!/bin/zsh
+set -eu
+touch "$MOCK_MACLAB_ROOT/query-started"
+sleep 3
+touch "$MOCK_MACLAB_ROOT/query-returned"
+exec "$MACLAB_HOME/tests/mocks/$SLOW_TOOL" "$@"
+SH
+chmod +x "$temp/slow-probe"
+for probe in TART VMCLI VMRUN; do
+  id="slow-$probe"
+  if [[ $probe == TART ]]; then
+    platform=linux
+    prepare_started_run linux "$id"
+    mock_platform_owner linux "$id"
+    print -r -- "maclab2-run-linux-$id" >> "$mock_root/vms"
+    tool=tart-platform
+  else
+    platform=windows
+    vmx=$(prepare_windows_clone "$id")
+    tool=${probe:l}
+  fi
+  rm -f "$mock_root/query-started"
+  expect_exit 2 env SLOW_TOOL="$tool" "MACLAB_${probe}_BIN=$temp/slow-probe" \
+    "$MACLAB_HOME/bin/exuvia" cleanup --run-id "$id"
+  [[ -f "$mock_root/query-started" && ! -e "$mock_root/query-returned" ]]
+  [[ $(<"$state/active/$platform/owner") == "run:$id" ]]
+  jq -e '.status == "cleanup_failed"' "$(state_path "$id")" >/dev/null
+  case $probe in
+    TART) grep -Fxq "maclab2-run-linux-$id" "$mock_root/vms" ;;
+    VMCLI) [[ -f "$vmx" ]] ;;
+    VMRUN) [[ ! -e "${vmx:h}" ]] ;;
+  esac
+  exuvia cleanup --run-id "$id" >/dev/null
+  [[ ! -e "$state/active/$platform" ]]
+done
+
 # Simulate losing the final directory removal after the VMX is gone.
 # The confirmed shutdown is valid only for the original directory.
 for residue in empty disk; do

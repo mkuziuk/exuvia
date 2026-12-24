@@ -1,7 +1,7 @@
 //! One validated transport for guest commands, file transfers and recording.
 //! Recheck the connection and (for KVM) the worker lease before each use.
 mod process;
-pub(crate) use process::{exchange, foreground, read_stdout, status, with_timeout};
+pub(crate) use process::{exchange, foreground, read_stdout, status, vm_probe, with_timeout};
 
 use crate::{
     Backend, Error, Platform, Result, Run, atomic_write, check_interrupted, checked_path, kvm,

@@ -26,7 +26,7 @@ use std::{
 };
 
 struct Fusion<'a> {
-    home: &'a Path,
+    config: &'a Config,
     run: Option<&'a Run>,
     app: PathBuf,
     vmcli: PathBuf,
@@ -63,7 +63,7 @@ impl<'a> Fusion<'a> {
                 .canonicalize()?
                 .ends_with("VMware Fusion.app/Contents/Library/vmrun");
         Ok(Self {
-            home: &cfg.home,
+            config: cfg,
             run: None,
             app: std::fs::canonicalize(&app).unwrap_or(std::path::absolute(&app)?),
             vmcli: cli,
@@ -90,13 +90,18 @@ case "$1" in
   clear) windows_fusion_clear_stopped_process "$2" "$3" ;;
   *) exit 64 ;;
 esac"#;
-        let output = Command::new("/bin/zsh")
+        let mut command = Command::new("/bin/zsh");
+        command
             .args(["-efu", "-o", "pipefail", "-c", PROBES, "fusion"])
-            .arg(self.home)
+            .arg(&self.config.home)
             .args(args)
             .env("MACLAB_VMCLI_BIN", &self.vmcli)
-            .env("MACLAB_VMRUN_BIN", &self.vmrun)
-            .output()?;
+            .env("MACLAB_VMRUN_BIN", &self.vmrun);
+        let output = if args[0] == "capabilities" {
+            transport::vm_probe(self.config, &mut command)?
+        } else {
+            command.output()?
+        };
         if !output.status.success() {
             let message = String::from_utf8_lossy(&output.stderr);
             return Err(Error::blocked(if message.trim().is_empty() {
@@ -111,10 +116,15 @@ esac"#;
     fn cli(&self, vmx: &Path, args: &[&str], log: Option<&Path>) -> Result<Vec<u8>> {
         self.require_service()?;
         let mut command = Command::new(&self.vmcli);
-        if let Some(run) = self.run {
-            command.stdin(run.mutation_stdin()?);
-        }
-        let output = command.arg(vmx).args(args).output()?;
+        command.arg(vmx).args(args);
+        let output = if args.get(1) == Some(&"query") {
+            transport::vm_probe(self.config, &mut command)?
+        } else {
+            if let Some(run) = self.run {
+                command.stdin(run.mutation_stdin()?);
+            }
+            command.output()?
+        };
         if let Some(log) = log {
             append_log(log, &output.stdout);
             if !output.stderr.is_empty() {
