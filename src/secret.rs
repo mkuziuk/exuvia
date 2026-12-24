@@ -99,7 +99,7 @@ fn lookup(cfg: &Config, service: &str, name: &str) -> Result<Zeroizing<Vec<u8>>>
             .args(["find-generic-password", "-w", "-s", service, "-a", name])
             .stdin(Stdio::null())
             .stderr(Stdio::null()),
-        read_value,
+        |out| read_value(out),
     )?;
     // Even well-formed bytes from a failed lookup must not reach a guest.
     if !status.success() {

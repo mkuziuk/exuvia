@@ -1,11 +1,15 @@
 //! Drain SSH pipes concurrently: a child can fill either output pipe before
 //! it reads stdin. Keep the whole process group cancellable until EOF.
 use crate::{Error, Result, check_interrupted};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::process::{Pid, Signal, kill_process_group};
 use std::cell::Cell;
-use std::io::{IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
-use std::process::{Child, ChildStdout, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -56,7 +60,7 @@ pub(crate) fn exchange(
 ) -> Result<Output> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut stdout = Vec::new();
-    let (status, stderr) = execute(command, Mode::Redirected(input), timeout, |mut out| {
+    let (status, stderr) = execute(command, Mode::Redirected(input), timeout, |out| {
         out.read_to_end(&mut stdout)?;
         Ok(())
     })?;
@@ -84,7 +88,7 @@ pub(crate) fn foreground(command: &mut Command) -> Result<ExitStatus> {
 // Keychain output needs a bounded reader that owns the only credential buffer.
 pub(crate) fn read_stdout<T: Send>(
     command: &mut Command,
-    read: impl FnOnce(ChildStdout) -> Result<T> + Send,
+    read: impl FnOnce(&mut dyn Read) -> Result<T> + Send,
 ) -> Result<(ExitStatus, T)> {
     let mut value = None;
     command.stdout(Stdio::piped());
@@ -95,11 +99,64 @@ pub(crate) fn read_stdout<T: Send>(
     Ok((status, value.expect("piped stdout was read")))
 }
 
+// A detached descendant may keep any of the three pipes open after the
+// process group dies. Stop each pump independently of the remote end.
+struct Pipe<'a, T> {
+    inner: T,
+    cancelled: &'a AtomicBool,
+}
+
+impl<'a, T: AsFd> Pipe<'a, T> {
+    fn new(inner: T, cancelled: &'a AtomicBool) -> io::Result<Self> {
+        fcntl_setfl(&inner, fcntl_getfl(&inner)? | OFlags::NONBLOCK)?;
+        Ok(Self { inner, cancelled })
+    }
+
+    fn transfer(
+        &mut self,
+        events: PollFlags,
+        mut operation: impl FnMut(&mut T) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        let pause = Timespec {
+            tv_sec: 0,
+            tv_nsec: 50_000_000,
+        };
+        while !self.cancelled.load(Ordering::Relaxed) {
+            match operation(&mut self.inner) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let mut fds = [PollFd::new(&self.inner, events)];
+                    match poll(&mut fds, Some(&pause)) {
+                        Ok(_) | Err(rustix::io::Errno::INTR) => (),
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                other => return other,
+            }
+        }
+        Err(io::Error::other("child stream cancelled"))
+    }
+}
+
+impl<T: AsFd + Read> Read for Pipe<'_, T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.transfer(PollFlags::IN, |pipe| pipe.read(buf))
+    }
+}
+
+impl<T: AsFd + Write> Write for Pipe<'_, T> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.transfer(PollFlags::OUT, |pipe| pipe.write(buf))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 fn execute(
     command: &mut Command,
     mode: Mode<'_>,
     timeout: Option<Duration>,
-    read: impl FnOnce(ChildStdout) -> Result<()> + Send,
+    read: impl FnOnce(&mut dyn Read) -> Result<()> + Send,
 ) -> Result<(ExitStatus, Vec<u8>)> {
     check_interrupted()?;
     let timeout = match DEADLINE.get() {
@@ -125,6 +182,7 @@ fn execute(
     }
     let start = Instant::now();
     let mut stderr = Vec::new();
+    let cancelled = AtomicBool::new(false);
     let status = thread::scope(|scope| {
         // This guard drops before joining the threads, including when a
         // thread could not be created and the child is waiting on a pipe.
@@ -132,17 +190,20 @@ fn execute(
             child: command.spawn()?,
             owns_group,
             reaped: false,
+            cancelled: &cancelled,
         };
         let (done, completion) = mpsc::channel();
         let mut pending = 0;
         if let Some(out) = guard.child.stdout.take() {
+            let mut out = Pipe::new(out, &cancelled)?;
             let tx = done.clone();
             thread::Builder::new().spawn_scoped(scope, move || {
-                let _ = tx.send(read(out));
+                let _ = tx.send(read(&mut out));
             })?;
             pending += 1;
         }
-        if let Some(mut err) = guard.child.stderr.take() {
+        if let Some(err) = guard.child.stderr.take() {
+            let mut err = Pipe::new(err, &cancelled)?;
             let buffer = &mut stderr;
             let tx = done.clone();
             thread::Builder::new().spawn_scoped(scope, move || {
@@ -151,7 +212,7 @@ fn execute(
             pending += 1;
         }
         if let Some(bytes) = input {
-            let mut pipe = guard.child.stdin.take().expect("piped stdin");
+            let mut pipe = Pipe::new(guard.child.stdin.take().expect("piped stdin"), &cancelled)?;
             let tx = done.clone();
             thread::Builder::new().spawn_scoped(scope, move || {
                 let _ = tx.send(pipe.write_all(bytes).map_err(Error::from));
@@ -164,14 +225,16 @@ fn execute(
     Ok((status, stderr))
 }
 
-struct ChildGuard {
+struct ChildGuard<'a> {
     child: Child,
     owns_group: bool,
     reaped: bool,
+    cancelled: &'a AtomicBool,
 }
 
-impl Drop for ChildGuard {
+impl Drop for ChildGuard<'_> {
     fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
         if !self.reaped {
             if self.owns_group {
                 // process_group(0) made this child the leader. Terminate proxy
@@ -185,7 +248,7 @@ impl Drop for ChildGuard {
     }
 }
 
-impl ChildGuard {
+impl ChildGuard<'_> {
     fn wait(
         &mut self,
         completion: &Receiver<Result<()>>,
@@ -286,6 +349,34 @@ mod tests {
     }
 
     #[test]
+    fn a_detached_descendant_cannot_hold_any_pipe_past_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("detached");
+        // The helper inherits both output streams and a large, unread stdin.
+        // Leave the process group, then hold all three until the test ends.
+        let helper = r#"
+import os, sys, time
+if os.fork() == 0:
+    os.setsid()
+    open(sys.argv[1], 'w').close()
+    for _ in range(500):
+        if not os.path.exists(sys.argv[1]):
+            break
+        time.sleep(0.01)
+"#;
+        let start = Instant::now();
+        let error = exchange(
+            Command::new("python3").args(["-c", helper]).arg(&ready),
+            Some(&vec![0; 1_048_576]),
+            Some(Duration::from_secs(1)),
+        )
+        .unwrap_err();
+        assert!(ready.is_file());
+        assert_eq!(error.code, 124);
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
     fn an_expired_deadline_does_not_launch_a_command() {
         let err = exchange(
             &mut Command::new("/no-such-exuvia-command"),
@@ -301,7 +392,7 @@ mod tests {
         let start = Instant::now();
         let err = read_stdout(
             Command::new("/bin/sh").args(["-c", "printf x; sleep 15"]),
-            |mut out| {
+            |out| {
                 let mut first = [0];
                 out.read_exact(&mut first)?;
                 Err::<(), _>(Error::blocked("rejected value"))
@@ -316,7 +407,7 @@ mod tests {
     fn bounded_and_file_readers_keep_the_real_exit_status() {
         let (code, first) = read_stdout(
             Command::new("/bin/sh").args(["-c", "printf x; exit 23"]),
-            |mut out| {
+            |out| {
                 let mut bytes = [0];
                 out.read_exact(&mut bytes)?;
                 Ok(bytes)
