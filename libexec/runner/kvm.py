@@ -491,13 +491,14 @@ class Runner:
                 if request.get('keep'):
                     s['status'] = 'kept'
                     self.save(s)
-                    self.release('run:' + s['run_id'])
                     self.execute(['systemctl', '--user', 'stop', 'maclab-awake.service'])
+                    self.release('run:' + s['run_id'])
                     return s
                 args = ['undefine', s['uuid'], '--nvram']
                 if s['platform'] == 'windows':
                     args.append('--tpm')
                 self.virsh(*args)
+            check(not request.get('keep'), 'cannot retain a missing domain')
             check(s['uuid'] not in self.inventory() and s['vm_name'] not in self.domain_names(),
                   'domain remains registered or its name was reused')
             self.qemu_absent(s)
@@ -515,8 +516,11 @@ class Runner:
             self.release('run:' + s['run_id'])
             return s
         except Exception:
-            s['status'] = 'cleanup_failed'
-            self.save(s)
+            # Never overwrite a durable terminal decision if releasing
+            # the slot fails. A retry must respect the retained clone.
+            if s['status'] not in ('kept', 'deleted'):
+                s['status'] = 'cleanup_failed'
+                self.save(s)
             raise
 
     def reap(self):
@@ -525,10 +529,23 @@ class Runner:
             return {'reaped': []}
         owner = self.read(path)['owner']
         if owner.startswith('run:'):
-            s = self.read(self.record_path(owner[4:]))
+            run_id = owner[4:]
+            s = self.read(self.record_path(run_id))
             if self.now() >= s['expires_at']:
-                self.down({'run_id': s['run_id'], 'owner': s['owner']})
-                return {'reaped': [s['run_id']]}
+                request = {'run_id': run_id, 'owner': s['owner']}
+                if s['status'] == 'kept':
+                    # The worker may have died after saving retention but
+                    # before releasing its slot. Only finish that release.
+                    s = self.record(request)
+                    check(s['uuid'] in self.inventory(), 'retained domain missing')
+                    self.assert_domain(s)
+                    check(self.virsh('domstate', s['uuid']) == 'shut off', 'retained domain not stopped')
+                    self.qemu_absent(s)
+                    self.execute(['systemctl', '--user', 'stop', 'maclab-awake.service'])
+                    self.release(owner)
+                else:
+                    self.down(request)
+                return {'reaped': [run_id]}
         return {'reaped': []}
 
     def handle(self, request):

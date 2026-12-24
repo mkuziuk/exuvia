@@ -295,6 +295,50 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.runner.down(self.request)['status'], 'deleted')
         self.assertEqual(self.runner.read(self.runner.root / 'active.json')['owner'], 'run:later')
 
+    def test_reap_rechecks_retained_guest_without_deleting_it(self):
+        s = self.start(lease_seconds=60)
+        with patch.object(self.runner, 'release', side_effect=SystemExit):
+            with self.assertRaises(SystemExit):
+                self.runner.down({**self.request, 'keep': True})
+        worker = fake_worker(self.root, self.hypervisor, lambda: self.clock)
+        self.assertEqual(worker.record(self.request)['status'], 'kept')
+        self.assertEqual(worker.reap(), {'reaped': []})
+        self.clock += 61
+        domain = self.hypervisor.domains[s['uuid']]
+        domain['state'] = 'running'
+        with self.assertRaises(kvm.Blocked):
+            worker.reap()
+        self.assertEqual(domain['state'], 'running')
+        domain['state'] = 'shut off'
+        with patch.object(worker, 'qemu_absent', side_effect=kvm.Blocked('still running')):
+            with self.assertRaises(kvm.Blocked):
+                worker.reap()
+        self.assertTrue((worker.root / 'active.json').exists())
+        self.assertEqual(worker.reap(), {'reaped': [s['run_id']]})
+        self.assertFalse((worker.root / 'active.json').exists())
+        self.assertEqual(worker.record(self.request)['status'], 'kept')
+        self.assertIn(s['uuid'], self.hypervisor.domains)
+        self.assertEqual((Path(s['vm_dir']) / 'disk.qcow2').read_bytes(), b'owned overlay')
+        self.assertEqual(worker.down(self.request)['status'], 'deleted')
+
+    def test_missing_domain_cannot_silently_turn_keep_into_delete(self):
+        s = self.start()
+        del self.hypervisor.domains[s['uuid']]
+        with self.assertRaisesRegex(kvm.Blocked, 'cannot retain'):
+            self.runner.down({**self.request, 'keep': True})
+        self.assertTrue((Path(s['vm_dir']) / 'disk.qcow2').exists())
+        self.assertEqual(self.runner.down(self.request)['status'], 'deleted')
+
+    def test_failed_release_does_not_revoke_retention(self):
+        s = self.start(lease_seconds=60)
+        with patch.object(self.runner, 'release', side_effect=OSError('busy')):
+            with self.assertRaises(OSError):
+                self.runner.down({**self.request, 'keep': True})
+        self.clock += 61
+        self.assertEqual(self.runner.reap(), {'reaped': [s['run_id']]})
+        self.assertEqual(self.runner.record(self.request)['status'], 'kept')
+        self.assertIn(s['uuid'], self.hypervisor.domains)
+
     def test_deleted_record_rechecks_reused_domain_name(self):
         s = self.start()
         xml = self.hypervisor.domains[s['uuid']]['xml']
