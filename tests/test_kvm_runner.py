@@ -203,6 +203,50 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.hypervisor.domains[s['uuid']]['xml'], old_xml)
         self.assertEqual(self.hypervisor.domains[s['uuid']]['state'], 'shut off')
 
+    def interrupt_claim(self):
+        claim = self.runner.claim
+
+        def stop_after_claim(owner):
+            claim(owner)
+            raise SystemExit
+
+        with patch.object(self.runner, 'claim', side_effect=stop_after_claim):
+            with self.assertRaises(SystemExit):
+                self.start(lease_seconds=60)
+        self.assertFalse(any(call[0] == 'qemu-img' for call in self.hypervisor.calls))
+        return fake_worker(self.root, self.hypervisor, lambda: self.clock)
+
+    def test_interrupted_claim_preserves_owner_and_expires_after_restart(self):
+        worker = self.interrupt_claim()
+        with self.assertRaisesRegex(kvm.Blocked, 'ownership mismatch'):
+            worker.down({**self.request, 'owner': str(uuid.uuid4())})
+        with self.assertRaisesRegex(kvm.Blocked, 'active run'):
+            worker.up({**self.request, 'run_id': 'other'})
+        self.assertFalse(worker.record_path('other').parent.exists())
+        self.assertEqual(worker.reap(), {'reaped': []})
+        self.clock += 61
+        with patch.object(worker, 'qemu_absent', side_effect=kvm.Blocked('still running')):
+            with self.assertRaises(kvm.Blocked):
+                worker.reap()
+        self.assertEqual(worker.reap(), {'reaped': [self.request['run_id']]})
+        self.assertEqual(worker.down(self.request)['status'], 'deleted')
+        self.assertEqual(self.start(run_id='other')['status'], 'starting')
+
+    def test_interrupted_claim_does_not_authorize_replacement_assets(self):
+        worker = self.interrupt_claim()
+        disk = Path(worker.record(self.request)['vm_dir'])
+        disk.rename(self.root / 'original')
+        disk.mkdir()
+        (disk / 'foreign').write_text('must remain')
+        with self.assertRaisesRegex(kvm.Blocked, 'directory ownership'):
+            worker.down(self.request)
+        self.assertEqual((disk / 'foreign').read_text(), 'must remain')
+        self.assertTrue((worker.root / 'active.json').exists())
+        disk.rename(self.root / 'foreign')
+        (self.root / 'original').rename(disk)
+        self.assertEqual(worker.down(self.request)['status'], 'deleted')
+        self.assertFalse((worker.root / 'active.json').exists())
+
     def test_reap_releases_only_the_deleted_runs_residual_slot(self):
         s = self.start()
         with patch.object(self.runner, 'release', side_effect=SystemExit):

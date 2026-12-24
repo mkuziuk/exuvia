@@ -111,13 +111,17 @@ class Runner:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, path)
-            fd = os.open(path.parent, os.O_RDONLY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+            self.sync_directory(path.parent)
         finally:
             temporary.unlink(missing_ok=True)
+
+    @staticmethod
+    def sync_directory(directory):
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
     def read(self, path):
         try:
@@ -164,16 +168,27 @@ class Runner:
         check(s['vm_name'] == expected, 'recorded VM identity mismatch')
         check(str(uuid.UUID(s['uuid'])) == s['uuid'], 'invalid recorded domain UUID')
         check(s['vm_dir'] == str(self.root / 'vms' / s['run_id']), 'recorded VM path mismatch')
-        self.safe(s['vm_dir'])
+        vm_dir = self.safe(s['vm_dir'])
+        if 'vm_directory' in s and vm_dir.exists():
+            check(vm_dir.is_dir() and s['vm_directory'] == self.directory_id(vm_dir),
+                  'VM directory ownership mismatch')
         return s
+
+    @staticmethod
+    def directory_id(path):
+        metadata = path.stat()
+        return [metadata.st_dev, metadata.st_ino]
 
     def save(self, s):
         self.write(self.record_path(s['run_id']), s)
 
-    def claim(self, owner):
+    def available_slot(self):
         active = self.safe(self.root / 'active.json')
         check(not active.exists(), 'worker already has an active run or template operation')
-        self.write(active, {'owner': owner})
+        return active
+
+    def claim(self, owner):
+        self.write(self.available_slot(), {'owner': owner})
 
     def release(self, owner):
         path = self.root / 'active.json'
@@ -314,16 +329,25 @@ class Runner:
         name = ('maclab2-run-linux-' if platform == 'linux' else 'maclab-run-windows-') + run_id
         vm_dir = self.safe(self.root / 'vms' / run_id)
         check(not vm_dir.exists() and name not in self.domain_names(), 'VM destination already exists')
-        self.claim('run:' + run_id)
+        self.available_slot()
         s = {'run_id': run_id, 'platform': platform, 'owner': owner, 'uuid': str(uuid.uuid4()),
-             'vm_name': name, 'vm_dir': str(vm_dir), 'status': 'creating', 'created_at': self.now(),
+             'vm_name': name, 'vm_dir': str(vm_dir), 'vm_directory': None,
+             'status': 'creating', 'created_at': self.now(),
              'lease_seconds': lease_seconds, 'expires_at': self.now() + lease_seconds, 'max_expires_at': self.now() + MAX_RUN_SECONDS,
              'mac': '52:54:00:' + ':'.join(f'{x:02x}' for x in os.urandom(3)),
              'template_sha256': request['template_sha256'], 'memory_mib': 4096 if platform == 'windows' else 3072}
+        # Under control.lock, reserve both names and persist the owner, expiry
+        # and empty directory identity before active.json can refer to them.
+        # A partial reservation never grants authority over a foreign disk.
+        record.parent.mkdir(mode=0o700)
+        self.save(s)
+        self.sync_directory(record.parent.parent)
+        vm_dir.mkdir(mode=0o711)
+        s['vm_directory'] = self.directory_id(vm_dir)
+        self.save(s)
+        self.sync_directory(vm_dir.parent)
+        self.claim('run:' + run_id)
         try:
-            record.parent.mkdir(mode=0o700)
-            self.save(s)
-            vm_dir.mkdir(mode=0o711)
             os.chmod(vm_dir, 0o711)
             self.execute(['qemu-img', 'create', '-f', 'qcow2', '-F', 'qcow2', '-b',
                           str(directory / 'disk.qcow2'), str(vm_dir / 'disk.qcow2')])
@@ -341,8 +365,7 @@ class Runner:
             # Retain the reservation on every uncertain failure. The reaper and
             # client can clean it using the same durable owner and domain proof.
             s['status'] = 'cleanup_failed'
-            if record.parent.exists():
-                self.save(s)
+            self.save(s)
             raise
 
     def state(self, request, renew=True):
@@ -455,6 +478,8 @@ class Runner:
             self.qemu_absent(s)
             path = self.safe(s['vm_dir'])
             if path.exists():
+                if 'vm_directory' in s:
+                    check(s['vm_directory'] == self.directory_id(path), 'VM directory changed during cleanup')
                 check(not any(p.is_symlink() for p in path.rglob('*')), 'symlink in VM assets')
                 shutil.rmtree(path)
             check(not path.exists() and s['uuid'] not in self.inventory(), 'VM deletion unproven')
