@@ -122,6 +122,38 @@ for stage signal code in install TERM 143 launch INT 130 launch HUP 129; do
   [[ ! -e "$state/active/linux" ]]
 done
 
+# Read the startup confirmation, then disconnect before the launch reply.
+# Hold the mock installer until the reader has actually closed the pipe.
+id=$(new_run_for linux launch-disconnected)
+cat > "$temp/paused-install" <<'MOCK'
+#!/bin/zsh
+set -eu
+if [[ "$*" == *'install-artifact.sh '* ]]; then
+  for attempt in {1..250}; do
+    [[ -e "$MOCK_MACLAB_ROOT/disconnected" ]] && break
+    /bin/sleep 0.02
+  done
+  [[ -e "$MOCK_MACLAB_ROOT/disconnected" ]] || exit 1
+fi
+exec "$MACLAB_HOME/tests/mocks/ssh-linux" "$@"
+MOCK
+chmod +x "$temp/paused-install"
+MACLAB_SSH_BIN="$temp/paused-install" python3 - "$MACLAB_HOME/bin/exuvia" "$id" "$temp/all.deb" <<'PY'
+import os, subprocess, sys
+from pathlib import Path
+
+with subprocess.Popen([sys.argv[1], "start", "--run-id", sys.argv[2], "--artifact", sys.argv[3]],
+                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+    for key in [b"RUN_ID", b"VM_NAME", b"IP", b"RESULT_DIR"]:
+        assert proc.stdout.readline().startswith(key + b"=")
+    proc.stdout.close()
+    Path(os.environ["MOCK_MACLAB_ROOT"], "disconnected").touch()
+    assert proc.wait(timeout=15) == 2 and b"panicked" not in proc.stderr.read()
+PY
+jq -e '.status == "deleted" and .app_launched and .blocked_reason' "$(state_path "$id")" >/dev/null
+[[ ! -e "$state/active/linux" ]]
+expect_exit 2 exuvia report --run-id "$id" --status PASS --summary Interrupted
+
 # A failed deletion must never leave a successful report or release ownership.
 id=$(new_run_for linux retry-delete)
 exuvia start --run-id "$id" --artifact "$temp/all.deb" >/dev/null

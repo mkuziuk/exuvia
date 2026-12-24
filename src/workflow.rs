@@ -48,6 +48,7 @@ pub fn start(run: &Run, artifact: &Path, app_name: &str) -> Result<()> {
         "The controller lost contact with the caller during application setup.",
         Outcome::Blocked,
     );
+    let _ = run.update(json!({"blocked_reason":"Application setup was interrupted."}));
     if let Err(cleanup) = lifecycle::down(run, false) {
         failure.message = format!("{failure}. Cleanup failed: {cleanup}");
     }
