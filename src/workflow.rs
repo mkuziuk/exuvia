@@ -36,19 +36,22 @@ pub fn start(run: &Run, artifact: &Path, app_name: &str) -> Result<()> {
     // inspection. A signal ends this controller's work, so tear down the
     // acquired guest even when a subprocess returned its own error first.
     let launch = install_and_launch(run, artifact, app_name);
-    if let Err(mut interrupted) = check_interrupted() {
-        let _ = run.event(
-            "Start interrupted",
-            "Interrupted during application setup.",
-            Outcome::Blocked,
-        );
-        if let Err(cleanup) = lifecycle::down(run, false) {
-            interrupted.message = format!("interrupted. Cleanup failed: {cleanup}");
-        }
-        return Err(interrupted);
+    let mut failure = match check_interrupted() {
+        Err(interrupted) => interrupted,
+        Ok(()) => match writeln!(io::stdout(), "APP={}", launch?) {
+            Ok(()) => return Ok(()),
+            Err(error) => error.into(),
+        },
+    };
+    let _ = run.event(
+        "Start interrupted",
+        "The controller lost contact with the caller during application setup.",
+        Outcome::Blocked,
+    );
+    if let Err(cleanup) = lifecycle::down(run, false) {
+        failure.message = format!("{failure}. Cleanup failed: {cleanup}");
     }
-    println!("APP={}", launch?);
-    Ok(())
+    Err(failure)
 }
 
 fn install_and_launch(run: &Run, artifact: &Path, app_name: &str) -> Result<String> {

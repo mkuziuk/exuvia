@@ -288,7 +288,7 @@ pub fn remote(run: &Run, args: &[&str]) -> Result<String> {
 }
 
 pub fn wait(run: &Run) -> Result<()> {
-    let timeout = Duration::from_secs(run.config.ssh_timeout);
+    let timeout = Duration::from_secs(run.config.ssh_timeout()?);
     let start = Instant::now();
     let diagnostic = run.result.join("ssh-last-error.txt");
     while start.elapsed() < timeout {
@@ -322,7 +322,7 @@ pub fn wait(run: &Run) -> Result<()> {
     }
     Err(Error::blocked(format!(
         "SSH did not become ready within {} seconds (see ssh-last-error.txt)",
-        run.config.ssh_timeout
+        timeout.as_secs()
     )))
 }
 

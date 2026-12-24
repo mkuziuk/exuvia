@@ -143,6 +143,24 @@ state_path() {
   print -r -- "$state/runs/$1/state.json"
 }
 
+# Minimal PE32+ header for a controller check. The mock installer never
+# executes the file. The optional third argument models a renamed DLL.
+mock_pe() {
+  python3 - "$@" <<'PY'
+import struct, sys
+from pathlib import Path
+
+header = bytearray(90)
+header[:2] = b"MZ"
+struct.pack_into("<I", header, 60, 64)
+machine = {"arm64": 0xaa64, "x64": 0x8664}[sys.argv[2]]
+struct.pack_into("<4sH", header, 64, b"PE\0\0", machine)
+flags = 0x2002 if sys.argv[3:] == ["dll"] else 0x0002
+struct.pack_into("<HH", header, 86, flags, 0x20b)
+Path(sys.argv[1]).write_bytes(header)
+PY
+}
+
 result_for() {
   /usr/bin/jq -r .result_dir "$(state_path "$1")"
 }

@@ -22,11 +22,6 @@ pub struct Config {
     pub security: String,
     pub peekaboo: String,
     pub bridge: String,
-    pub vm_timeout: u64,
-    pub ssh_timeout: u64,
-    pub session_timeout: u64,
-    pub bridge_timeout: u64,
-    pub ui_timeout: u64,
 }
 
 pub fn env_or(name: &str, fallback: &str) -> String {
@@ -99,6 +94,28 @@ pub fn state_dir(home: &Path) -> Result<PathBuf> {
 }
 
 impl Config {
+    // Resolve only the deadlines an operation needs. A bad UI or readiness
+    // setting must never prevent status, recovery or a different adapter.
+    pub fn vm_timeout(&self) -> Result<u64> {
+        timeout("MACLAB_VM_TIMEOUT_SECONDS", 300)
+    }
+
+    pub fn ssh_timeout(&self) -> Result<u64> {
+        timeout("MACLAB_SSH_TIMEOUT_SECONDS", 300)
+    }
+
+    pub fn session_timeout(&self) -> Result<u64> {
+        timeout("MACLAB_SESSION_TIMEOUT_SECONDS", 180)
+    }
+
+    pub fn bridge_timeout(&self) -> Result<u64> {
+        timeout("MACLAB_BRIDGE_TIMEOUT_SECONDS", 60)
+    }
+
+    pub fn ui_timeout(&self) -> Result<u64> {
+        timeout("MACLAB_UI_TIMEOUT_SECONDS", 15)
+    }
+
     pub fn ssh_public_key(&self) -> PathBuf {
         let mut path = self.ssh_key.as_os_str().to_os_string();
         path.push(".pub");
@@ -142,11 +159,6 @@ impl Config {
                 "MACLAB_REMOTE_BRIDGE",
                 &format!("/Users/{ssh_user}/Library/Application Support/Peekaboo/bridge.sock"),
             ),
-            vm_timeout: timeout("MACLAB_VM_TIMEOUT_SECONDS", 300)?,
-            ssh_timeout: timeout("MACLAB_SSH_TIMEOUT_SECONDS", 300)?,
-            session_timeout: timeout("MACLAB_SESSION_TIMEOUT_SECONDS", 180)?,
-            bridge_timeout: timeout("MACLAB_BRIDGE_TIMEOUT_SECONDS", 60)?,
-            ui_timeout: timeout("MACLAB_UI_TIMEOUT_SECONDS", 15)?,
             ssh_user,
             home,
         })

@@ -153,7 +153,7 @@ impl Fusion<'_> {
     }
 
     fn stop(&self, run: &Run, vmx: &Path, log: &Path) -> Result<()> {
-        let limit = Duration::from_secs(run.config.vm_timeout.clamp(1, 30));
+        let limit = Duration::from_secs(run.config.vm_timeout().unwrap_or(30).min(30));
         if run.state()?["ip"].as_str().is_some_and(|ip| !ip.is_empty()) && self.has_process(vmx)? {
             let _ = transport::output(
                 run,

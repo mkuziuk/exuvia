@@ -238,7 +238,7 @@ pub fn up(run: &Run) -> Result<()> {
             Some(&run.result.join("fusion.start.log")),
         )
         .map_err(|_| Error::blocked("Fusion could not start the Windows clone"))?;
-    let ip = fusion.address(&vmx, &template.vmx, started, cfg.vm_timeout)?;
+    let ip = fusion.address(&vmx, &template.vmx, started, cfg.vm_timeout()?)?;
     run.update(json!({"ip":ip}))?;
     transport::wait(run)
         .map_err(|_| Error::blocked("key-only Windows OpenSSH did not become ready"))?;

@@ -1,9 +1,9 @@
 //! Reject an incompatible application before acquiring a VM. The guest
 //! installer still validates the transferred package before running it.
 
-use crate::{Backend, Error, Platform, Result, Run, tart::LinuxPackage, windows};
+use crate::{Error, Platform, Result, Run, tart::LinuxPackage, windows};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -23,9 +23,7 @@ pub fn check_start_artifact(run: &Run, artifact: &Path, app_name: &str) -> Resul
         }
         _ if !kind.is_file() => return Err(Error::blocked("expected a regular artifact")),
         Platform::Windows => {
-            if windows::artifact_type(artifact, app_name)? == "exe" {
-                check_pe(File::open(artifact)?, target.backend == Backend::Kvm)?;
-            }
+            windows::check_artifact(artifact, app_name, target.backend)?;
         }
         Platform::Linux => {
             let package = LinuxPackage::from_path(artifact)?;
@@ -90,41 +88,9 @@ fn appimage_architecture(mut file: impl Read, translated: bool) -> Result<&'stat
     }
 }
 
-fn check_pe(mut file: impl Read + Seek, x64_only: bool) -> Result<()> {
-    let mut dos = [0; 64];
-    file.read_exact(&mut dos)
-        .map_err(|_| Error::blocked("incomplete portable EXE header"))?;
-    let offset = u32::from_le_bytes(dos[60..].try_into().unwrap());
-    if &dos[..2] != b"MZ" || offset < 64 {
-        return Err(Error::blocked("invalid portable EXE header"));
-    }
-    file.seek(SeekFrom::Start(offset.into()))?;
-    // Signature, COFF header and the PE32+ optional-header magic.
-    let mut pe = [0; 26];
-    file.read_exact(&mut pe)
-        .map_err(|_| Error::blocked("incomplete PE header"))?;
-    let machine = u16::from_le_bytes([pe[4], pe[5]]);
-    let characteristics = u16::from_le_bytes([pe[22], pe[23]]);
-    // A renamed DLL can also be PE32+ for the right CPU. Require the COFF
-    // executable-image bit and reject the DLL bit.
-    const EXECUTABLE: u16 = 0x0002;
-    const DLL: u16 = 0x2000;
-    if &pe[..4] != b"PE\0\0"
-        || characteristics & (EXECUTABLE | DLL) != EXECUTABLE
-        || pe[24..] != [0x0b, 0x02]
-        || !(machine == 0x8664 || (machine == 0xaa64 && !x64_only))
-    {
-        return Err(Error::blocked(
-            "expected a compatible portable ARM64 or x64 PE",
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
 
     #[test]
     fn appimage_architecture_and_signature_are_checked_independently() {
@@ -144,24 +110,5 @@ mod tests {
         header[18] = 62;
         header[4] = 1;
         assert!(appimage_architecture(&header[..], true).is_err());
-    }
-
-    #[test]
-    fn portable_exe_checks_the_machine_and_optional_header() {
-        let mut exe = [0; 90];
-        exe[..2].copy_from_slice(b"MZ");
-        exe[60] = 64;
-        exe[64..70].copy_from_slice(b"PE\0\0\x64\xaa");
-        exe[86] = 2;
-        exe[88..].copy_from_slice(&[0x0b, 0x02]);
-        check_pe(Cursor::new(exe), false).unwrap();
-        assert!(check_pe(Cursor::new(exe), true).is_err());
-        exe[69] = 0x86;
-        check_pe(Cursor::new(exe), true).unwrap();
-        exe[87] = 0x20;
-        assert!(check_pe(Cursor::new(exe), false).is_err());
-        exe[87] = 0;
-        exe[89] = 1;
-        assert!(check_pe(Cursor::new(exe), false).is_err());
     }
 }

@@ -71,7 +71,7 @@ fn main() -> ExitCode {
                 } else {
                     ""
                 };
-                eprintln!("{prefix}{e}");
+                let _ = writeln!(io::stderr(), "{prefix}{e}");
             }
             ExitCode::from(u8::try_from(e.code).unwrap_or(1))
         }

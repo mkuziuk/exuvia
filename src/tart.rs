@@ -146,16 +146,17 @@ pub fn up(run: &Run) -> Result<()> {
         &clone_log,
     );
 
+    let vm_timeout = cfg.vm_timeout()?;
     let no_address = || {
         Error::blocked(format!(
             "VM did not receive an IP within {} seconds",
-            cfg.vm_timeout
+            vm_timeout
         ))
     };
     let address = transport::exchange(
-        Command::new(&binary).args(["ip", &id.vm, "--wait", &cfg.vm_timeout.to_string()]),
+        Command::new(&binary).args(["ip", &id.vm, "--wait", &vm_timeout.to_string()]),
         None,
-        Some(Duration::from_secs(cfg.vm_timeout)),
+        Some(Duration::from_secs(vm_timeout)),
     )
     .map_err(|e| if e.code == 124 { no_address() } else { e })?;
     if let Some(mut log) = diagnostic_log(&stderr) {
@@ -292,13 +293,14 @@ fn poll(seconds: u64, mut attempt: impl FnMut(&Deadline) -> Result<bool>) -> Res
 
 fn macos_ready(run: &Run) -> Result<()> {
     let cfg = &run.config;
+    let bridge_timeout = cfg.bridge_timeout()?;
     let socket = format!("PEEKABOO_BRIDGE_SOCKET={}", cfg.bridge);
     for (gate, reason) in [
         ("bridge", "Peekaboo did not select the app-owned Bridge"),
         ("permissions", "Peekaboo permissions were not all available"),
     ] {
         let path = run.result.join(format!("peekaboo-{gate}-ready.json"));
-        if !poll(cfg.bridge_timeout, |deadline| {
+        if !poll(bridge_timeout, |deadline| {
             let (code, response) = deadline.probe(
                 run,
                 &[
@@ -328,12 +330,12 @@ fn macos_ready(run: &Run) -> Result<()> {
         })? {
             return Err(Error::blocked(format!(
                 "{reason} within {} seconds",
-                cfg.bridge_timeout
+                bridge_timeout
             )));
         }
     }
 
-    let output = Deadline::new(cfg.bridge_timeout).output(
+    let output = Deadline::new(bridge_timeout).output(
         run,
         &["/bin/sh", "-c", "/usr/bin/uname -m && /usr/bin/sw_vers"],
     )?;

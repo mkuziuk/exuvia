@@ -5,7 +5,7 @@ use crate::{
     lifecycle, now, read_json, safe_name, safe_relative, signals, tart, transport, video, windows,
 };
 use serde_json::{Value, json};
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use zeroize::Zeroizing;
@@ -278,9 +278,9 @@ impl<'a> Field<'a> {
     }
 }
 
-fn clear(run: &Run, field: &Field<'_>) -> Result<()> {
+fn clear(run: &Run, attempt: impl FnOnce() -> Result<()>) -> Result<()> {
     // Never propagate SSH stdout or stderr from a secure field operation.
-    if signals::cleanup(|| field.send(run, None)).is_err() {
+    if signals::cleanup(attempt).is_err() {
         let reason = "the verified secure field could not be cleared";
         // Disk or timeline errors must never strand a VM containing a value.
         let _ = run.update(json!({"secret_cleanup":"unsafe", "secret_failure":reason}));
@@ -295,13 +295,10 @@ fn clear(run: &Run, field: &Field<'_>) -> Result<()> {
     run.update(json!({"secret_field_cleared_at":now(), "secret_cleanup":"safe"}))
 }
 
-pub fn action(
-    run: &Run,
-    app: &str,
-    snapshot: &str,
-    element_id: &str,
-    name: Option<&str>,
-) -> Result<()> {
+fn read_snapshot(run: &Run, app: &str, snapshot: &str, element_id: &str) -> Result<Value> {
+    if !run.has_results() {
+        return Err(invalid_field());
+    }
     if app.is_empty() || app.contains(['\n', '\r']) || element_id.is_empty() {
         return Err(Error::usage(
             "expected a single-line app and a secure field ID",
@@ -319,18 +316,34 @@ pub fn action(
     if !path.is_file() {
         return Err(Error::usage("secret snapshot does not exist"));
     }
-    let snapshot = read_json(&path).map_err(|_| invalid_field())?;
+    read_json(&path).map_err(|_| invalid_field())
+}
+
+pub fn action(
+    run: &Run,
+    app: &str,
+    snapshot: &str,
+    element_id: &str,
+    name: Option<&str>,
+) -> Result<()> {
     let state = run.state()?;
-    let field = Field::select(run.platform, &state, &snapshot, app, element_id)?;
+    let snapshot = read_snapshot(run, app, snapshot, element_id);
     let Some(name) = name else {
-        clear(run, &field)?;
-        return run.event(
+        // A stale target is just as uncertain as a failed clear request.
+        // Never type into a different window in an attempt to recover.
+        clear(run, || {
+            Field::select(run.platform, &state, &snapshot?, app, element_id)?.send(run, None)
+        })?;
+        run.event(
             "Secure field cleared",
             "Cleared the verified secure field without retrieving a Keychain value.",
             Outcome::Pass,
-        );
+        )?;
+        return Ok(writeln!(io::stdout(), "PASS")?);
     };
 
+    let snapshot = snapshot?;
+    let field = Field::select(run.platform, &state, &snapshot, app, element_id)?;
     validate_name(name)?;
     let service = service(state["secret_scope"].as_str().unwrap_or_default())?;
     crate::run::secret_bearing(&state)?; // Fail closed on a malformed omission policy.
@@ -368,10 +381,12 @@ pub fn action(
             "Credential entered",
             "Entered an explicitly authorized Keychain credential into a verified secure field; value omitted.",
             Outcome::Pass,
-        )
+        )?;
+        check_interrupted()?;
+        Ok(writeln!(io::stdout(), "PASS")?)
     });
     if confirmed.and_then(|_| check_interrupted()).is_err() {
-        clear(run, &field)?;
+        clear(run, || field.send(run, None))?;
         let _ = run.event(
             "Credential entry blocked",
             "Credential entry did not complete; the verified secure field was cleared before any further evidence capture.",

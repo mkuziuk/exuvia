@@ -81,7 +81,7 @@ fn diagnostics(run: &Run, fusion: &Fusion<'_>, vmx: &Path) -> Result<Value> {
 
 pub(super) fn wait_for_console(run: &Run, fusion: &Fusion<'_>, vmx: &Path) -> Result<()> {
     let start = Instant::now();
-    let budget = Duration::from_secs(run.config.session_timeout);
+    let budget = Duration::from_secs(run.config.session_timeout()?);
     let mut attempts = 0;
     while start.elapsed() < budget {
         check_interrupted()?;

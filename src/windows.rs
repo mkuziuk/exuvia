@@ -10,7 +10,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
 pub use helpers::{helper, ship_helpers};
-pub use install::{artifact_type, install};
+pub use install::{check_artifact, install};
 pub use normalize::normalize;
 pub use ui::ui;
 

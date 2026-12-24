@@ -171,7 +171,14 @@ fn teardown(run: &Run, keep: bool) -> Result<()> {
             )));
         }
     }
-    let (status, title, description, outcome) = if keep {
+    let (status, title, description, outcome) = if preflight {
+        (
+            Status::Deleted,
+            "No guest present",
+            "Startup never completed. The recorded destination is absent.",
+            Outcome::Skipped,
+        )
+    } else if keep {
         (
             Status::Kept,
             "VM retained",

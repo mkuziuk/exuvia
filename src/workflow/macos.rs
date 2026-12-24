@@ -125,7 +125,7 @@ pub(super) fn setup(run: &Run, stage: Stage) -> Result<()> {
     let allow: Reply = saved_ui(
         run,
         "consent-allow",
-        run.config.ui_timeout,
+        run.config.ui_timeout()?,
         &[
             "click",
             "--app",
@@ -235,7 +235,7 @@ fn select_window(list: &Value, title: &str, id: &str) -> Option<Window> {
 fn target_window(run: &Run, app: &str, title: &str, id: &str) -> Result<Window> {
     let bytes = super::ui(
         run,
-        run.config.ui_timeout,
+        run.config.ui_timeout()?,
         &["list", "windows", "--app", app, "--json"],
     )?;
     select_window(&serde_json::from_slice(&bytes)?, title, id).ok_or_else(|| {
@@ -283,7 +283,7 @@ pub(super) fn activate(run: &Run, app: &str, original: Option<u64>) -> Result<()
         let reply: Reply = saved_ui(
             run,
             name,
-            run.config.ui_timeout,
+            run.config.ui_timeout()?,
             &["app", "switch", "--to", app, "--verify", "--json"],
         )?;
         if reply.success {
@@ -362,7 +362,7 @@ fn verify_focus(run: &Run, app: &str, renewed: bool, mut original: Option<u64>) 
     let reply: Reply = saved_ui(
         run,
         "focus-retry",
-        run.config.ui_timeout,
+        run.config.ui_timeout()?,
         &[
             "window",
             "focus",

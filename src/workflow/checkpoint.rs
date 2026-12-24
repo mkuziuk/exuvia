@@ -132,7 +132,7 @@ impl<'a> Checkpoint<'a> {
         let mut args = vec!["see"];
         args.extend_from_slice(target);
         args.extend(["--json", "--path", &remote]);
-        let reply = saved_ui::<Snapshot>(run, name, run.config.ui_timeout, &args)?;
+        let reply = saved_ui::<Snapshot>(run, name, run.config.ui_timeout()?, &args)?;
         let data = reply
             .data
             .filter(|d| reply.success && !d.snapshot_id.is_empty() && d.image() == Some(&remote))

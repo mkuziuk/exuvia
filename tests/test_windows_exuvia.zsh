@@ -447,8 +447,14 @@ done
 
 install_id=windows-install
 new_run_for windows "$install_id" >/dev/null
-update_state "$install_id" '.ip = "192.0.2.20" | .status = "running"'
+update_state "$install_id" '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at'
 : > "$mock_root/scp-commands"
+: > "$mock_root/ssh-windows-commands"
+expect_exit 2 exuvia install --run-id "$install_id" --artifact "$exe" --app-name MaclabFixture
+mock_pe "$exe" arm64 dll
+expect_exit 2 exuvia install --run-id "$install_id" --artifact "$exe" --app-name MaclabFixture
+[[ ! -s "$mock_root/ssh-windows-commands" && ! -s "$mock_root/scp-commands" ]]
+mock_pe "$exe" arm64
 MOCK_WINDOWS_FAIL_STAGING=1 expect_exit 2 exuvia install --run-id "$install_id" --artifact "$exe" --app-name MaclabFixture
 [[ ! -s "$mock_root/scp-commands" ]]
 : > "$mock_root/ssh-windows-commands"
@@ -472,6 +478,8 @@ expect_exit 1 /usr/bin/grep -Fxq -- '-AppName' "$mock_root/windows-argv-lines"
 [[ -f "$(result_for "$install_id")/install/msiexec.log" ]]
 assert_file_contains "$mock_root/scp-commands" \
   'C:/ProgramData/maclab/runs/windows-install/install/msiexec.log'
+MOCK_WINDOWS_PE_ARCH=x64 expect_exit 2 exuvia install --run-id "$install_id" --artifact "$exe" --app-name MaclabFixture
+mock_pe "$exe" x64
 env MOCK_WINDOWS_PE_ARCH=x64 "$MACLAB_HOME/bin/exuvia" install --run-id "$install_id" \
   --artifact "$exe" --app-name MaclabFixture >/dev/null
 /usr/bin/jq -e '.artifact_architecture == "x64" and .x64_emulated_smoke == true' \
@@ -568,6 +576,25 @@ exuvia secret clear --run-id "$install_id" --app MaclabFixture \
   --snapshot evidence/login-form.json --element-id PasswordInput >/dev/null
 [[ $(/usr/bin/jq -r .secret_cleanup "$(state_path "$install_id")") == safe ]]
 
+# If the caller disappears before receiving confirmation, clear the field
+# just as for a failed or uncertain bridge response.
+: > "$mock_root/windows-secret-clear-argv"
+python3 - "$MACLAB_HOME/bin/exuvia" "$install_id" <<'PY'
+import os, subprocess, sys
+reader, writer = os.pipe()
+os.close(reader)
+try:
+    proc = subprocess.run([sys.argv[1], "secret", "type", "--run-id", sys.argv[2],
+                           "--name", "fixture.password", "--app", "MaclabFixture",
+                           "--snapshot", "evidence/login-form.json", "--element-id", "PasswordInput"],
+                          stdout=writer, stderr=subprocess.PIPE, timeout=15)
+    assert proc.returncode == 2 and b"panicked" not in proc.stderr, proc.returncode
+finally:
+    os.close(writer)
+PY
+[[ -s "$mock_root/windows-secret-clear-argv" ]]
+jq -e '.secret_cleanup == "safe"' "$(state_path "$install_id")" >/dev/null
+
 # A successful bridge response for the wrong action cannot prove entry.
 # The controller must clear the same field on that uncertain result.
 : > "$mock_root/windows-secret-clear-argv"
@@ -598,6 +625,23 @@ expect_exit 2 env MOCK_WINDOWS_SECRET_TYPE_FAIL=1 MOCK_WINDOWS_SECRET_CLEAR_FAIL
 [[ $(/usr/bin/jq -r .status "$(state_path "$unsafe_id")") == deleted ]]
 [[ $(/usr/bin/jq -r .secret_cleanup "$(state_path "$unsafe_id")") == unsafe ]]
 [[ ! -e "$(/usr/bin/jq -r .vm_dir "$(state_path "$unsafe_id")")" ]]
+
+# If the observed window changes, never send a clear to a different target.
+# Unprovable clearing still requires teardown and blocks a passing report.
+stale_id=windows-stale-secret
+new_run_for windows "$stale_id" >/dev/null
+update_state "$stale_id" '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at |
+  .windows_hwnd = "0x00123456" | .windows_window_title = "Maclab Fixture"'
+cp "$secret_result/evidence/login-form.json" "$(result_for "$stale_id")/evidence/login-form.json"
+prepare_mock_windows_vm "$stale_id"
+field=(--run-id "$stale_id" --app MaclabFixture --snapshot evidence/login-form.json --element-id PasswordInput)
+exuvia secret type --name fixture.password "${field[@]}" >/dev/null
+update_state "$stale_id" '.windows_window_title = "Changed"'
+: > "$mock_root/windows-secret-clear-argv"
+expect_exit 2 exuvia secret clear "${field[@]}"
+[[ ! -s "$mock_root/windows-secret-clear-argv" && ! -e "$state/active/windows" ]]
+jq -e '.status == "deleted" and .secret_cleanup == "unsafe"' "$(state_path "$stale_id")" >/dev/null
+expect_exit 2 exuvia finish --run-id "$stale_id" --status PASS --summary Unsafe
 
 # Non-secret collection retains the expected baseline Windows diagnostic set.
 diagnostic_id=windows-diagnostics

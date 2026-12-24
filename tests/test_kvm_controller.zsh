@@ -99,8 +99,10 @@ for platform in linux windows; do
   [[ $(grep -Fc -- "$tunnel" "$mock_root/scp-commands") == 2 ]]
 
   if [[ "$platform" == windows ]]; then
-    print -r -- fixture > "$temp/fixture.exe"
     install=(exuvia install --run-id "$id" --artifact "$temp/fixture.exe" --app-name MaclabFixture)
+    mock_pe "$temp/fixture.exe" arm64
+    expect_exit 2 "${install[@]}"
+    mock_pe "$temp/fixture.exe" x64
     MOCK_GUEST_ARTIFACT_HASH=wrong expect_exit 2 "${install[@]}"
     jq -e '.installed_at == null' "$file" >/dev/null
     digest=$(shasum -a 256 "$temp/fixture.exe" | awk '{print $1}')

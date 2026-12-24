@@ -7,6 +7,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs;
+use std::io::{self, Write};
 use std::net::Ipv4Addr;
 use std::process::Command;
 use std::thread;
@@ -179,7 +180,7 @@ pub fn proxy(run: &Run, state: &Value, ip: &str, deadline: Option<Instant>) -> R
     };
     let now = epoch();
     if now < last || now - last >= 60 {
-        let budget = Duration::from_secs(run.config.vm_timeout);
+        let budget = Duration::from_secs(run.config.vm_timeout()?);
         let remaining = deadline.map_or(budget, |end| {
             end.saturating_duration_since(Instant::now()).min(budget)
         });
@@ -278,7 +279,7 @@ pub fn template(
         }),
         None,
     )?;
-    println!("{result}");
+    writeln!(io::stdout(), "{result}")?;
     Ok(())
 }
 
@@ -289,7 +290,7 @@ fn lease_address(ip: &Value) -> Option<&str> {
 }
 
 fn guest_address(worker: &WorkerRun<'_>) -> Result<String> {
-    let budget = Duration::from_secs(worker.run.config.vm_timeout);
+    let budget = Duration::from_secs(worker.run.config.vm_timeout()?);
     let start = Instant::now();
     while start.elapsed() < budget {
         let state = worker.live_state(budget.saturating_sub(start.elapsed()))?;
@@ -372,7 +373,7 @@ fn windows_ready(run: &Run) -> Result<String> {
         return Err(Error::blocked("Windows guest architecture is not AMD64"));
     }
     windows::ship_helpers(run)?;
-    let budget = Duration::from_secs(run.config.session_timeout);
+    let budget = Duration::from_secs(run.config.session_timeout()?);
     let start = Instant::now();
     loop {
         check_interrupted()?;

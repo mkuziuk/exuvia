@@ -15,6 +15,7 @@ tmp_state="$state_file.tmp.test"
 /usr/bin/jq '
   .ip = "192.0.2.20"
   | .status = "running"
+  | .ready_at = .started_at
   | .secret_bearing = true
   | .secret_uses = [{alias:"fixture.password",used_at:.started_at}]
   | .guest_version = "Windows 11 Pro"

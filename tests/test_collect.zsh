@@ -56,7 +56,7 @@ for platform in macos linux windows; do
   esac
   id=$(new_run_for "$platform" "collect-$platform")
   export record=$(state_path "$id")
-  jq '.ip = "192.0.2.20" | .status = "running"' "$record" > "$record.tmp"
+  jq '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at' "$record" > "$record.tmp"
   mv "$record.tmp" "$record"
   result=$(result_for "$id")
   logs="$result/logs"
@@ -83,6 +83,19 @@ for platform in macos linux windows; do
       jq -e '.success' "$logs/interactive-bridge.json" >/dev/null ;;
   esac
 done
+
+# A guest-side probe may fail individually. Losing the connection cannot
+# certify collection, even when an earlier attempt had completed.
+id=$(new_run_for windows lost-transport)
+export record=$(state_path "$id") bank="$temp/disconnected" mock=ssh-windows
+mkdir "$bank"
+jq '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at | .collected_at = .started_at' \
+  "$record" > "$record.tmp"
+mv "$record.tmp" "$record"
+MOCK_WINDOWS_SSH_FAIL=1 expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Done
+jq -e '.status == "deleted" and .outcome == "BLOCKED" and .collected_at == null' "$record" >/dev/null
+expect_exit 2 exuvia report --run-id "$id" --status PASS --summary Retry
+expect_exit 1 /usr/bin/grep -Fq 'Diagnostics collected' "$(result_for "$id")/timeline.jsonl"
 
 # A malformed flag or a contradiction with other credential evidence must
 # block collection without guest calls. Finish still owns teardown.

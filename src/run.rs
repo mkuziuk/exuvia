@@ -120,16 +120,17 @@ impl Run {
     }
 
     pub fn guest(cfg: &Config, id: &str) -> Result<Self> {
-        let run = Self::operational(cfg, id)?;
-        run.require_running()?;
+        let run = Self::open(cfg, id)?;
+        run.check_guest()?;
         Ok(run)
     }
 
-    pub fn require_running(&self) -> Result<()> {
-        if self.status()? != Status::Running {
+    pub fn check_guest(&self) -> Result<()> {
+        let state = self.check_operational()?;
+        if state["status"] != Status::Running.as_str() {
             return Err(Error::blocked("this command requires a running guest"));
         }
-        self.check_access(&self.state()?)
+        self.check_access(&state)
     }
 
     /// Old records can lack a reservation. Every new controller startup
@@ -141,13 +142,13 @@ impl Run {
         Ok(())
     }
 
-    pub fn check_operational(&self) -> Result<()> {
+    fn check_operational(&self) -> Result<Value> {
         let state = self.state()?;
         checked_identity(&state, self.platform, &self.id, false)?;
         if self.backend == Backend::Fusion {
             crate::fusion::recorded_vmx(self, false)?;
         }
-        Ok(())
+        Ok(state)
     }
 
     /// Cleanup still has to work after evidence has gone missing. Keep its

@@ -69,7 +69,8 @@ pub fn collect(run: &Run, app: &str, bundle_id: &str) -> Result<()> {
         parallel: matches!(run.backend, Backend::Tart | Backend::Fusion)
             && state.get("hypervisor").is_some(),
     };
-    run.update(json!({"collect_start_at":now()}))?;
+    // A previous successful collection cannot certify a later failed one.
+    run.update(json!({"collect_start_at":now(), "collected_at":null}))?;
     let description = match run.platform {
         Platform::Macos => diagnostics.macos(app, bundle_id, transport::user(run, &state)?)?,
         Platform::Linux => {
@@ -111,18 +112,25 @@ impl Diagnostics<'_> {
         let mut command = transport::command(self.run, args)?;
         // Stream large logs straight to private files. A nonzero probe exit
         // is useful evidence. Keep CLIXML and other stderr out of JSON.
-        atomic_file(&path, |out| {
+        let status = atomic_file(&path, |out| {
             command.stdout(out.try_clone()?);
-            let mut capture = |err: &mut File| {
-                transport::status(command.stderr(err.try_clone()?), None)?;
-                check_interrupted()
-            };
+            let mut capture =
+                |err: &mut File| transport::status(command.stderr(err.try_clone()?), None);
             if name.ends_with(".json") {
                 atomic_file(&path.with_extension("stderr.log"), capture)
             } else {
                 capture(out)
             }
-        })
+        })?;
+        check_interrupted()?;
+        // Keep a failed probe's diagnostic output, but a lost SSH connection
+        // or a killed client cannot attest to anything inside the guest.
+        if matches!(status.code(), None | Some(255)) {
+            return Err(Error::blocked(format!(
+                "SSH failed while collecting {name}"
+            )));
+        }
+        Ok(())
     }
 
     fn group(&self, probes: &[(&str, &[&str])]) -> Result<()> {

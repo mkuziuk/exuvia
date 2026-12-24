@@ -123,6 +123,34 @@ for platform in macos linux windows; do
   [[ ! -e "$state/active/$platform" ]]
 done
 
+# A command lost in preflight can hold a slot without ever reaching clone.
+# Prove absence and release the slot, but never certify a functional pass.
+id=$(new_run_for linux aborted-preflight)
+record=$(state_path "$id")
+jq '.start_requested_at = .started_at' "$record" > "$record.tmp"
+mv "$record.tmp" "$record"
+mkdir "$state/active/linux"
+print -r -- "run:$id" > "$state/active/linux/owner"
+expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Done
+jq -e '.status == "deleted" and .outcome == "BLOCKED" and .ready_at == null' "$record" >/dev/null
+[[ ! -e "$state/active/linux" ]]
+expect_exit 2 exuvia report --run-id "$id" --status PASS_WITH_RETRY --summary Retry
+
+# Read only settings used by the command. UI configuration must not bar
+# status or recovery, and a bullet in free text must not break finish.
+id=$(new_run_for linux unrelated-timeouts)
+exuvia up --run-id "$id" >/dev/null
+MACLAB_UI_TIMEOUT_SECONDS=0 exuvia status --run-id "$id" >/dev/null
+MACLAB_UI_TIMEOUT_SECONDS=0 MACLAB_SESSION_TIMEOUT_SECONDS=invalid \
+  exuvia cleanup --run-id "$id" >/dev/null
+[[ ! -e "$state/active/linux" ]]
+id=$(new_run_for linux free-text)
+exuvia up --run-id "$id" >/dev/null
+exuvia timeline add --run-id "$id" --title '- Label' --description '- Inspected' --status PASS >/dev/null
+exuvia finish --run-id "$id" --status PASS --summary '- Login worked' >/dev/null
+jq -e '.status == "deleted" and .outcome == "PASS"' "$(state_path "$id")" >/dev/null
+assert_file_contains "$(result_for "$id")/report.md" '- Login worked'
+
 # Losing stdout between collection and teardown must never leave a VM.
 id=$(new_run_for linux closed-output)
 exuvia up --run-id "$id" >/dev/null

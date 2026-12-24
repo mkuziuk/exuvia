@@ -227,8 +227,19 @@ fn pass_blocker(s: &Value, video_valid: bool) -> Option<&'static str> {
     if s["status"] != Status::Deleted.as_str() {
         return Some("VM deletion has not been proved.");
     }
+    if s.get("blocked_reason").is_some()
+        || s["ready_at"]
+            .as_str()
+            .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+            .is_none()
+    {
+        return Some("Guest readiness was never confirmed.");
+    }
     if secret_bearing(s).is_err() || s.get("secret_cleanup").is_some_and(|v| v != "safe") {
         return Some("Credential safety could not be proved.");
+    }
+    if s.get("collect_start_at").is_some() && !s["collected_at"].is_string() {
+        return Some("Diagnostic collection did not complete.");
     }
     if s.get("video").is_some() && !video_valid {
         return Some("Requested guest video is missing or invalid.");
@@ -316,21 +327,28 @@ mod tests {
 
     #[test]
     fn only_a_proved_safe_run_can_pass() {
-        let mut s = json!({"status":"deleted"});
+        let mut s = json!({"status":"deleted","ready_at":"2025-01-01T00:00:00Z"});
         assert_eq!(pass_blocker(&s, false), None);
         for state in ["created", "running", "kept", "cleanup_failed"] {
             s["status"] = json!(state);
             assert!(pass_blocker(&s, false).is_some());
         }
-        for mut invalid in [
+        for invalid in [
+            json!({"ready_at":null}),
+            json!({"ready_at":"invalid"}),
+            json!({"blocked_reason":"startup failed"}),
+            json!({"collect_start_at":"2025-01-01T00:00:00Z","collected_at":null}),
             json!({"secret_bearing":"false"}),
             json!({"secret_bearing":true, "secret_cleanup":"unsafe"}),
             json!({"secret_bearing":false, "secret_uses":[{"alias":"test"}]}),
             json!({"video":{"status":"omitted"}}),
             json!({"secret_uses":false}),
         ] {
-            invalid["status"] = json!("deleted");
-            assert!(pass_blocker(&invalid, true).is_some());
+            let mut run = json!({"status":"deleted","ready_at":"2025-01-01T00:00:00Z"});
+            run.as_object_mut()
+                .unwrap()
+                .extend(invalid.as_object().unwrap().clone());
+            assert!(pass_blocker(&run, true).is_some());
         }
     }
 

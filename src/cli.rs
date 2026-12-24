@@ -56,9 +56,9 @@ enum Command {
         run_id: String,
         #[arg(long)]
         name: String,
-        #[arg(long, default_value = "")]
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
         app: String,
-        #[arg(long, default_value = "")]
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
         window_title: String,
         #[arg(long, default_value = "")]
         window_id: String,
@@ -172,7 +172,7 @@ struct Artifact {
 
 #[derive(Args)]
 struct Logs {
-    #[arg(long, default_value = "")]
+    #[arg(long, default_value = "", allow_hyphen_values = true)]
     app: String,
     #[arg(long, default_value = "")]
     bundle_id: String,
@@ -184,7 +184,7 @@ struct Report {
     run_id: String,
     #[arg(long)]
     status: Outcome,
-    #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    #[arg(long, allow_hyphen_values = true, value_parser = clap::builder::NonEmptyStringValueParser::new())]
     summary: String,
     #[arg(long)]
     request_file: Option<PathBuf>,
@@ -197,9 +197,9 @@ enum Timeline {
     Add {
         #[arg(long)]
         run_id: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         title: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         description: String,
         #[arg(long)]
         status: Outcome,
@@ -260,7 +260,7 @@ impl Secret {
         let (field, name) = match self {
             Self::Set(alias) => {
                 secret::set(cfg, &repo_path(&alias.repo)?, &alias.name)?;
-                println!("PRESENT");
+                writeln!(io::stdout(), "PRESENT")?;
                 return Ok(());
             }
             Self::Check(alias) => {
@@ -271,22 +271,23 @@ impl Secret {
                         e
                     }
                 })?;
-                println!("PRESENT");
+                writeln!(io::stdout(), "PRESENT")?;
                 return Ok(());
             }
             Self::Type { name, field } => (field, Some(name)),
             Self::Clear(field) => (field, None),
         };
-        let run = Run::guest(cfg, &field.run_id)?;
+        // A missing snapshot, even a missing result directory, must enter
+        // the safety handler if the caller is trying to clear a field.
+        let run = Run::recover(cfg, &field.run_id)?;
+        run.check_guest()?;
         secret::action(
             &run,
             &field.app,
             &field.snapshot,
             &field.element_id,
             name.as_deref(),
-        )?;
-        println!("PASS");
-        Ok(())
+        )
     }
 }
 
@@ -309,8 +310,7 @@ impl Report {
             problems.push("The evidence directory is unavailable or unsafe.");
         } else if stage == Status::Running {
             let collected = run
-                .check_operational()
-                .and_then(|_| run.require_running())
+                .check_guest()
                 .and_then(|_| collect::collect(&run, &logs.app, &logs.bundle_id));
             if let Err(e) = collected {
                 let _ = writeln!(io::stderr(), "BLOCKED: {e}");
@@ -401,10 +401,11 @@ fn doctor(
 ) -> Result<()> {
     if let Some(id) = id {
         let run = Run::operational(cfg, id)?;
-        println!(
+        writeln!(
+            io::stdout(),
             "{}",
             lifecycle::doctor(cfg, &run.target()?, run.linux_x64, Some(&run), host_only)?
-        );
+        )?;
         return Ok(());
     }
     let platforms = if all {
@@ -417,18 +418,18 @@ fn doctor(
     let mut failed = false;
     for &platform in platforms {
         if all {
-            println!("[{platform}]");
+            writeln!(io::stdout(), "[{platform}]")?;
             if let Some(owner) = lock::busy(cfg, platform)? {
-                println!("BUSY: {owner}");
+                writeln!(io::stdout(), "BUSY: {owner}")?;
             }
         }
         match cfg
             .target(platform)
             .and_then(|t| lifecycle::doctor(cfg, &t, linux_x64, None, host_only))
         {
-            Ok(message) => println!("{message}"),
+            Ok(message) => writeln!(io::stdout(), "{message}")?,
             Err(e) if all => {
-                eprintln!("BLOCKED: {e}");
+                let _ = writeln!(io::stderr(), "BLOCKED: {e}");
                 failed = true;
             }
             Err(e) => return Err(e),
@@ -466,7 +467,7 @@ pub fn run() -> Result<()> {
     }
     let state = config::state_dir(&home)?;
     if matches!(command, Command::StateDir) {
-        println!("{}", state.display());
+        writeln!(io::stdout(), "{}", state.display())?;
         return Ok(());
     }
     let cfg = Config::load(home, state)?;
@@ -492,7 +493,11 @@ impl Command {
             Self::Template(options) => template::execute(&cfg, options)?,
             Self::Status(arg) => {
                 let file = Run::path(&cfg, &arg.run_id)?;
-                println!("{}", serde_json::to_string_pretty(&read_json(&file)?)?);
+                writeln!(
+                    io::stdout(),
+                    "{}",
+                    serde_json::to_string_pretty(&read_json(&file)?)?
+                )?;
             }
             Self::Up(arg) => lifecycle::up(&Run::operational(&cfg, &arg.run_id)?)?,
             Self::Start(arg) => workflow::start(
@@ -523,8 +528,11 @@ impl Command {
                 command,
             } => {
                 let words: Vec<_> = command.iter().map(String::as_str).collect();
-                let output =
-                    workflow::ui(&guest(&run_id)?, timeout.unwrap_or(cfg.ui_timeout), &words)?;
+                let timeout = match timeout {
+                    Some(value) => value,
+                    None => cfg.ui_timeout()?,
+                };
+                let output = workflow::ui(&guest(&run_id)?, timeout, &words)?;
                 io::stdout().write_all(&output)?;
             }
             Self::Observe {
@@ -534,10 +542,11 @@ impl Command {
                 window_title,
                 window_id,
             } => {
-                println!(
+                writeln!(
+                    io::stdout(),
                     "{}",
                     workflow::observe(&guest(&run_id)?, &name, &app, &window_title, &window_id)?
-                );
+                )?;
             }
             Self::Push {
                 run_id,
@@ -552,13 +561,13 @@ impl Command {
                 let run = guest(&run_id)?;
                 let dest = safe_relative(&run.result, &result_relative)?;
                 transport::pull(&run, &remote, &dest)?;
-                println!("{}", dest.display());
+                writeln!(io::stdout(), "{}", dest.display())?;
             }
             Self::Secret(action) => action.execute(&cfg)?,
             Self::Collect { run_id, logs } => {
                 let run = guest(&run_id)?;
                 collect::collect(&run, &logs.app, &logs.bundle_id)?;
-                println!("{}", run.result.display());
+                writeln!(io::stdout(), "{}", run.result.display())?;
             }
             Self::Timeline(Timeline::Add {
                 run_id,
@@ -584,7 +593,7 @@ impl Command {
                     &screenshot,
                     &accessibility,
                 )?;
-                println!("{}/timeline.md", run.result.display());
+                writeln!(io::stdout(), "{}/timeline.md", run.result.display())?;
             }
             Self::Report(report) => {
                 let run = Run::open(&cfg, &report.run_id)
@@ -597,14 +606,15 @@ impl Command {
                 keep_on_failure,
             } => {
                 lifecycle::down(&Run::recover(&cfg, &run_id)?, keep_on_failure)?;
-                println!(
+                writeln!(
+                    io::stdout(),
                     "CLEANUP={}",
                     if keep_on_failure { "kept" } else { "deleted" }
-                );
+                )?;
             }
             Self::Cleanup(arg) => {
                 lifecycle::down(&Run::recover(&cfg, &arg.run_id)?, false)?;
-                println!("CLEANUP=deleted");
+                writeln!(io::stdout(), "CLEANUP=deleted")?;
             }
         }
         Ok(())

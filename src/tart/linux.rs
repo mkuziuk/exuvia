@@ -21,7 +21,7 @@ fn checked_uid(value: Option<u64>) -> Result<u64> {
 }
 
 fn desktop_uid(run: &Run) -> Result<u64> {
-    let (status, raw) = Deadline::new(run.config.session_timeout).probe(run, ID)?;
+    let (status, raw) = Deadline::new(run.config.session_timeout()?).probe(run, ID)?;
     checked_uid(raw.parse().ok().filter(|_| status == 0))
 }
 
@@ -79,7 +79,7 @@ fn session_valid(properties: &str) -> bool {
 }
 
 fn session(run: &Run, uid: u64) -> Result<()> {
-    let seconds = run.config.session_timeout;
+    let seconds = run.config.session_timeout()?;
     let mut probe = String::new();
     let mut properties = String::new();
     let ready = poll(seconds, |deadline| {
@@ -178,7 +178,7 @@ fn stack(run: &Run, env: &[String]) -> Result<()> {
             "--json",
         ],
     );
-    let seconds = run.config.session_timeout;
+    let seconds = run.config.session_timeout()?;
     let mut health = String::new();
     let mut stage = 13;
     let ready = poll(seconds, |deadline| {
@@ -245,7 +245,7 @@ fn capture(run: &Run, env: &[String]) -> Result<()> {
             "%wx%h %k %[fx:standard_deviation]",
         ],
     );
-    let seconds = run.config.session_timeout;
+    let seconds = run.config.session_timeout()?;
     let mut stats = String::new();
     if !poll(seconds, |deadline| {
         let (code, output) = deadline.probe(run, &argv)?;
@@ -290,7 +290,7 @@ fn os_version(raw: &str) -> String {
 
 pub fn linux_readiness(run: &Run) -> Result<String> {
     if run.linux_x64 {
-        let probe = Deadline::new(run.config.session_timeout)
+        let probe = Deadline::new(run.config.session_timeout()?)
             .output(run, &["/usr/local/libexec/maclab/check-linux-x64"])?;
         atomic_write(&run.result.join("linux-x64-ready.txt"), &probe.stdout)?;
         atomic_write(&run.result.join("linux-x64.stderr.log"), &probe.stderr)?;
@@ -306,7 +306,7 @@ pub fn linux_readiness(run: &Run) -> Result<String> {
     session(run, uid)?;
     stack(run, &env)?;
     capture(run, &env)?;
-    let output = Deadline::new(run.config.session_timeout).output(
+    let output = Deadline::new(run.config.session_timeout()?).output(
         run,
         &with_env(
             &env,
@@ -348,8 +348,9 @@ pub fn blocked_evidence(run: &Run, index: u64) -> Result<()> {
     let windows = format!("evidence/post-launch-blocked-{index}-windows.json");
     let png = safe_relative(&run.result, &screenshot)?;
     let list = safe_relative(&run.result, &windows)?;
+    let timeout = run.config.ui_timeout()?;
     let inspect = |args: &[&str]| {
-        Deadline::new(run.config.ui_timeout)
+        Deadline::new(timeout)
             .output(run, &with_env(&env, args))
             .ok()
             .filter(|o| o.status.success())
