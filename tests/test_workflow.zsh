@@ -156,13 +156,17 @@ done
 id=$(new_run_for linux hard-crash)
 MOCK_INTERRUPT_AT=install MOCK_INTERRUPT_SIGNAL=KILL MACLAB_SSH_BIN="$temp/start-ssh" \
   expect_exit 137 exuvia start --run-id "$id" --artifact "$temp/all.deb"
-jq -e '.status == "running" and .ready_at and .app_start_requested_at
+jq -e '.status == "running" and .ready_at and .app_start_requested_at and .install_pending
+  and (.install_pending.installer_exited | not)
   and (.blocked_reason | not) and (.app_start_completed_at | not)' "$(state_path "$id")" >/dev/null
+: > "$mock_root/scp-commands"
+expect_exit 2 exuvia install --run-id "$id" --artifact "$temp/all.deb"
+[[ ! -s "$mock_root/scp-commands" ]]
 exuvia cleanup --run-id "$id" >/dev/null
 expect_exit 2 exuvia finish --run-id "$id" --status PASS_WITH_RETRY --summary Recovered
 expect_exit 2 exuvia report --run-id "$id" --status PASS --summary Recovered
 jq -e '.status == "deleted" and .outcome == "BLOCKED"' "$(state_path "$id")" >/dev/null
-assert_file_contains "$(result_for "$id")/report.md" 'Application setup did not complete.'
+assert_file_contains "$(result_for "$id")/report.md" 'The last guest installation was never confirmed.'
 
 # Read the startup confirmation, then disconnect before the launch reply.
 # Hold the mock installer until the reader has actually closed the pipe.
@@ -267,7 +271,11 @@ work="$temp" MACLAB_SSH_BIN="$temp/lost-receipt" expect_exit 255 exuvia install 
 cmp "$mock_root/linux-upload" "$temp/second.deb"
 assert_file_contains "$temp/receipt" INSTALLED_APP=
 jq -e '.install_pending and (.app_launched | not) and (.artifact | endswith("/all.deb"))' "$(state_path "$id")" >/dev/null
-exuvia ui --run-id "$id" -- app launch "$(jq -r .installed_app "$(state_path "$id")")" --json >/dev/null
+expect_exit 2 exuvia ui --run-id "$id" -- app launch "$(jq -r .installed_app "$(state_path "$id")")" --json
+: > "$mock_root/scp-commands"
+expect_exit 2 exuvia install --run-id "$id" --artifact "$temp/all.deb"
+[[ ! -s "$mock_root/scp-commands" ]]
+cmp "$mock_root/linux-upload" "$temp/second.deb"
 expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Unconfirmed
 assert_file_contains "$(result_for "$id")/report.md" 'last guest installation was never confirmed'
 

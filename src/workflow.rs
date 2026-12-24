@@ -129,6 +129,11 @@ fn send_ui(run: &Run, timeout: u64, args: &[&str], save: Option<&Path>) -> Resul
     }
     let saved = save.map(reserve_ui).transpose()?;
     let launch = args.starts_with(&["app", "launch"]);
+    if launch && run.state()?.get("install_pending").is_some() {
+        return Err(Error::blocked(
+            "the last guest installation was never confirmed",
+        ));
+    }
     let response = match run.platform {
         Platform::Macos => macos::ui(run, timeout, args),
         Platform::Linux => linux_ui(run, timeout, args),

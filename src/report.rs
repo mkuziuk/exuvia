@@ -235,6 +235,9 @@ fn pass_blocker(s: &Value, video_valid: bool) -> Option<&'static str> {
     if !timestamp("ready_at") {
         return Some("Guest readiness was never confirmed.");
     }
+    if s.get("install_pending").is_some() {
+        return Some("The last guest installation was never confirmed.");
+    }
     let start =
         s.get("app_start_requested_at").is_some() || s.get("app_start_completed_at").is_some();
     if start || (s.get("launch_token").is_some() && s.get("installed_app").is_some()) {
@@ -249,9 +252,6 @@ fn pass_blocker(s: &Value, video_valid: bool) -> Option<&'static str> {
         {
             return Some("Application setup did not complete.");
         }
-    }
-    if s.get("install_pending").is_some() {
-        return Some("The last guest installation was never confirmed.");
     }
     if s.get("blocked_reason").is_some() {
         return Some("Startup was blocked.");

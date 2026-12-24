@@ -53,6 +53,17 @@ pub struct StagedArtifact {
 
 impl StagedArtifact {
     pub fn new(run: &Run, source: &Path) -> Result<Self> {
+        // A disconnected SSH client cannot cancel an installer that is
+        // already running in the guest. Do not even replace its input file.
+        if run
+            .state()?
+            .get("install_pending")
+            .is_some_and(|attempt| attempt["installer_exited"] != true)
+        {
+            return Err(Error::blocked(
+                "an earlier installer may still be running. Clean up and use a fresh guest",
+            ));
+        }
         let started_at = now();
         if !source.try_exists()? {
             return Err(Error::usage(format!(
@@ -123,7 +134,10 @@ impl StagedArtifact {
             let record = state
                 .as_object_mut()
                 .ok_or_else(|| Error::blocked("invalid run state"))?;
-            record.insert("install_pending".into(), json!(self.started_at));
+            record.insert(
+                "install_pending".into(),
+                json!({"started_at":self.started_at}),
+            );
             // A missing token is compatible with a manual install-only run.
             // A null token means an earlier launch now needs to be repeated.
             if record.get("app_launched") == Some(&Value::Bool(true)) {
@@ -141,7 +155,16 @@ impl StagedArtifact {
             }
             Ok(())
         })?;
-        crate::transport::output(run, args, None)
+        let output = crate::transport::output(run, args, None)?;
+        // Once the remote command has returned, an invalid receipt still
+        // prevents a pass but a verified reinstall is safe. OpenSSH reserves
+        // exit 255 for transport failures, including a lost reply.
+        if matches!(output.status.code(), Some(0..=254)) {
+            run.update(json!({"install_pending": {
+                "started_at":self.started_at, "installer_exited":true
+            }}))?;
+        }
+        Ok(output)
     }
 
     pub fn publish(self, run: &Run, mut metadata: Value) -> Result<()> {
