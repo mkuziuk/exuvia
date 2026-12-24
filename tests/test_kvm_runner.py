@@ -203,6 +203,39 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.hypervisor.domains[s['uuid']]['xml'], old_xml)
         self.assertEqual(self.hypervisor.domains[s['uuid']]['state'], 'shut off')
 
+    def test_interruption_at_either_directory_publication_is_recoverable(self):
+        publish = kvm.publish_directory
+        for area in ('runs', 'vms'):
+            request = {**self.request, 'run_id': 'stop-after-' + area}
+            target = self.runner.root / area / request['run_id']
+
+            def interrupted(source, destination):
+                publish(source, destination)
+                if destination == target:
+                    raise SystemExit
+
+            with self.subTest(area=area), patch.object(kvm, 'publish_directory', interrupted):
+                with self.assertRaises(SystemExit):
+                    self.runner.up(request)
+                self.assertTrue(target.is_dir())
+                self.assertFalse((self.runner.root / 'active.json').exists())
+                worker = fake_worker(self.root, self.hypervisor, lambda: self.clock)
+                with self.assertRaisesRegex(kvm.Blocked, 'ownership mismatch'):
+                    worker.down({**request, 'owner': str(uuid.uuid4())})
+                self.assertEqual(worker.down(request)['status'], 'deleted')
+                self.assertFalse((self.runner.root / 'vms' / request['run_id']).exists())
+        self.assertFalse(any(call[0] == 'qemu-img' for call in self.hypervisor.calls))
+
+    def test_directory_publication_preserves_a_racing_empty_destination(self):
+        destination = self.runner.root / 'vms' / self.request['run_id']
+        with self.assertRaises(FileExistsError):
+            with self.runner.reservation(destination) as prepared:
+                (prepared / 'staged').touch()
+                destination.mkdir()
+                identity = self.runner.directory_id(destination)
+        self.assertEqual(self.runner.directory_id(destination), identity)
+        self.assertEqual(list(destination.iterdir()), [])
+
     def interrupt_claim(self):
         claim = self.runner.claim
 

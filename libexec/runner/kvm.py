@@ -5,6 +5,7 @@ The SSH client never supplies a host path, domain XML, or shell command. Domain
 ownership is checked against both the durable record and live libvirt XML.
 """
 import contextlib
+import ctypes
 import fcntl
 import hashlib
 import ipaddress
@@ -16,6 +17,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 import xml.etree.ElementTree as ET
@@ -41,6 +43,23 @@ class Interrupted(RuntimeError):
 def check(value, message):
     if not value:
         raise Blocked(message)
+
+
+def publish_directory(source, destination):
+    """Atomically publish a reservation, even if an empty destination races us."""
+    # os.rename can replace an existing empty directory. Both the Linux
+    # worker and the macOS host tests require an exclusive rename.
+    libc = ctypes.CDLL(None, use_errno=True)
+    old, new = os.fsencode(source), os.fsencode(destination)
+    if sys.platform == 'darwin':
+        result = libc.renamex_np(old, new, 4)  # RENAME_EXCL
+    elif sys.platform == 'linux' and hasattr(libc, 'renameat2'):
+        result = libc.renameat2(-100, old, -100, new, 1)  # AT_FDCWD, RENAME_NOREPLACE
+    else:
+        raise Blocked('worker filesystem requires exclusive directory rename')
+    if result:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(destination))
 
 
 def run_owner(request):
@@ -122,6 +141,17 @@ class Runner:
             os.fsync(fd)
         finally:
             os.close(fd)
+
+    @contextlib.contextmanager
+    def reservation(self, destination):
+        # A crash while building the directory must leave the final name
+        # absent. Use the same filesystem even if VM storage is a mount.
+        with tempfile.TemporaryDirectory(prefix='.prepare-', dir=destination.parent) as stage:
+            path = Path(stage) / destination.name
+            path.mkdir(mode=0o700)
+            yield path
+            publish_directory(path, destination)
+            self.sync_directory(destination.parent)
 
     def read(self, path):
         try:
@@ -331,21 +361,16 @@ class Runner:
         check(not vm_dir.exists() and name not in self.domain_names(), 'VM destination already exists')
         self.available_slot()
         s = {'run_id': run_id, 'platform': platform, 'owner': owner, 'uuid': str(uuid.uuid4()),
-             'vm_name': name, 'vm_dir': str(vm_dir), 'vm_directory': None,
+             'vm_name': name, 'vm_dir': str(vm_dir),
              'status': 'creating', 'created_at': self.now(),
              'lease_seconds': lease_seconds, 'expires_at': self.now() + lease_seconds, 'max_expires_at': self.now() + MAX_RUN_SECONDS,
              'mac': '52:54:00:' + ':'.join(f'{x:02x}' for x in os.urandom(3)),
              'template_sha256': request['template_sha256'], 'memory_mib': 4096 if platform == 'windows' else 3072}
-        # Under control.lock, reserve both names and persist the owner, expiry
-        # and empty directory identity before active.json can refer to them.
-        # A partial reservation never grants authority over a foreign disk.
-        record.parent.mkdir(mode=0o700)
-        self.save(s)
-        self.sync_directory(record.parent.parent)
-        vm_dir.mkdir(mode=0o711)
-        s['vm_directory'] = self.directory_id(vm_dir)
-        self.save(s)
-        self.sync_directory(vm_dir.parent)
+        # Under control.lock, publish the complete record before the empty
+        # VM directory. Its inode is preserved across the exclusive rename.
+        with self.reservation(vm_dir) as disk, self.reservation(record.parent) as run:
+            s['vm_directory'] = self.directory_id(disk)
+            self.write(run / record.name, s)
         self.claim('run:' + run_id)
         try:
             os.chmod(vm_dir, 0o711)
