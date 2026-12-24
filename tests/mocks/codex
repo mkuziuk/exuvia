@@ -1,0 +1,6 @@
+#!/bin/zsh
+# Only the host prerequisite probe may use this stub.
+set -euo pipefail
+[[ $# == 1 && $1 == --version ]] || { print -u2 'Unexpected Codex invocation'; exit 64; }
+source "${0:A:h:h:h}/config/pins.zsh"
+print -r -- "codex-cli $MACLAB_MIN_CODEX_VERSION"

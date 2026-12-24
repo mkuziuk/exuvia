@@ -1,0 +1,578 @@
+#!/usr/bin/env python3
+"""Host-only contract tests for the Linux guest UI helper.
+
+These tests deliberately run without GI, AT-SPI, or an X server.  They cover
+the command surface, normalized dependency failures, argument validation, and
+the rule that typed values must never appear in output.  Guest integration is
+covered separately by template verification and live acceptance.
+"""
+
+from __future__ import annotations
+
+import ast
+import argparse
+import contextlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.dont_write_bytecode = True
+
+
+ROOT = Path(__file__).resolve().parents[1]
+HELPER = ROOT / "libexec" / "guest" / "linux" / "maclab-linux-ui.py"
+
+
+def load_helper_module():
+    spec = importlib.util.spec_from_file_location("maclab_linux_ui_under_test", HELPER)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"could not load {HELPER}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+UI = load_helper_module()
+
+
+class FakeRect:
+    x = 100
+    y = 200
+    width = 300
+    height = 32
+
+
+class FakeComponent:
+    def get_extents(self, _coord_type):
+        return FakeRect()
+
+
+class FakeNode:
+    def __init__(self, name: str, role: str, children=(), process_id: int = 0):
+        self._name = name
+        self._role = role
+        self._children = list(children)
+        self._process_id = process_id
+
+    def get_name(self):
+        return self._name
+
+    def get_role_name(self):
+        return self._role
+
+    def get_process_id(self):
+        return self._process_id
+
+    def get_child_count(self):
+        return len(self._children)
+
+    def get_child_at_index(self, index):
+        return self._children[index]
+
+    def get_component_iface(self):
+        return FakeComponent()
+
+    def get_action_iface(self):
+        return None
+
+    def get_state_set(self):
+        return FakeStateSet()
+
+
+class FakeStateSet:
+    def contains(self, _state):
+        return True
+
+
+class FakeAtspi:
+    class CoordType:
+        SCREEN = "screen"
+
+    class StateType:
+        SHOWING = "showing"
+        VISIBLE = "visible"
+        FOCUSABLE = "focusable"
+        EDITABLE = "editable"
+
+
+class LinuxUiContractTests(unittest.TestCase):
+    maxDiff = None
+
+    def run_helper(self, *args: str) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        # The host test intentionally proves that a guest-only dependency
+        # failure is returned as data, rather than a traceback.  -I also keeps
+        # user site packages from accidentally supplying gi on a developer box.
+        return subprocess.run(
+            [sys.executable, "-I", str(HELPER), *args],
+            cwd=ROOT,
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+
+    def json_stdout(self, result: subprocess.CompletedProcess[str]) -> dict:
+        self.assertTrue(result.stdout.strip(), result)
+        try:
+            value = json.loads(result.stdout)
+        except json.JSONDecodeError as error:
+            self.fail(f"stdout was not one JSON document: {error}: {result.stdout!r}")
+        self.assertIsInstance(value, dict)
+        return value
+
+    def test_source_compiles_and_does_not_use_a_shell(self) -> None:
+        source = HELPER.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(HELPER))
+        compile(tree, str(HELPER), "exec")
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            for keyword in node.keywords:
+                if keyword.arg == "shell":
+                    self.assertNotEqual(
+                        getattr(keyword.value, "value", None),
+                        True,
+                        "guest observations must never be interpolated into a shell command",
+                    )
+
+    def test_element_schema_maps_password_role_to_secure_field(self) -> None:
+        node = FakeNode("Password", "password_text")
+        payload = UI.element_json(UI.NodeRef(node, (0, 1, 4)), FakeAtspi)
+        self.assertEqual(
+            payload,
+            {
+                "id": "atspi:0/0/1/4",
+                "name": "Password",
+                "role": "password text",
+                "role_description": "secure text field",
+                "is_actionable": True,
+                "bounds": {"x": 100, "y": 200, "width": 300, "height": 32},
+            },
+        )
+
+    def test_element_paths_are_strict_and_resolved_against_a_fresh_tree(self) -> None:
+        leaf = FakeNode("Leaf", "button")
+        root = FakeNode("Desktop", "desktop", [FakeNode("App", "application", [leaf])])
+        resolved = UI.resolve_element(root, "atspi:0/0/0")
+        self.assertIs(resolved.node, leaf)
+        self.assertEqual(resolved.element_id, "atspi:0/0/0")
+        for invalid in ("", "atspi:1/0", "atspi:0/-1", "atspi:0/1/", "atspi:0/1;id"):
+            with self.subTest(element_id=invalid), self.assertRaises(UI.UiError) as raised:
+                UI.parse_element_id(invalid)
+            self.assertEqual(raised.exception.code, "invalid_element_id")
+
+    def test_exact_app_and_window_selection_rejects_ambiguity(self) -> None:
+        window = FakeNode("Fixture Window", "frame")
+        app = FakeNode("Fixture", "application", [window])
+        selected = UI.select_app(FakeNode("Desktop", "desktop", [app]), "Fixture")
+        self.assertIs(selected.node, app)
+        self.assertIs(UI.select_window(selected, FakeAtspi, "Fixture Window").node, window)
+
+        duplicate_root = FakeNode("Desktop", "desktop", [app, app])
+        with self.assertRaises(UI.UiError) as raised:
+            UI.select_app(duplicate_root, "Fixture")
+        self.assertEqual(raised.exception.code, "ambiguous_app")
+
+        two_windows = UI.NodeRef(
+            FakeNode(
+                "Fixture",
+                "application",
+                [window, FakeNode("Fixture Window", "dialog")],
+            ),
+            (0,),
+        )
+        with self.assertRaises(UI.UiError) as raised:
+            UI.select_window(two_windows, FakeAtspi, "Fixture Window")
+        self.assertEqual(raised.exception.code, "ambiguous_window")
+        self.assertEqual(
+            raised.exception.details["candidates"],
+            [
+                {
+                    "id": "atspi:0/0/0",
+                    "title": "Fixture Window",
+                    "role": "frame",
+                    "pid": 0,
+                    "bounds": {"x": 100, "y": 200, "width": 300, "height": 32},
+                },
+                {
+                    "id": "atspi:0/0/1",
+                    "title": "Fixture Window",
+                    "role": "dialog",
+                    "pid": 0,
+                    "bounds": {"x": 100, "y": 200, "width": 300, "height": 32},
+                },
+            ],
+        )
+        selected_window = UI.select_window(
+            two_windows,
+            FakeAtspi,
+            "Fixture Window",
+            "atspi:0/0/1",
+        )
+        self.assertEqual(selected_window.element_id, "atspi:0/0/1")
+
+    def test_explicit_atspi_window_id_resolves_duplicate_x11_titles_without_ordering(self) -> None:
+        window = UI.NodeRef(
+            FakeNode("Fixture Window", "frame", process_id=222),
+            (0, 1),
+        )
+
+        def completed(stdout: str = "", returncode: int = 0):
+            return subprocess.CompletedProcess([], returncode, stdout, "")
+
+        def fake_run_quiet(argv, **_kwargs):
+            if argv[:4] == ["xdotool", "search", "--onlyvisible", "--name"]:
+                return completed("100\n200\n")
+            if argv[:2] == ["xdotool", "getwindowname"]:
+                return completed("Fixture Window\n")
+            if argv[:3] == ["xdotool", "getwindowgeometry", "--shell"]:
+                xid = argv[-1]
+                x = "100" if xid == "100" else "500"
+                return completed(f"X={x}\nY=200\nWIDTH=300\nHEIGHT=32\n")
+            if argv[:2] == ["xdotool", "getwindowpid"]:
+                return completed("111\n" if argv[-1] == "100" else "222\n")
+            if argv == ["xprop", "-root", "_NET_CLIENT_LIST"]:
+                return completed("_NET_CLIENT_LIST:  no such atom on any window.\n")
+            self.fail(f"unexpected xdotool call: {argv}")
+
+        with mock.patch.object(UI, "run_quiet", side_effect=fake_run_quiet):
+            self.assertEqual(UI.x11_window_id(window, FakeAtspi, True), "200")
+
+    def test_x11_window_selection_filters_mutter_frames_through_ewmh_clients(self) -> None:
+        window = UI.NodeRef(FakeNode("Probe Window", "frame"), (0, 0))
+
+        def completed(stdout: str = "", returncode: int = 0):
+            return subprocess.CompletedProcess([], returncode, stdout, "")
+
+        def shared_xdotool(argv):
+            if argv[:4] == ["xdotool", "search", "--onlyvisible", "--name"]:
+                return completed("100\n200\n")
+            if argv[:2] == ["xdotool", "getwindowname"]:
+                return completed("Probe Window\n")
+            if argv[:3] == ["xdotool", "getwindowgeometry", "--shell"]:
+                return completed("X=100\nY=200\nWIDTH=300\nHEIGHT=32\n")
+            if argv[:2] == ["xdotool", "getwindowpid"]:
+                return completed("999\n" if argv[-1] == "100" else "222\n")
+            return None
+
+        def mutter_frame_and_client(argv, **_kwargs):
+            result = shared_xdotool(argv)
+            if result is not None:
+                return result
+            if argv == ["xprop", "-root", "_NET_CLIENT_LIST"]:
+                return completed("_NET_CLIENT_LIST(WINDOW): window id # 0xc8\n")
+            self.fail(f"unexpected window lookup call: {argv}")
+
+        with mock.patch.object(UI, "run_quiet", side_effect=mutter_frame_and_client):
+            self.assertEqual(UI.x11_window_id(window, FakeAtspi), "200")
+
+        def two_real_clients(argv, **_kwargs):
+            result = shared_xdotool(argv)
+            if result is not None:
+                return result
+            if argv == ["xprop", "-root", "_NET_CLIENT_LIST"]:
+                return completed("_NET_CLIENT_LIST(WINDOW): window id # 0x64, 0xc8\n")
+            self.fail(f"unexpected window lookup call: {argv}")
+
+        with (
+            mock.patch.object(UI, "run_quiet", side_effect=two_real_clients),
+            self.assertRaises(UI.UiError) as raised,
+        ):
+            UI.x11_window_id(window, FakeAtspi)
+        self.assertEqual(raised.exception.code, "ambiguous_window")
+
+        def no_ewmh_property(argv, **_kwargs):
+            result = shared_xdotool(argv)
+            if result is not None:
+                return result
+            if argv == ["xprop", "-root", "_NET_CLIENT_LIST"]:
+                return completed("_NET_CLIENT_LIST:  no such atom on any window.\n")
+            self.fail(f"unexpected window lookup call: {argv}")
+
+        with (
+            mock.patch.object(UI, "run_quiet", side_effect=no_ewmh_property),
+            self.assertRaises(UI.UiError) as raised,
+        ):
+            UI.x11_window_id(window, FakeAtspi)
+        self.assertEqual(raised.exception.code, "ambiguous_window")
+
+    def test_see_persists_the_explicit_window_identity(self) -> None:
+        window = UI.NodeRef(FakeNode("Fixture Window", "frame"), (0, 2))
+        target = (FakeAtspi, FakeNode("Desktop", "desktop"), None, window)
+        with (
+            mock.patch.object(UI, "selected_tree", return_value=target),
+            mock.patch.object(UI, "x11_window_id", return_value="42"),
+            mock.patch.object(UI, "capture_x11"),
+        ):
+            payload = UI.cmd_see(
+                argparse.Namespace(
+                    app="Fixture",
+                    window_title="Fixture Window",
+                    window_id="atspi:0/2",
+                    path="/tmp/fixture.png",
+                )
+            )
+        self.assertEqual(payload["window_id"], "atspi:0/0/2")
+        self.assertEqual(payload["window_title"], "Fixture Window")
+
+    def test_ambiguous_launch_reports_the_competing_applications_and_windows(self) -> None:
+        first = FakeNode(
+            "Fixture",
+            "application",
+            [FakeNode("Main", "frame", process_id=101)],
+            process_id=101,
+        )
+        second = FakeNode(
+            "Fixture",
+            "application",
+            [FakeNode("Helper", "dialog", process_id=202)],
+            process_id=202,
+        )
+        root = FakeNode("Desktop", "desktop", [first, second])
+        with (
+            mock.patch.object(UI, "resolve_launch_token", return_value=(["fixture"], "Fixture")),
+            mock.patch.object(UI, "load_atspi", return_value=FakeAtspi),
+            mock.patch.object(UI, "desktop_root", return_value=root),
+            mock.patch.object(UI, "require_success", return_value=""),
+            self.assertRaises(UI.UiError) as raised,
+        ):
+            UI.cmd_launch(
+                argparse.Namespace(
+                    launch_token="desktop:fixture",
+                    wait_until_ready=True,
+                    timeout=1,
+                )
+            )
+        self.assertEqual(raised.exception.code, "ambiguous_launch")
+        candidates = raised.exception.details["candidates"]
+        self.assertEqual([candidate["id"] for candidate in candidates], ["atspi:0/0", "atspi:0/1"])
+        self.assertEqual([candidate["pid"] for candidate in candidates], [101, 202])
+        self.assertEqual(candidates[0]["windows"][0]["title"], "Main")
+        self.assertEqual(candidates[1]["windows"][0]["title"], "Helper")
+
+    def test_structured_error_details_are_emitted_in_the_error_payload(self) -> None:
+        class FakeParser:
+            def parse_args(self, _argv):
+                return argparse.Namespace(
+                    handler=lambda _args: UI.fail(
+                        "ambiguous_window",
+                        "two candidates",
+                        candidates=[{"id": "atspi:0/0/1"}],
+                    )
+                )
+
+        output = io.StringIO()
+        with (
+            mock.patch.object(UI, "build_parser", return_value=FakeParser()),
+            contextlib.redirect_stdout(output),
+        ):
+            self.assertEqual(UI.main([]), 1)
+        payload = json.loads(output.getvalue())
+        self.assertEqual(
+            payload["error"]["candidates"],
+            [{"id": "atspi:0/0/1"}],
+        )
+
+    def test_help_exposes_the_complete_one_shot_command_surface(self) -> None:
+        result = self.run_helper("--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for command in ("health", "windows", "app", "see", "search", "click", "type", "scroll"):
+            self.assertIn(command, result.stdout)
+        see_help = self.run_helper("see", "--help")
+        self.assertEqual(see_help.returncode, 0, see_help.stderr)
+        self.assertIn("--window-id", see_help.stdout)
+
+    def test_missing_atspi_is_a_normalized_json_failure(self) -> None:
+        result = self.run_helper("health", "--json")
+        self.assertNotEqual(result.returncode, 0)
+        payload = self.json_stdout(result)
+        self.assertIs(payload.get("success"), False)
+        self.assertIsInstance(payload.get("error"), dict)
+        self.assertIsInstance(payload["error"].get("code"), str)
+        self.assertTrue(payload["error"]["code"])
+        self.assertIsInstance(payload["error"].get("message"), str)
+        self.assertTrue(payload["error"]["message"])
+        self.assertNotIn("Traceback", result.stdout + result.stderr)
+
+    def test_health_success_has_the_exact_normalized_schema(self) -> None:
+        desktop = FakeNode("Desktop", "desktop", [FakeNode("Fixture", "application")])
+
+        def fake_require_success(argv, **_kwargs):
+            if argv[0] == "xdpyinfo":
+                return "  dimensions:    1440x900 pixels (381x238 millimeters)\n"
+            return "42\n"
+
+        with (
+            mock.patch.object(UI, "load_atspi", return_value=FakeAtspi),
+            mock.patch.object(UI, "desktop_root", return_value=desktop),
+            mock.patch.object(
+                UI, "require_success", side_effect=fake_require_success
+            ) as require_success,
+            mock.patch.object(UI, "capture_x11"),
+            mock.patch.dict(os.environ, {"DISPLAY": ":0", "XDG_SESSION_TYPE": "x11"}),
+        ):
+            payload = UI.cmd_health(argparse.Namespace())
+        require_success.assert_any_call(
+            ["xdotool", "mousemove_relative", "--sync", "0", "0"],
+            code="input_unavailable",
+        )
+        self.assertFalse(
+            any(
+                call.args and call.args[0] == ["xdotool", "getactivewindow"]
+                for call in require_success.call_args_list
+            )
+        )
+        self.assertEqual(
+            payload,
+            {
+                "session_type": "x11",
+                "display": ":0",
+                "atspi": True,
+                "capture": True,
+                "input": True,
+                "resolution": "1440x900",
+            },
+        )
+
+    def test_see_snapshot_matches_the_secret_validator_contract(self) -> None:
+        field = FakeNode("Password", "password_text")
+        window = FakeNode("Fixture Window", "frame", [field])
+        window_ref = UI.NodeRef(window, (0, 0))
+        target = (FakeAtspi, FakeNode("Desktop", "desktop"), None, window_ref)
+        args = argparse.Namespace(
+            app="Fixture", window_title="Fixture Window", path="/tmp/fixture.png"
+        )
+        with (
+            mock.patch.object(UI, "selected_tree", return_value=target),
+            mock.patch.object(UI, "x11_window_id", return_value="42"),
+            mock.patch.object(UI, "capture_x11") as capture,
+        ):
+            payload = UI.cmd_see(args)
+        self.assertRegex(payload["snapshot_id"], r"^sha256:[0-9a-f]{64}$")
+        self.assertEqual(payload["app"], "Fixture")
+        self.assertEqual(payload["window_title"], "Fixture Window")
+        self.assertEqual(payload["image_path"], "/tmp/fixture.png")
+        self.assertEqual(payload["ui_elements"][1]["id"], "atspi:0/0/0/0")
+        self.assertEqual(payload["ui_elements"][1]["role_description"], "secure text field")
+        self.assertIs(payload["ui_elements"][1]["is_actionable"], True)
+        capture.assert_called_once_with("42", "/tmp/fixture.png")
+
+    def test_typed_value_is_omitted_even_when_the_action_fails(self) -> None:
+        secret = "linux-ui-secret-sentinel-97b1"
+        result = self.run_helper("type", secret, "--app", "Fixture", "--json")
+        self.assertNotEqual(result.returncode, 0)
+        payload = self.json_stdout(result)
+        self.assertIs(payload.get("success"), False)
+        self.assertNotIn(secret, result.stdout)
+        self.assertNotIn(secret, result.stderr)
+
+    def test_invalid_launch_token_is_rejected_without_running_it(self) -> None:
+        sentinel = "not-a-supported-launch-token-8c32"
+        result = self.run_helper(
+            "app", "launch", sentinel, "--wait-until-ready", "--json"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        payload = self.json_stdout(result)
+        self.assertIs(payload.get("success"), False)
+        self.assertIn("error", payload)
+
+    def test_exec_launch_token_requires_an_absolute_executable_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            executable = Path(directory) / "Fixture.AppImage"
+            executable.write_bytes(b"fixture")
+            executable.chmod(0o755)
+            argv, app_name = UI.resolve_launch_token(f"exec:{executable}")
+            self.assertEqual(argv, [str(executable)])
+            self.assertEqual(app_name, "Fixture.AppImage")
+        for token in ("exec:relative.AppImage", "desktop:../escape", "https://example.invalid/app"):
+            with self.subTest(token=token), self.assertRaises(UI.UiError) as raised:
+                UI.resolve_launch_token(token)
+            self.assertIn(raised.exception.code, {"invalid_launch_token", "desktop_entry_not_found"})
+
+    def test_desktop_launch_token_accepts_a_space_in_the_entry_id(self) -> None:
+        # A desktop entry ID can include a space in its filename.
+        with tempfile.TemporaryDirectory() as directory:
+            applications = Path(directory) / "applications"
+            applications.mkdir()
+            (applications / "Example Editor.desktop").write_text(
+                "[Desktop Entry]\nType=Application\nName=Example Editor\n"
+                "Exec=example-editor\n",
+                encoding="utf-8",
+            )
+            previous = os.environ.get("XDG_DATA_DIRS")
+            os.environ["XDG_DATA_DIRS"] = directory
+            try:
+                resolved = UI.desktop_entry_path("Example Editor")
+                self.assertEqual(resolved, applications / "Example Editor.desktop")
+                for token in ("../escape", "sub/entry", ".hidden", " leading"):
+                    with self.subTest(token=token), self.assertRaises(UI.UiError) as raised:
+                        UI.desktop_entry_path(token)
+                    self.assertEqual(raised.exception.code, "invalid_launch_token")
+            finally:
+                if previous is None:
+                    os.environ.pop("XDG_DATA_DIRS", None)
+                else:
+                    os.environ["XDG_DATA_DIRS"] = previous
+
+    def test_scroll_direction_and_amount_are_validated_by_the_cli(self) -> None:
+        for invalid_args in (
+            ("scroll", "--direction", "sideways", "--amount", "1", "--app", "Fixture", "--json"),
+            ("scroll", "--direction", "down", "--amount", "0", "--app", "Fixture", "--json"),
+            ("scroll", "--direction", "down", "--amount", "-1", "--app", "Fixture", "--json"),
+        ):
+            with self.subTest(args=invalid_args):
+                result = self.run_helper(*invalid_args)
+                self.assertNotEqual(result.returncode, 0)
+
+    def test_clear_and_literal_text_are_mutually_exclusive(self) -> None:
+        secret = "must-not-be-echoed-during-validation-5c10"
+        result = self.run_helper(
+            "type", secret, "--clear", "--app", "Fixture", "--json"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn(secret, result.stdout)
+        self.assertNotIn(secret, result.stderr)
+
+    def test_type_and_scroll_return_only_normalized_action_metadata(self) -> None:
+        window = UI.NodeRef(FakeNode("Fixture Window", "frame"), (0, 0))
+        target = (FakeAtspi, FakeNode("Desktop", "desktop"), None, window)
+        calls = []
+
+        def fake_require_success(argv, **_kwargs):
+            calls.append(list(argv))
+            return ""
+
+        with (
+            mock.patch.object(UI, "selected_tree", return_value=target),
+            mock.patch.object(UI, "activate_window", return_value="42") as activate,
+            mock.patch.object(UI, "require_success", side_effect=fake_require_success),
+        ):
+            typed = UI.cmd_type(
+                argparse.Namespace(app="Fixture", window_title=None, clear=False, text="sensitive")
+            )
+            scrolled = UI.cmd_scroll(
+                argparse.Namespace(app="Fixture", window_title=None, direction="down", amount=3)
+            )
+
+        self.assertEqual(typed, {"action": "type", "value_omitted": True})
+        self.assertNotIn("sensitive", json.dumps(typed))
+        self.assertEqual(scrolled, {"action": "scroll", "direction": "down", "amount": 3})
+        self.assertEqual(activate.call_count, 2)
+        self.assertIn(
+            ["xdotool", "click", "--repeat", "3", "5"],
+            calls,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

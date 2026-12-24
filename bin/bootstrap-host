@@ -1,0 +1,251 @@
+#!/bin/zsh
+set -euo pipefail
+
+typeset -gr MACLAB_HOME=${MACLAB_HOME:-${0:A:h:h}}
+source "$MACLAB_HOME/config/pins.zsh"
+
+platform=macos
+while (( $# )); do
+  case "$1" in
+    --platform)
+      (( $# >= 2 )) || { print -u2 "--platform requires a value"; exit 64; }
+      platform=$2
+      shift 2
+      ;;
+    *)
+      print -u2 -r -- "usage: bootstrap-host [--platform macos|linux|windows]"
+      exit 64
+      ;;
+  esac
+done
+case "$platform" in
+  macos|linux|windows) ;;
+  *) print -u2 -r -- "invalid platform: $platform"; exit 64 ;;
+esac
+
+tools_dir="$MACLAB_HOME/.tools"
+downloads_dir="$tools_dir/downloads"
+tart_dir="$tools_dir/tart-$MACLAB_TART_VERSION"
+peekaboo_dir="$tools_dir/peekaboo-$MACLAB_PEEKABOO_VERSION"
+config_dir=${MACLAB_CONFIG_DIR:-$HOME/.config/maclab}
+key=${MACLAB_SSH_KEY:-$config_dir/id_ed25519}
+source "$MACLAB_HOME/libexec/state-dir.zsh"
+state_dir=$MACLAB_STATE_DIR
+setup_lock_dir="$state_dir/setup"
+setup_lock_owner="bootstrap-host:$$"
+temp_dir=""
+
+claim_setup_lock() {
+  mkdir -p "$state_dir"
+  if /bin/mkdir "$setup_lock_dir" 2>/dev/null; then
+    print -r -- "$setup_lock_owner" > "$setup_lock_dir/owner"
+    return
+  fi
+  local owner=unknown
+  [[ -f "$setup_lock_dir/owner" ]] && owner=$(<"$setup_lock_dir/owner")
+  print -u2 -r -- "BLOCKED: host setup is already owned by $owner"
+  exit 2
+}
+
+release_setup_lock() {
+  local owner=""
+  [[ -f "$setup_lock_dir/owner" ]] && owner=$(<"$setup_lock_dir/owner")
+  if [[ "$owner" == "$setup_lock_owner" ]]; then
+    /bin/rm -f "$setup_lock_dir/owner"
+    /bin/rmdir "$setup_lock_dir" 2>/dev/null || true
+  fi
+}
+
+cleanup_bootstrap() {
+  if [[ -n "$temp_dir" && "$temp_dir" == /tmp/maclab-* && -d "$temp_dir" ]]; then
+    /bin/rm -rf -- "$temp_dir"
+  fi
+  release_setup_lock
+}
+
+need() {
+  command -v "$1" >/dev/null 2>&1 || {
+    print -u2 -r -- "BLOCKED: required host command is missing: $1"
+    exit 2
+  }
+}
+
+download_verified() {
+  local url=$1 expected=$2 destination=$3 expected_size=${4:-} actual actual_size partial="$3.partial.$$"
+  if [[ -f "$destination" ]]; then
+    if [[ -n "$expected_size" ]]; then
+      actual_size=$(/usr/bin/stat -f %z "$destination")
+      [[ "$actual_size" == "$expected_size" ]] || /bin/rm -f "$destination"
+    fi
+  fi
+  if [[ -f "$destination" ]]; then
+    actual=$(/usr/bin/shasum -a 256 "$destination" | /usr/bin/awk '{print $1}')
+    if [[ "$actual" == "$expected" ]]; then
+      return
+    fi
+    /bin/rm -f "$destination"
+  fi
+  print -r -- "Downloading ${destination:t}"
+  /bin/rm -f "$partial"
+  /usr/bin/curl --fail --location --retry 3 --output "$partial" "$url" || {
+    /bin/rm -f "$partial"
+    print -u2 -r -- "BLOCKED: download failed for $url"
+    exit 2
+  }
+  if [[ -n "$expected_size" ]]; then
+    actual_size=$(/usr/bin/stat -f %z "$partial")
+    [[ "$actual_size" == "$expected_size" ]] || {
+      /bin/rm -f "$partial"
+      print -u2 -r -- "BLOCKED: size mismatch for $url"
+      exit 2
+    }
+  fi
+  actual=$(/usr/bin/shasum -a 256 "$partial" | /usr/bin/awk '{print $1}')
+  [[ "$actual" == "$expected" ]] || {
+    /bin/rm -f "$partial"
+    print -u2 -r -- "BLOCKED: checksum mismatch for $url"
+    exit 2
+  }
+  /bin/mv "$partial" "$destination"
+}
+
+team_id() {
+  /usr/bin/codesign -dv --verbose=4 "$1" 2>&1 | /usr/bin/sed -n 's/^TeamIdentifier=//p' | /usr/bin/head -1
+}
+
+need /usr/bin/curl
+need /usr/bin/shasum
+need /usr/bin/ssh-keygen
+
+claim_setup_lock
+trap cleanup_bootstrap EXIT INT TERM
+
+mkdir -p "$downloads_dir" "$config_dir"
+chmod 700 "$config_dir"
+
+if [[ "$platform" == windows ]]; then
+  need /usr/bin/stat
+  need /usr/bin/unzip
+  need /usr/libexec/PlistBuddy
+
+  [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || {
+    print -u2 "BLOCKED: Windows ARM64 templates require Apple Silicon macOS"
+    exit 2
+  }
+  fusion_app=${MACLAB_FUSION_APP:-/Applications/VMware Fusion.app}
+  fusion_info="$fusion_app/Contents/Info.plist"
+  vmrun=${MACLAB_VMRUN_BIN:-$fusion_app/Contents/Library/vmrun}
+  vmcli=${MACLAB_VMCLI_BIN:-$fusion_app/Contents/Library/vmcli}
+  [[ -f "$fusion_info" && -x "$vmrun" && -x "$vmcli" ]] || {
+    print -u2 -r -- "BLOCKED: VMware Fusion $MACLAB_FUSION_MIN_BUNDLE_VERSION or newer, vmcli, and vmrun inventory are required"
+    exit 2
+  }
+  source "$MACLAB_HOME/libexec/windows-fusion.zsh"
+  fusion_version=$(windows_fusion_capabilities) || exit 2
+  fusion_build=$(windows_fusion_bundle_build || true)
+
+  windows_iso="$downloads_dir/$MACLAB_WINDOWS_ISO_FILENAME"
+  winapp_archive="$downloads_dir/$MACLAB_WINAPP_ARM64_FILENAME"
+  download_verified "$MACLAB_WINDOWS_ISO_URL" "$MACLAB_WINDOWS_ISO_SHA256" "$windows_iso" "$MACLAB_WINDOWS_ISO_SIZE"
+  download_verified "$MACLAB_WINAPP_ARM64_URL" "$MACLAB_WINAPP_ARM64_SHA256" "$winapp_archive" "$MACLAB_WINAPP_ARM64_SIZE"
+  /usr/bin/unzip -tq "$winapp_archive" >/dev/null || {
+    print -u2 "BLOCKED: WinApp archive is not a valid zip"
+    exit 2
+  }
+
+  if [[ ! -f "$key" ]]; then
+    /usr/bin/ssh-keygen -q -t ed25519 -N '' -C maclab-windows-arm64-v1 -f "$key"
+  fi
+  [[ -f "$key.pub" ]] || { print -u2 "BLOCKED: SSH public key is missing: $key.pub"; exit 2; }
+  chmod 600 "$key"
+  chmod 644 "$key.pub"
+
+  print -r -- "PASS: pinned Windows host prerequisites are ready"
+  print -r -- "FUSION_APP=$fusion_app"
+  print -r -- "FUSION_VERSION=$fusion_version"
+  print -r -- "FUSION_BUILD=$fusion_build"
+  print -r -- "VMCLI_BIN=$vmcli"
+  print -r -- "VMRUN_BIN=$vmrun"
+  print -r -- "WINDOWS_ISO=$windows_iso"
+  print -r -- "WINAPP_ARCHIVE=$winapp_archive"
+  print -r -- "SSH_KEY=$key"
+  exit 0
+fi
+
+need /usr/bin/tar
+need /usr/bin/ditto
+[[ "$platform" == macos ]] && need /usr/bin/codesign
+
+tart_archive="$downloads_dir/tart-$MACLAB_TART_VERSION.tar.gz"
+peekaboo_app_archive="$downloads_dir/Peekaboo-$MACLAB_PEEKABOO_VERSION.app.zip"
+peekaboo_cli_archive="$downloads_dir/peekaboo-$MACLAB_PEEKABOO_VERSION-macos-universal.tar.gz"
+
+download_verified "$MACLAB_TART_RELEASE_URL" "$MACLAB_TART_ARCHIVE_SHA256" "$tart_archive"
+if [[ "$platform" == macos ]]; then
+  download_verified "$MACLAB_PEEKABOO_APP_URL" "$MACLAB_PEEKABOO_APP_SHA256" "$peekaboo_app_archive"
+  download_verified "$MACLAB_PEEKABOO_CLI_URL" "$MACLAB_PEEKABOO_CLI_SHA256" "$peekaboo_cli_archive"
+fi
+
+if [[ ! -x "$tart_dir/tart.app/Contents/MacOS/tart" ]]; then
+  temp_dir=$(mktemp -d /tmp/maclab-tart.XXXXXX)
+  /usr/bin/tar -xzf "$tart_archive" -C "$temp_dir"
+  app=$(/usr/bin/find "$temp_dir" -maxdepth 3 -type d -name tart.app -print -quit)
+  [[ -n "$app" ]] || { print -u2 "BLOCKED: Tart archive contains no tart.app"; exit 2; }
+  /bin/rm -rf "$tart_dir"
+  mkdir -p "$tart_dir"
+  /usr/bin/ditto "$app" "$tart_dir/tart.app"
+  /bin/rm -rf "$temp_dir"
+  temp_dir=""
+fi
+tart_binary="$tart_dir/tart.app/Contents/MacOS/tart"
+[[ "$($tart_binary --version)" == "$MACLAB_TART_VERSION" ]] || {
+  print -u2 -r -- "BLOCKED: extracted Tart version is not $MACLAB_TART_VERSION"
+  exit 2
+}
+
+if [[ "$platform" == macos ]]; then
+  if [[ ! -d "$peekaboo_dir/Peekaboo.app" || ! -x "$peekaboo_dir/peekaboo" ]]; then
+    temp_dir=$(mktemp -d /tmp/maclab-peekaboo.XXXXXX)
+    mkdir -p "$temp_dir/app" "$temp_dir/cli"
+    /usr/bin/ditto -x -k "$peekaboo_app_archive" "$temp_dir/app"
+    /usr/bin/tar -xzf "$peekaboo_cli_archive" -C "$temp_dir/cli"
+    app=$(/usr/bin/find "$temp_dir/app" -maxdepth 4 -type d -name Peekaboo.app -print -quit)
+    cli=$(/usr/bin/find "$temp_dir/cli" -maxdepth 4 -type f -name peekaboo -perm +111 -print -quit)
+    [[ -n "$app" && -n "$cli" ]] || { print -u2 "BLOCKED: Peekaboo archives have an unexpected layout"; exit 2; }
+    /bin/rm -rf "$peekaboo_dir"
+    mkdir -p "$peekaboo_dir"
+    /usr/bin/ditto "$app" "$peekaboo_dir/Peekaboo.app"
+    /usr/bin/ditto "$cli" "$peekaboo_dir/peekaboo"
+    /bin/chmod 755 "$peekaboo_dir/peekaboo"
+    /bin/rm -rf "$temp_dir"
+    temp_dir=""
+  fi
+
+  for signed_item in "$peekaboo_dir/Peekaboo.app" "$peekaboo_dir/peekaboo"; do
+    /usr/bin/codesign --verify --deep --strict "$signed_item"
+    [[ "$(team_id "$signed_item")" == "$MACLAB_PEEKABOO_TEAM_ID" ]] || {
+      print -u2 -r -- "BLOCKED: unexpected Peekaboo Team ID for $signed_item"
+      exit 2
+    }
+  done
+  cli_version=$($peekaboo_dir/peekaboo --version | /usr/bin/head -1)
+  [[ "$cli_version" == *"$MACLAB_PEEKABOO_VERSION"* ]] || {
+    print -u2 -r -- "BLOCKED: extracted Peekaboo CLI is not $MACLAB_PEEKABOO_VERSION"
+    exit 2
+  }
+fi
+
+if [[ ! -f "$key" ]]; then
+  /usr/bin/ssh-keygen -q -t ed25519 -N '' -C maclab-tahoe-v1 -f "$key"
+fi
+[[ -f "$key.pub" ]] || { print -u2 "BLOCKED: SSH public key is missing: $key.pub"; exit 2; }
+chmod 600 "$key"
+chmod 644 "$key.pub"
+
+print -r -- "PASS: pinned host tools are ready"
+print -r -- "TART_BIN=$tart_binary"
+if [[ "$platform" == macos ]]; then
+  print -r -- "PEEKABOO_APP=$peekaboo_dir/Peekaboo.app"
+  print -r -- "PEEKABOO_CLI=$peekaboo_dir/peekaboo"
+fi
+print -r -- "SSH_KEY=$key"

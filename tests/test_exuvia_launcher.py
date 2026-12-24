@@ -1,0 +1,515 @@
+#!/usr/bin/env python3
+"""Exercise the Exuvia launcher's process boundary without starting a VM."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / 'skills/exuvia/scripts'
+verify_video = runpy.run_path(str(SCRIPTS / 'run.py'))['verify_video']
+FIXTURE_SHA256 = hashlib.sha256(b'fixture').hexdigest()
+SAVED = {'status': 'saved', 'path': 'evidence/recording.mp4', 'bytes': 5,
+         'sha256': hashlib.sha256(b'video').hexdigest()}
+
+
+class LauncherTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='exuvia scripts ')
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.repo = self.root / 'app $(touch unwanted)'
+        self.repo.mkdir()
+        (self.repo / 'test protocol.md').write_text('Owned fixture test.\n')
+        (self.repo / 'App file.exe').write_bytes(b'fixture')
+        (self.repo / 'App.deb').write_bytes(b'fixture')
+        (self.repo / 'App.AppImage').write_bytes(b'fixture')
+        (self.repo / 'App.zip').write_bytes(b'fixture')
+        self.harness = self.root / 'exuvia'
+        for filename in ('bin/exuvia', 'docs/runner.md', 'tests/run-result.schema.json'):
+            path = self.harness / filename
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('{}')
+        self.output = self.root / 'executor output'
+        self.codex = self.root / 'fake codex'
+        self.fake()
+
+    def fake(self, exit_code=0, result='verified', cleanup='deleted', run_fields=None, result_fields=None,
+             recording=None):
+        write_result = f'output.write_text({result!r})\n' if result is not None else ''
+        if result == 'verified':
+            write_result = (
+                'launch = json.loads((output.parent / "launch.json").read_text())\n'
+                'run = pathlib.Path(launch["state_dir"]) / "runs" / launch["run_id"]\n'
+                'run.mkdir(parents=True)\n'
+                'identity = {k: launch[k] for k in ("platform", "run_id")}\n'
+                f'state = dict(identity, status={cleanup!r}, outcome="PASS", result_dir=str(run))\n'
+                f'state.update({run_fields or {}!r})\n'
+                '(run / "evidence").mkdir()\n'
+                f'recording = {recording!r}\n'
+                'if recording is not None:\n'
+                '    (run / "evidence/recording.mp4").write_bytes(recording)\n'
+                'if state.get("video") == {"status": "omitted"}:\n'
+                '    (run / ".video").mkdir()\n'
+                '    (run / ".video/stopped").touch()\n'
+                '    (run / ".video/discard").touch()\n'
+                '(run / "state.json").write_text(json.dumps(state))\n'
+                'verdict = dict(identity, status="PASS")\n'
+                f'verdict.update({result_fields or {}!r})\n'
+                'for name in ("report", "timeline"):\n'
+                '    doc = run / (name + ".md")\n'
+                '    doc.write_text("Fixture")\n'
+                '    verdict[name + "_path"] = str(doc)\n'
+                'output.write_text(json.dumps(verdict))\n')
+        self.codex.write_text(
+            '#!' + sys.executable + '\n'
+            'import json, os, pathlib, sys\n'
+            'args = sys.argv[1:]\n'
+            'output = pathlib.Path(args[args.index("-o") + 1])\n'
+            'record = {"argv": args, "prompt": sys.stdin.read(), "cwd": os.getcwd(), '
+            '"session": os.getsid(0), "pid": os.getpid(), "harness": os.environ.get("MACLAB_HOME"), '
+            '"state_dir": os.environ.get("MACLAB_STATE_DIR")}\n'
+            '(output.parent / "observed.json").write_text(json.dumps(record))\n'
+            'print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"Fixture inspected."}}))\n'
+            'print("fixture stderr", file=sys.stderr)\n'
+            + write_result
+            + f'sys.exit({exit_code})\n')
+        self.codex.chmod(0o700)
+
+    def launch(self, *extra, saved=True, platform='windows', artifact='App file.exe'):
+        return subprocess.run([
+            sys.executable, str(SCRIPTS / 'run.py'), '--repo', str(self.repo),
+            '--platform', platform, *(['--protocol', 'test protocol.md'] if saved else []),
+            '--artifact', artifact, '--harness', str(self.harness),
+            '--output-dir', str(self.output), '--codex-bin', str(self.codex), *extra,
+        ], capture_output=True, text=True, timeout=10,
+           env={**os.environ, 'MACLAB_HOME': str(self.root / 'other checkout'),
+                'MACLAB_STATE_DIR': str(self.harness / '.state')})
+
+    def status(self):
+        result = subprocess.run([
+            sys.executable, str(SCRIPTS / 'status.py'), str(self.output),
+            '--wait-seconds', '5',
+        ], capture_output=True, text=True, timeout=10, check=True)
+        return json.loads(result.stdout)
+
+    def test_repo_skill_and_launcher_use_their_own_checkout(self):
+        skill = ROOT / '.agents/skills/exuvia'
+        self.assertTrue(skill.is_symlink())
+        self.assertFalse(Path(os.readlink(skill)).is_absolute())
+        self.assertTrue(skill.samefile(SCRIPTS.parent))
+        self.assertTrue((skill / 'SKILL.md').is_file())
+        self.assertEqual((skill / 'run-result.schema.json').read_bytes(),
+                         (ROOT / 'tests/run-result.schema.json').read_bytes())
+        home = self.root / 'empty home'
+        home.mkdir()
+        env = dict(os.environ, HOME=str(home))
+        env.pop('MACLAB_STATE_DIR', None)
+        for scripts in (SCRIPTS, skill / 'scripts'):
+            with self.subTest(scripts=scripts):
+                result = subprocess.run([
+                    sys.executable, str(scripts / 'run.py'), '--dry-run', '--repo', '.',
+                    '--platform', 'linux', '--linux-x64', '--record-video',
+                    '--artifact', 'App.deb', '--codex-bin', str(self.codex),
+                ], cwd=self.repo, env=env, capture_output=True, text=True, timeout=10, check=True)
+                plan = json.loads(result.stdout)
+                self.assertEqual(plan['harness'], str(ROOT))
+                cli_state = subprocess.check_output([ROOT / 'bin/exuvia', 'state-dir'], env=env, text=True)
+                self.assertEqual(plan['state_dir'], cli_state.rstrip('\n'))
+                self.assertEqual(plan['repo'], str(self.repo))
+                self.assertIn(json.dumps(str(ROOT / 'docs/runner.md')), plan['prompt'])
+                self.assertIn(str(ROOT / 'tests/run-result.schema.json'), plan['argv'])
+                self.assertFalse(Path(plan['output_dir']).exists())
+        self.assertEqual(list(home.iterdir()), [])
+
+    def test_existing_state_is_pinned_for_cli_and_launcher(self):
+        env = dict(os.environ, MACLAB_HOME=str(self.harness))
+        env.pop('MACLAB_STATE_DIR', None)
+        config = self.harness / 'config'
+        config.mkdir()
+        (self.harness / 'libexec').mkdir()
+        for name in ('config/pins.zsh', 'libexec/state-dir.zsh', 'bin/exuvia'):
+            shutil.copy2(ROOT / name, self.harness / name)
+        location = config / 'state-dir.local'
+        original = self.root / 'verified state'
+        original.mkdir()
+        symlink = self.root / 'alias'
+        symlink.symlink_to(original, target_is_directory=True)
+        cli = [self.harness / 'bin/exuvia', 'state-dir']
+        launch = [sys.executable, SCRIPTS / 'run.py', '--repo', self.repo, '--harness', self.harness,
+                  '--platform', 'linux', '--artifact', 'App.deb', '--codex-bin', self.codex]
+        for value in (None, original, 'relative', self.root / 'missing', symlink, '/', ''):
+            with self.subTest(value=value):
+                if value is not None:
+                    location.write_text(str(value) + '\n')
+                shell = subprocess.run(cli, env=env, capture_output=True, text=True)
+                preview = subprocess.run([*launch, '--dry-run'], env=env, capture_output=True, text=True)
+                if value is None or value == original:
+                    expected = str(value or self.harness / '.state')
+                    self.assertEqual(shell.stdout.strip(), expected)
+                    plan = json.loads(preview.stdout)
+                    self.assertEqual(plan['state_dir'], expected)
+                    self.assertEqual(Path(plan['output_dir']).parent, Path(expected) / 'executors')
+                    self.assertFalse(Path(plan['output_dir']).exists())
+                else:
+                    self.assertEqual((shell.returncode, preview.returncode), (2, 2))
+        self.assertFalse((self.harness / '.state').exists())
+        location.write_text(str(original) + '\n')
+        subprocess.run([*launch, '--foreground', '--output-dir', self.output], env=env,
+                       capture_output=True, text=True, timeout=10, check=True)
+        record = json.loads((self.output / 'observed.json').read_text())
+        self.assertEqual(record['state_dir'], str(original))
+
+    def test_standalone_copy_uses_current_users_conventional_checkout(self):
+        home = self.root / 'another user'
+        copied = home / '.agents/skills/exuvia/scripts/run.py'
+        copied.parent.mkdir(parents=True)
+        shutil.copyfile(SCRIPTS / 'run.py', copied)
+        conventional = home / 'Projects/exuvia'
+        shutil.copytree(self.harness, conventional)
+        result = subprocess.run([
+            sys.executable, str(copied), '--dry-run', '--repo', '.', '--platform', 'linux',
+            '--artifact', 'App.deb', '--codex-bin', str(self.codex),
+        ], cwd=self.repo, env=dict(os.environ, HOME=str(home)), capture_output=True,
+           text=True, timeout=10, check=True)
+        self.assertEqual(json.loads(result.stdout)['harness'], str(conventional))
+
+    def test_background_defaults_and_literal_paths(self):
+        launched = self.launch()
+        self.assertEqual(launched.returncode, 0, launched.stderr)
+        info = json.loads(launched.stdout)
+        state = self.status()
+        self.assertEqual(state['state'], 'completed')
+        self.assertEqual(state['result']['status'], 'PASS')
+        observed = json.loads((self.output / 'observed.json').read_text())
+        args = observed['argv']
+        self.assertEqual(args[args.index('--model') + 1], 'gpt-6-astra')
+        self.assertEqual(args[args.index('--effort') + 1], 'low')
+        self.assertEqual(args[-1], '-')
+        self.assertEqual(observed['cwd'], str(self.repo))
+        self.assertEqual(observed['harness'], str(self.harness))
+        self.assertIn(json.dumps(str(self.repo / 'App file.exe')), observed['prompt'])
+        self.assertIn('platform windows', observed['prompt'])
+        self.assertNotIn('--record-video', observed['prompt'])
+        self.assertNotIn('video', state['run'])
+        self.assertEqual(observed['session'], info['worker_pid'])
+        self.assertNotEqual(observed['session'], observed['pid'])
+        self.assertEqual(state['recent'], ['Fixture inspected.'])
+        self.assertIn('fixture stderr', (self.output / 'codex.err').read_text())
+        self.assertEqual(self.output.stat().st_mode & 0o777, 0o700)
+        self.assertFalse((self.repo / 'unwanted').exists())
+
+    def test_overrides_and_foreground(self):
+        launched = self.launch('--foreground', '--model', 'chosen-model', '--reasoning', 'high',
+                               '--codex-bin', os.path.relpath(self.codex))
+        self.assertEqual(launched.returncode, 0, launched.stderr)
+        state = self.status()
+        self.assertEqual((state['model'], state['reasoning']), ('chosen-model', 'high'))
+        args = json.loads((self.output / 'observed.json').read_text())['argv']
+        self.assertEqual(args[args.index('--model') + 1], 'chosen-model')
+        self.assertEqual(args[args.index('--effort') + 1], 'high')
+
+    def test_video_request_only_affects_new_run(self):
+        for platform, artifact, flags in [('macos', 'App.zip', []), ('windows', 'App file.exe', []),
+                                          ('linux', 'App.deb', []), ('linux', 'App.AppImage', ['--linux-x64'])]:
+            with self.subTest(platform=platform, flags=flags):
+                launched = self.launch('--dry-run', '--record-video', *flags, platform=platform, artifact=artifact,
+                                       saved=platform == 'windows')
+                self.assertEqual(launched.returncode, 0, launched.stderr)
+                plan = json.loads(launched.stdout)
+                self.assertTrue(plan['record_video'])
+                target = ' '.join([platform, *flags, '--record-video'])
+                self.assertIn('new-run --platform ' + target + ' --run-id ' + plan['run_id'], plan['prompt'])
+                self.assertEqual(plan['prompt'].count('--record-video'), 1)
+                self.assertNotIn('--record-video', plan['argv'])
+                if plan['generated_protocol']:
+                    self.assertIn('guest-only video', plan['generated_protocol'])
+                self.assertFalse(self.output.exists())
+
+    def test_video_pass_requires_saved_file_or_confirmed_secret_omission(self):
+        for name, metadata, secret, recording, valid in [
+                ('saved', SAVED, False, b'video', True),
+                ('omitted', {'status': 'omitted'}, True, None, True),
+                ('missing-file', SAVED, False, None, False),
+                ('corrupted', SAVED, False, b'VIDEO', False),
+                ('no-digest', {k: v for k, v in SAVED.items() if k != 'sha256'}, False, b'video', False),
+                ('failed', {'status': 'failed'}, False, None, False),
+                ('missing-state', None, False, None, False),
+                ('invalid-omission', {'status': 'omitted'}, 'true', None, False),
+                ('retained', {'status': 'omitted'}, True, b'video', False),
+                ('saved-secret', SAVED, True, b'video', False)]:
+            with self.subTest(name=name):
+                self.output = self.root / name
+                self.fake(run_fields={'secret_bearing': secret, 'video': metadata}, recording=recording)
+                launched = self.launch('--record-video', '--foreground')
+                self.assertEqual(launched.returncode, 0 if valid else 2, launched.stderr)
+                status = self.status()
+                self.assertTrue(status['record_video'])
+                if valid:
+                    self.assertEqual(status['run']['video'], {k: v for k, v in metadata.items() if k != 'sha256'})
+                    self.assertEqual(status['result']['status'], 'PASS')
+                else:
+                    self.assertNotIn('result', status)
+                    self.assertIn('video', status['process']['error'])
+
+    def test_video_rejects_bad_metadata_and_unsafe_files(self):
+        state = dict(result_dir=str(self.root), secret_bearing=False, video=SAVED)
+        path = self.root / SAVED['path']
+        path.parent.mkdir()
+        with self.assertRaises(ValueError):
+            verify_video(dict(state, secret_bearing=True, video={'status': 'omitted', 'path': '../recording.mp4'}))
+        path.write_bytes(b'video')
+        for changes in [{'path': '../recording.mp4'}, {'path': str(path)}, {'bytes': 4},
+                        {'bytes': 5.0}, {'sha256': SAVED['sha256'].upper()},
+                        {'status': 'recording'}, {'status': 'requested'}]:
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                verify_video(dict(state, video={**SAVED, **changes}))
+        path.write_bytes(b'')
+        with self.assertRaises(ValueError):
+            verify_video(dict(state, video={**SAVED, 'bytes': 0}))
+        path.unlink()
+        path.mkdir()
+        with self.assertRaises(ValueError):
+            verify_video(dict(state, video={**SAVED, 'bytes': path.stat().st_size}))
+        path.rmdir()
+        other = self.root / 'other'
+        other.mkdir()
+        copy = other / path.name
+        copy.write_bytes(b'video')
+        path.symlink_to(copy)
+        with self.assertRaises(ValueError):
+            verify_video(state)
+        copy.unlink()
+        with self.assertRaises(ValueError):
+            verify_video(dict(state, secret_bearing=True, video={'status': 'omitted'}))
+        path.unlink()
+        path.parent.rmdir()
+        copy.write_bytes(b'video')
+        path.parent.symlink_to(other)
+        with self.assertRaises(ValueError):
+            verify_video(state)
+
+    def test_video_checks_the_entire_recording(self):
+        data = b'a' * (1024 * 1024) + b'b'
+        path = self.root / SAVED['path']
+        path.parent.mkdir()
+        path.write_bytes(data)
+        video = dict(SAVED, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+        state = dict(result_dir=str(self.root), secret_bearing=False, video=video)
+        verify_video(state)
+        with path.open('r+b') as out:
+            out.seek(-1, os.SEEK_END)
+            out.write(b'c')
+        with self.assertRaises(ValueError):
+            verify_video(state)
+
+    def test_secret_omission_rejects_temporary_media(self):
+        state = dict(result_dir=str(self.root), secret_bearing=True, video={'status': 'omitted'})
+        work = self.root / '.video'
+        work.mkdir()
+        with self.assertRaises(ValueError):
+            verify_video(state)
+        (work / 'discard').touch()
+        with self.assertRaises(ValueError):
+            verify_video(state)
+        (work / 'stopped').touch()
+        verify_video(state)
+        with self.assertRaises(ValueError):
+            verify_video(dict(state, video=dict(SAVED, status='omitted')))
+        for name in ('partial.mp4', 'frame.png', 'failure.json', 'complete'):
+            media = work / name
+            media.write_bytes(b'video')
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                verify_video(state)
+            media.unlink()
+            media.symlink_to(work / 'missing')
+            with self.subTest(dangling=name), self.assertRaises(ValueError):
+                verify_video(state)
+            media.unlink()
+        (work / 'discard').unlink()
+        (work / 'stopped').unlink()
+        work.rmdir()
+        work.symlink_to(self.repo)
+        with self.assertRaises(ValueError):
+            verify_video(state)
+
+    def test_linux_x64_requires_linux(self):
+        for platform in ('windows', 'macos'):
+            with self.subTest(platform=platform):
+                launched = self.launch('--linux-x64', platform=platform)
+                self.assertEqual(launched.returncode, 2)
+                self.assertIn('--linux-x64 requires --platform linux', launched.stderr)
+                self.assertFalse(self.output.exists())
+
+    def test_linux_x64_launch_and_status(self):
+        for filename, arch, saved in [('App.deb', 'amd64', True), ('App.AppImage', 'x86_64', False)]:
+            with self.subTest(filename=filename):
+                self.output = self.root / arch
+                self.fake(run_fields=dict(linux_x64=True, execution_host='local', hypervisor='tart',
+                                          architecture='aarch64', artifact_architecture=arch,
+                                          x64_emulated_smoke=True, artifact_transferred_sha256=FIXTURE_SHA256),
+                          result_fields={'artifact': {'architecture': arch, 'sha256': FIXTURE_SHA256}})
+                launched = self.launch('--linux-x64', '--foreground', saved=saved,
+                                       platform='linux', artifact=filename)
+                self.assertEqual(launched.returncode, 0, launched.stderr)
+                launch = json.loads((self.output / 'launch.json').read_text())
+                prompt = json.loads((self.output / 'observed.json').read_text())['prompt']
+                self.assertTrue(launch['linux_x64'])
+                self.assertIn('new-run --platform linux --linux-x64 --run-id ' + launch['run_id'], prompt)
+                self.assertEqual(prompt.count('--linux-x64'), 1)
+                self.assertIn('Rosetta', prompt)
+                self.assertIn('artifact_transferred_sha256', prompt)
+                if not saved:
+                    self.assertIn('Rosetta', Path(launch['protocol']).read_text())
+                status = self.status()
+                self.assertEqual(status['result']['status'], 'PASS')
+                self.assertTrue(status['linux_x64'])
+                self.assertTrue(status['run']['linux_x64'])
+                self.assertTrue(status['run']['x64_emulated_smoke'])
+                self.assertEqual(status['run']['artifact_architecture'], arch)
+
+    def test_native_linux_remains_the_default(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                self.output = self.root / str(legacy)
+                self.fake(run_fields={} if legacy else dict(linux_x64=False, x64_emulated_smoke=False))
+                launched = self.launch('--foreground', platform='linux', artifact='App.deb')
+                self.assertEqual(launched.returncode, 0, launched.stderr)
+                self.assertNotIn('--linux-x64', (self.output / 'prompt.txt').read_text())
+                self.assertFalse(self.status()['linux_x64'])
+
+    def test_linux_rejects_mismatched_mode_and_architecture(self):
+        translated = dict(linux_x64=True, execution_host='local', hypervisor='tart',
+                          architecture='aarch64', artifact_architecture='amd64', x64_emulated_smoke=True,
+                          artifact_transferred_sha256=FIXTURE_SHA256)
+        for name, changes, result_arch in [
+                ('unrequested', {}, 'amd64'),
+                ('fallback', {'linux_x64': False, 'x64_emulated_smoke': False}, 'amd64'),
+                ('missing-proof', {'x64_emulated_smoke': False}, 'amd64'),
+                ('invalid-proof', {'linux_x64': 'true'}, 'amd64'),
+                ('wrong-guest', {'architecture': 'x86_64'}, 'amd64'),
+                ('wrong-package', {'artifact_architecture': 'all'}, 'all'),
+                ('wrong-verdict', {}, 'arm64')]:
+            with self.subTest(name=name):
+                self.output = self.root / name
+                self.fake(run_fields={**translated, **changes},
+                          result_fields={'artifact': {'architecture': result_arch, 'sha256': FIXTURE_SHA256}})
+                flags = [] if name == 'unrequested' else ['--linux-x64']
+                launched = self.launch('--foreground', *flags, platform='linux', artifact='App.deb')
+                self.assertEqual(launched.returncode, 2)
+                status = self.status()
+                self.assertEqual(status['state'], 'executor_failed')
+                self.assertNotIn('result', status)
+                self.assertIn('Linux', status['process']['error'])
+
+    def test_linux_x64_requires_guest_and_result_checksums_matching_input(self):
+        wrong = '0' * 64
+        for name, transferred, reported in [('unverified', None, FIXTURE_SHA256),
+                                            ('wrong-transfer', wrong, FIXTURE_SHA256),
+                                            ('wrong-verdict', FIXTURE_SHA256, wrong),
+                                            ('different-input', wrong, wrong)]:
+            with self.subTest(name=name):
+                self.output = self.root / name
+                fields = dict(linux_x64=True, execution_host='local', hypervisor='tart', architecture='aarch64',
+                              artifact_architecture='amd64', x64_emulated_smoke=True)
+                if transferred is not None:
+                    fields['artifact_transferred_sha256'] = transferred
+                self.fake(run_fields=fields, result_fields={'artifact': {'architecture': 'amd64', 'sha256': reported}})
+                launched = self.launch('--foreground', '--linux-x64', platform='linux', artifact='App.deb')
+                self.assertEqual(launched.returncode, 2)
+                status = self.status()
+                self.assertNotIn('result', status)
+                self.assertIn('checksum', status['process']['error'])
+
+    def test_smoke_creates_a_private_local_request_and_tracks_its_run(self):
+        launched = self.launch('--app-name', 'App', '--foreground', saved=False)
+        self.assertEqual(launched.returncode, 0, launched.stderr)
+        launch = json.loads((self.output / 'launch.json').read_text())
+        self.assertEqual(launch['mode'], 'smoke')
+        self.assertEqual(Path(launch['protocol']), self.output / 'request.md')
+        self.assertIn('App', Path(launch['protocol']).read_text())
+        self.assertFalse((self.repo / 'request.md').exists())
+        self.assertIn(launch['run_id'], (self.output / 'prompt.txt').read_text())
+        state = self.harness / '.state/runs' / launch['run_id'] / 'state.json'
+        state.write_text('')
+        self.assertNotIn('run', self.status())
+        state.write_text('{"status":"deleted","execution_host":"local","secret_aliases":["omit"]}')
+        self.assertEqual(self.status()['run'], {'status': 'deleted', 'execution_host': 'local'})
+
+    def test_one_off_requires_scope_and_windows_name(self):
+        for args in ([], ['--mode', 'regression'], ['--mode', 'investigate', '--app-name', 'App'],
+                     ['--app-name', '--silent'], ['--artifact', 'test protocol.md']):
+            with self.subTest(args=args):
+                self.assertEqual(self.launch(*args, saved=False).returncode, 2)
+                self.assertFalse(self.output.exists())
+        launched = self.launch('--mode', 'investigate', '--request', 'Reproduce a blank settings page.',
+                               '--app-name', 'App', '--dry-run', saved=False)
+        self.assertEqual(launched.returncode, 0, launched.stderr)
+        self.assertIn('blank settings page', json.loads(launched.stdout)['generated_protocol'])
+        self.assertFalse(self.output.exists())
+
+    def test_executor_failure_has_no_fabricated_verdict(self):
+        self.fake(exit_code=7, result=None)
+        launched = self.launch('--foreground')
+        self.assertEqual(launched.returncode, 7)
+        state = self.status()
+        self.assertEqual(state['state'], 'executor_failed')
+        self.assertEqual(state['process']['exit_code'], 7)
+        self.assertNotIn('result', state)
+
+    def test_zero_exit_with_invalid_result_is_failure(self):
+        for result in ('not JSON', '[]', '{"status":"UNKNOWN"}'):
+            with self.subTest(result=result):
+                self.output = self.root / ('invalid-' + str(len(result)))
+                self.fake(result=result)
+                launched = self.launch('--foreground')
+                self.assertEqual(launched.returncode, 2, launched.stderr)
+                state = self.status()
+                self.assertEqual(state['state'], 'executor_failed')
+                self.assertIn('error', state['process'])
+
+    def test_pass_requires_matching_run_and_proven_cleanup(self):
+        for scenario in ('other-run', 'cleanup_failed'):
+            with self.subTest(scenario=scenario):
+                self.output = self.root / scenario
+                if scenario == 'other-run':
+                    self.fake(result='{"status":"PASS_WITH_RETRY","run_id":"other"}')
+                else:
+                    self.fake(cleanup=scenario)
+                self.assertEqual(self.launch('--foreground').returncode, 2)
+                state = self.status()
+                self.assertEqual(state['state'], 'executor_failed')
+                self.assertNotIn('result', state)
+                self.assertNotIn('verdict', state['process'])
+
+    def test_refuses_existing_output(self):
+        self.output.mkdir()
+        marker = self.output / 'keep'
+        marker.write_text('existing evidence')
+        launched = self.launch()
+        self.assertEqual(launched.returncode, 2)
+        self.assertEqual(marker.read_text(), 'existing evidence')
+        self.assertEqual(list(self.output.iterdir()), [marker])
+
+    def test_dry_run_creates_nothing(self):
+        launched = self.launch('--dry-run')
+        self.assertEqual(launched.returncode, 0, launched.stderr)
+        self.assertEqual(json.loads(launched.stdout)['reasoning'], 'low')
+        self.assertFalse(self.output.exists())
+
+    def test_application_failure_is_completed_executor(self):
+        self.fake(result='{"status":"FAIL","summary":"Visible assertion failed"}')
+        self.assertEqual(self.launch('--foreground').returncode, 0)
+        state = self.status()
+        self.assertEqual(state['state'], 'completed')
+        self.assertEqual(state['result']['status'], 'FAIL')
+
+
+if __name__ == '__main__':
+    unittest.main()

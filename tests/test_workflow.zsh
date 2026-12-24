@@ -1,0 +1,194 @@
+#!/bin/zsh
+set -euo pipefail
+unset MACLAB_TARGETS_FILE
+typeset -gr MACLAB_HOME=${0:A:h:h}
+temp=$(mktemp -d /tmp/maclab-workflow.XXXXXX)
+trap '/bin/rm -rf "$temp"' EXIT INT TERM
+source "$MACLAB_HOME/tests/platform_test_helpers.zsh"
+platform_test_setup
+export MACLAB_UI_TIMEOUT_SECONDS=5 MACLAB_SSH_TIMEOUT_SECONDS=5
+touch "$temp/fixture.zip"
+summary=$(jq -c --arg app "Fixture" --arg base ready -f "$MACLAB_HOME/libexec/observe.jq" <<'JSON'
+{"data":{"ui_elements":[
+  {"id":"field","raw":{"value":"accepted"}},
+  {"id":"secure","raw":{"value":"omit-me","isPassword":true}},
+  {"id":"mac","role_description":"secure text field","value":"omit-me"}
+]}}
+JSON
+)
+jq -e '.controls[0].value == "accepted" and (.controls[1:] | all(has("value") | not))' <<< "$summary" >/dev/null
+for arch in all amd64; do
+  print -r -- "Architecture: $arch" > "$temp/control"
+  /usr/bin/tar -czf "$temp/control.tar.gz" -C "$temp" control
+  /usr/bin/tar -cf "$temp/$arch.deb" -C "$temp" control.tar.gz
+done
+
+exuvia doctor --all > "$temp/doctor"
+for platform in macos linux windows; do
+  assert_file_contains "$temp/doctor" "$platform"
+done
+
+id=$(new_run_for linux local-linux)
+[[ $(jq -r '.hypervisor' "$(state_path "$id")") == tart ]]
+expect_exit 2 exuvia start --run-id "$id" --artifact "$temp/fixture.zip"
+expect_exit 2 exuvia start --run-id "$id" --artifact "$temp/amd64.deb"
+[[ $(jq -r '.status' "$(state_path "$id")") == created ]]
+exuvia start --run-id "$id" --artifact "$temp/all.deb" >/dev/null
+result=$(result_for "$id")
+jq -e '.desktop_uid == 1000 and .app_launched and .launched_app == "Maclab Fixture"' "$(state_path "$id")" >/dev/null
+summary=$(exuvia observe --run-id "$id" --name ready --window-title 'Maclab Fixture')
+jq -e '.window_id == "atspi:0/1" and .controls[0].id == "atspi:0/1/4" and .remaining == 0' <<< "$summary" >/dev/null
+[[ -s "$result/evidence/ready.png" && -s "$result/evidence/ready.json" ]]
+[[ $(grep -c '/usr/bin/id -u admin' "$mock_root/ssh-commands") == 1 ]]
+expect_exit 2 exuvia observe --run-id "$id" --name ready
+expect_exit 64 exuvia observe --run-id "$id" --name ../escape
+expect_exit 2 exuvia observe --run-id "$id" --name wrong --window-title 'Another app'
+MOCK_FAIL_PULL=1 expect_exit 2 exuvia observe --run-id "$id" --name failed-pull
+ln -s "$temp/not-ours" "$result/evidence/unsafe.json"
+expect_exit 2 exuvia observe --run-id "$id" --name unsafe
+[[ ! -e "$temp/not-ours" ]]
+exuvia timeline add --run-id "$id" --name ready --title 'Ready [1]' --description 'Proved *visible* <ready>' --status PASS >/dev/null
+assert_file_contains "$result/timeline.md" '![Ready \[1\]](./evidence/ready.png)'
+assert_file_contains "$result/timeline.md" 'Proved \*visible\* \<ready\>'
+exuvia finish --run-id "$id" --status PASS --summary Done >/dev/null
+assert_file_contains "$mock_root/tart-commands" "stop maclab2-run-linux-$id --timeout 5"
+jq -e '.status == "deleted" and .outcome == "PASS" and .collected_at' "$(state_path "$id")" >/dev/null
+expect_exit 2 exuvia observe --run-id "$id" --name late
+
+# Cleanup must still happen if the caller supplied a bad report path.
+id=$(new_run_for linux missing-details)
+exuvia up --run-id "$id" >/dev/null
+expect_exit 64 exuvia finish --run-id "$id" --status BLOCKED --summary Missing --details-file "$temp/missing"
+[[ $(jq -r '.status' "$(state_path "$id")") == deleted && ! -e "$state/active/linux" ]]
+
+# A failed deletion must never leave a successful report or release ownership.
+id=$(new_run_for linux retry-delete)
+exuvia start --run-id "$id" --artifact "$temp/all.deb" >/dev/null
+MOCK_TART_DELETE_FAIL=1 expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Done
+jq -e '.outcome == "BLOCKED" and .status == "cleanup_failed"' "$(state_path "$id")" >/dev/null
+[[ $(<"$state/active/linux/owner") == "run:$id" ]]
+exuvia cleanup --run-id "$id" >/dev/null
+[[ ! -e "$state/active/linux" ]]
+
+id=$(new_run_for linux retain-grace)
+exuvia up --run-id "$id" >/dev/null
+exuvia down --run-id "$id" --keep-on-failure >/dev/null
+assert_file_contains "$mock_root/tart-commands" "stop maclab2-run-linux-$id --timeout 30"
+exuvia cleanup --run-id "$id" >/dev/null
+
+# A refused destination is not owned, even when it matches the run identity.
+id=$(new_run_for linux collision)
+print -r -- maclab2-run-linux-collision >> "$mock_root/vms"
+expect_exit 2 exuvia start --run-id "$id" --artifact "$temp/all.deb"
+expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Invalid
+assert_file_contains "$mock_root/vms" maclab2-run-linux-collision
+jq -e '.outcome == "BLOCKED"' "$(state_path "$id")" >/dev/null
+
+export MACLAB_SSH_BIN="$MACLAB_HOME/tests/mocks/ssh"
+for consent in other duplicate known; do
+  export MOCK_CONSENT=$consent
+  id=$(new_run_for macos "consent-$consent")
+  if [[ "$consent" != known ]]; then
+    expect_exit 2 exuvia start --run-id "$id" --artifact "$temp/fixture.zip"
+    [[ ! -e "$mock_root/consent-clicked" ]]
+    exuvia finish --run-id "$id" --status BLOCKED --summary "Unexpected dialog" >/dev/null
+    continue
+  fi
+  exuvia start --run-id "$id" --artifact "$temp/fixture.zip" >/dev/null
+  [[ -e "$mock_root/consent-clicked" ]]
+  jq -e '.artifact_architecture == "arm64"' "$(state_path "$id")" >/dev/null
+  summary=$(exuvia observe --run-id "$id" --name fixture)
+  jq -e '.window_id == 49 and .controls[0].label == "Change state"' <<< "$summary" >/dev/null
+  exuvia observe --run-id "$id" --name titled --window-title 'Maclab Fixture' >/dev/null
+  expect_exit 2 exuvia observe --run-id "$id" --name missing --window-title 'No such window'
+  MOCK_MACOS_DUPLICATE_WINDOW=1 expect_exit 2 exuvia observe --run-id "$id" --name duplicate --window-title 'Maclab Fixture'
+  MOCK_MACOS_DUPLICATE_WINDOW=1 exuvia observe --run-id "$id" --name exact --window-title 'Maclab Fixture' --window-id 49 >/dev/null
+  exuvia finish --run-id "$id" --status PASS --summary Done >/dev/null
+  assert_file_contains "$mock_root/tart-commands" "stop maclab2-run-macos-$id --timeout 5"
+  assert_file_contains "$(result_for "$id")/timeline.md" 'consent-after.png'
+done
+
+# A delayed renewal can arrive during installation. Clear it once before
+# launch so the new app never has to compete with Finder for activation.
+/bin/rm "$mock_root/consent-clicked"
+id=$(new_run_for macos install-consent)
+MOCK_CONSENT=install exuvia start --run-id "$id" --artifact "$temp/fixture.zip" >/dev/null
+result=$(result_for "$id")
+[[ -s "$result/evidence/setup-prelaunch.png" && -s "$result/evidence/consent-after.png" ]]
+[[ ! -e "$result/evidence/reactivate.json" ]]
+exuvia finish --run-id "$id" --status PASS --summary Done >/dev/null
+
+# A delayed permission renewal may take focus after activation. Check the
+# recipient independently on click and again before keyboard delivery.
+/bin/rm "$mock_root/consent-clicked"
+id=$(new_run_for macos late-consent)
+MOCK_CONSENT=none exuvia start --run-id "$id" --artifact "$temp/fixture.zip" >/dev/null
+MOCK_CONSENT=known exuvia observe --run-id "$id" --name ready --window-title 'Maclab Fixture' >/dev/null
+[[ -s "$(result_for "$id")/evidence/reactivate.json" && -e "$mock_root/consent-clicked" ]]
+flags=(--app 'Maclab Fixture' --window-title 'Maclab Fixture' --window-id 49 --foreground --no-auto-focus --json)
+MOCK_MACOS_CLICK_TARGET=UserNotificationCenter expect_exit 2 exuvia ui --run-id "$id" -- click --on elem_2 "${flags[@]}"
+exuvia ui --run-id "$id" -- click --on elem_2 "${flags[@]}" >/dev/null
+MOCK_MACOS_BACKGROUND=1 expect_exit 2 exuvia ui --run-id "$id" -- type accepted "${flags[@]}"
+[[ ! -e "$mock_root/mac-typed" ]]
+exuvia ui --run-id "$id" -- type accepted "${flags[@]}" >/dev/null
+[[ -e "$mock_root/mac-typed" ]]
+exuvia finish --run-id "$id" --status PASS --summary Done >/dev/null
+
+# A prompt can also arrive after the screenshot but before the first click.
+# Resolve it before delivering the action. Never replay a click.
+/bin/rm "$mock_root/consent-clicked"
+id=$(new_run_for macos late-click)
+MOCK_CONSENT=none exuvia start --run-id "$id" --artifact "$temp/fixture.zip" >/dev/null
+MOCK_CONSENT=none exuvia observe --run-id "$id" --name ready --window-title 'Maclab Fixture' >/dev/null
+MOCK_CONSENT=known exuvia ui --run-id "$id" -- click --on elem_2 "${flags[@]}" >/dev/null
+[[ -s "$(result_for "$id")/evidence/reactivate.json" && -e "$mock_root/consent-clicked" ]]
+exuvia finish --run-id "$id" --status PASS --summary Done >/dev/null
+
+# A slower installation can leave the prompt in front of the first activation.
+# A transient Finder response requires positive proof that the app took focus.
+/bin/rm "$mock_root/consent-clicked"
+id=$(new_run_for macos activation-consent)
+MOCK_CONSENT=activation exuvia start --run-id "$id" --artifact "$temp/fixture.zip" >/dev/null
+result=$(result_for "$id")
+jq -e '.id == 49 and .front' "$result/evidence/focus-confirmed.json" >/dev/null
+[[ -s "$result/evidence/consent-before.png" && -s "$result/evidence/consent-after.png" ]]
+exuvia finish --run-id "$id" --status PASS --summary Done >/dev/null
+/bin/rm "$mock_root/consent-clicked" "$mock_root/activation-attempted"
+id=$(new_run_for macos unfocused)
+MOCK_CONSENT=activation MOCK_MACOS_BACKGROUND=1 expect_exit 2 exuvia start --run-id "$id" --artifact "$temp/fixture.zip"
+[[ ! -s "$(result_for "$id")/evidence/focus-confirmed.json" ]]
+exuvia finish --run-id "$id" --status BLOCKED --summary Unfocused >/dev/null
+
+# A Finder takeover after the known consent may get one activation retry.
+# A replacement window with the same title still cannot receive input.
+for next_id in 49 50; do
+  /bin/rm -f "$mock_root"/{consent-clicked,activation-attempted,activation-finder,activation-retry}
+  id=$(new_run_for macos "finder-retry-$next_id")
+  result=$(result_for "$id")
+  export MOCK_CONSENT=activation MOCK_MACOS_BACKGROUND=1 MOCK_FINDER_RETRY=$next_id
+  if [[ "$next_id" == 49 ]]; then
+    exuvia start --run-id "$id" --artifact "$temp/fixture.zip" >/dev/null
+    jq -e '.id == 49 and .front' "$result/evidence/focus-confirmed.json" >/dev/null
+    assert_file_contains "$result/timeline.md" "PASS_WITH_RETRY"
+    exuvia finish --run-id "$id" --status PASS_WITH_RETRY --summary Retried >/dev/null
+  else
+    expect_exit 2 exuvia start --run-id "$id" --artifact "$temp/fixture.zip"
+    [[ ! -s "$result/evidence/focus-confirmed.json" ]]
+    exuvia finish --run-id "$id" --status BLOCKED --summary Replaced >/dev/null
+  fi
+  [[ -s "$result/evidence/focus-retry.json" && -s "$result/evidence/focus-before-retry.png" ]]
+  unset MOCK_CONSENT MOCK_MACOS_BACKGROUND MOCK_FINDER_RETRY
+done
+
+# Exercise the full Windows wrapper with the real CRLF guest-output contract.
+export MACLAB_SSH_BIN="$MACLAB_HOME/tests/mocks/ssh-windows"
+id=$(new_run_for windows local-windows)
+touch "$temp/fixture.msi"
+exuvia start --run-id "$id" --artifact "$temp/fixture.msi" >/dev/null
+jq -e '.launched_app == "5150" and (.installed_app | endswith("MaclabFixture.exe"))' "$(state_path "$id")" >/dev/null
+summary=$(exuvia observe --run-id "$id" --name ready --window-title 'Maclab Fixture')
+jq -e '.window_id == "0x00123456" and .controls[0].selector == "PasswordInput"' <<< "$summary" >/dev/null
+jq -e '.arguments[0] == "5150" and .arguments[1] == "title=Maclab Fixture"' "$mock_root/see-requests" >/dev/null
+exuvia finish --run-id "$id" --status PASS --summary Done >/dev/null
+jq -e '.status == "deleted" and .outcome == "PASS"' "$(state_path "$id")" >/dev/null
+print -r -- 'workflow tests passed'

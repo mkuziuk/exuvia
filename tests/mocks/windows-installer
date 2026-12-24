@@ -1,0 +1,34 @@
+#!/bin/zsh
+set -euo pipefail
+
+artifact=${1:-}
+app_name=${2:-Maclab\ Fixture}
+architecture=${MOCK_WINDOWS_PE_ARCH:-arm64}
+case "$architecture" in
+  arm64|x64) ;;
+  *) print -u2 -r -- "BLOCKED: unsupported PE architecture: $architecture"; exit 2 ;;
+esac
+
+# CRLF, because the real helper is PowerShell on the guest and every line it
+# prints ends that way. Emitting bare newlines made this mock kinder than the
+# guest, so a host parser that left the carriage return attached passed every
+# test here and then rejected a correct install on real hardware.
+emit() { printf '%s\r\n' "$1"; }
+
+safe_name=${app_name//[^A-Za-z0-9._-]/-}
+case "$artifact" in
+  *.msi)
+    emit "INSTALLED_APP=C:\\Program Files\\Maclab Fixture\\$safe_name.exe"
+    emit "ARTIFACT_TYPE=msi"
+    ;;
+  *.exe)
+    emit "INSTALLED_APP=C:\\ProgramData\\maclab\\apps\\$safe_name.exe"
+    emit "ARTIFACT_TYPE=portable-exe"
+    ;;
+  *)
+    print -u2 -r -- "BLOCKED: unsupported Windows artifact"
+    exit 2
+    ;;
+esac
+emit "ARTIFACT_ARCHITECTURE=$architecture"
+emit "X64_EMULATED_SMOKE=$([[ "$architecture" == x64 ]] && print true || print false)"

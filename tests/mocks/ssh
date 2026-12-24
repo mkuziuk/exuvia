@@ -1,0 +1,102 @@
+#!/bin/zsh
+set -euo pipefail
+
+joined="$*"
+[[ ${MOCK_SSH_FAIL:-0} != 1 ]] || exit 255
+[[ -z ${MOCK_SSH_SLEEP:-} ]] || /bin/sleep "$MOCK_SSH_SLEEP"
+print -r -- "$joined" >> "${MOCK_MACLAB_ROOT:?}/ssh-commands"
+
+if [[ "$joined" == *'maclab-type-secret.zsh type'* ]]; then
+  /bin/cat > "$MOCK_MACLAB_ROOT/secret-stdin"
+  print -r -- "$joined" > "$MOCK_MACLAB_ROOT/secret-argv"
+  [[ ${MOCK_SECRET_TYPE_FAIL:-0} != 1 ]] || exit 70
+elif [[ "$joined" == *'maclab-type-secret.zsh clear'* ]]; then
+  print -r -- "$joined" >> "$MOCK_MACLAB_ROOT/secret-clear-argv"
+  [[ ${MOCK_SECRET_CLEAR_FAIL:-0} != 1 ]] || exit 71
+elif [[ "$joined" == *'/bin/test -S'* ]]; then
+  [[ ${MOCK_BRIDGE_FAIL:-0} != 1 ]]
+elif [[ "$joined" == *'bridge status --json'* ]]; then
+  if [[ ${MOCK_BRIDGE_FAIL:-0} == 1 ]]; then
+    print -r -- '{"success":true,"data":{"selected":{"source":"local"}}}'
+  else
+    print -r -- '{"success":true,"data":{"selected":{"source":"remote","handshake":{"build":"3.9.8 (3.9.8)","hostKind":"gui"}}}}'
+  fi
+elif [[ "$joined" == *'permissions status --json'* && "$joined" != *'--all-sources'* ]]; then
+  print -r -- '{"success":true,"data":{"permissions":[{"name":"Screen Recording","isGranted":true},{"name":"Accessibility","isGranted":true},{"name":"Event Synthesizing","isGranted":true}]}}'
+elif [[ "$joined" == *'peekaboo see '* ]]; then
+  image=${joined##*--path }
+  image=${image%% *}
+  if [[ "$joined" == *'--mode screen'* ]]; then
+    app=Finder
+    dialog=false
+    elements='[]'
+    if [[ ! -e "$MOCK_MACLAB_ROOT/consent-clicked" && ${MOCK_CONSENT:-none} != none &&
+          ( ${MOCK_CONSENT:-none} != activation || -e "$MOCK_MACLAB_ROOT/activation-attempted" ) &&
+          ( ${MOCK_CONSENT:-none} != install || -e "$MOCK_MACLAB_ROOT/installed" ) ]]; then
+      app=UserNotificationCenter
+      dialog=true
+      elements='[{"id":"elem_5","role":"other","label":"“Peekaboo” is requesting to bypass the system private window picker and directly access your screen and audio."},{"id":"elem_4","role":"button","label":"Allow","is_actionable":true}]'
+      [[ "$MOCK_CONSENT" != other ]] || elements=${elements/Peekaboo/Unrelated}
+      [[ "$MOCK_CONSENT" != duplicate ]] || elements=$(jq -c '. + [.[1]]' <<< "$elements")
+    fi
+    jq -cn --arg image "$image" --arg app "$app" --argjson dialog "$dialog" --argjson elements "$elements" \
+      '{success:true,data:{screenshot_raw:$image,snapshot_id:"1234-56",application_name:$app,is_dialog:$dialog,ui_elements:$elements}}'
+  else
+    jq -cn --arg image "$image" '{success:true,data:{screenshot_raw:$image,snapshot_id:"1234-78",application_name:"Maclab Fixture",
+      window_title:"Maclab Fixture",observation:{target:{window_id:49}},ui_elements:[{id:"elem_2",role:"button",label:"Change state"}]}}'
+  fi
+elif [[ "$joined" == *'click --app UserNotificationCenter --on elem_4 --snapshot 1234-56 '* ]]; then
+  touch "$MOCK_MACLAB_ROOT/consent-clicked"
+  print -r -- '{"success":true}'
+elif [[ "$joined" == *'peekaboo click '* ]]; then
+  jq -cn --arg app "${MOCK_MACOS_CLICK_TARGET:-Maclab Fixture}" '{success:true,data:{targetApp:$app,targetWindowId:49}}'
+elif [[ "$joined" == *'peekaboo type '* ]]; then
+  touch "$MOCK_MACLAB_ROOT/mac-typed"
+  print -r -- '{"success":true}'
+elif [[ "$joined" == *'peekaboo window focus --app '*'--window-id 49 --verify --json'* ]]; then
+  [[ ${MOCK_FINDER_RETRY:-0} != 0 && -e "$MOCK_MACLAB_ROOT/activation-finder" ]] || exit 1
+  touch "$MOCK_MACLAB_ROOT/activation-retry"
+  print -r -- '{"success":true}'
+elif [[ "$joined" == *'peekaboo app switch '* && ${MOCK_CONSENT:-none} == activation ]]; then
+  touch "$MOCK_MACLAB_ROOT/activation-attempted"
+  owner=UserNotificationCenter
+  if [[ -e "$MOCK_MACLAB_ROOT/consent-clicked" ]]; then
+    owner=Finder
+    touch "$MOCK_MACLAB_ROOT/activation-finder"
+  fi
+  jq -cn --arg owner "$owner" '{success:false,error:{message:("App switch verification failed: frontmost is " + $owner)}}'
+  exit 1
+elif [[ "$joined" == *'peekaboo app launch '* || "$joined" == *'peekaboo app switch '* ]]; then
+  [[ ${MOCK_CONSENT:-none} != install || -e "$MOCK_MACLAB_ROOT/consent-clicked" ]] || exit 1
+  print -r -- '{"success":true,"data":{"app_name":"Maclab Fixture"}}'
+elif [[ "$joined" == *'peekaboo list windows '* ]]; then
+  front=true
+  if [[ ${MOCK_MACOS_BACKGROUND:-0} == 1 || ( ${MOCK_CONSENT:-none} != none && ! -e "$MOCK_MACLAB_ROOT/consent-clicked" ) ]]; then
+    front=false
+  fi
+  window=49
+  if [[ ${MOCK_FINDER_RETRY:-0} != 0 && -e "$MOCK_MACLAB_ROOT/activation-retry" ]]; then
+    front=true
+    window=$MOCK_FINDER_RETRY
+  fi
+  jq -cn --argjson front "$front" --argjson window "$window" --arg duplicate "${MOCK_MACOS_DUPLICATE_WINDOW:-0}" '
+    {window_id:$window,title:"Maclab Fixture",layer:0,isOnScreen:true,isMinimized:false,isFrontmost:$front,isKeyWindow:true,subrole:"AXStandardWindow"} as $w |
+    {success:true,data:{windows:([
+      {window_id:48,title:"",layer:0,isOnScreen:true},
+      ($w + {window_id:47,isOnScreen:false}),
+      ($w + {window_id:46,isMinimized:true}), $w
+    ] + (if $duplicate == "1" then [($w + {window_id:50})] else [] end))}}'
+elif [[ "$joined" == *'maclab-install-artifact.zsh'* && "$joined" != *'/bin/chmod'* ]]; then
+  [[ ${MOCK_CONSENT:-none} != install ]] || touch "$MOCK_MACLAB_ROOT/installed"
+  print -r -- 'INSTALLED_APP=/Applications/Maclab Fixture.app'
+  print -r -- 'BUNDLE_ID=com.maclab.fixture'
+  print -r -- 'SHORT_VERSION=1.0'
+  print -r -- 'BUNDLE_VERSION=1'
+  print -r -- 'EXECUTABLE=applet'
+  print -r -- '/Applications/Maclab Fixture.app/Contents/MacOS/applet: Mach-O 64-bit executable arm64'
+elif [[ "$joined" == *'/usr/bin/sw_vers'* ]]; then
+  [[ "$joined" != *'/usr/bin/uname'* ]] || print -r -- arm64
+  print -r -- 'ProductName: macOS'
+  print -r -- 'ProductVersion: 26.0'
+  print -r -- 'BuildVersion: 25A000'
+fi

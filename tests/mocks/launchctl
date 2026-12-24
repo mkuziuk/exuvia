@@ -1,0 +1,14 @@
+#!/bin/zsh
+set -euo pipefail
+
+if [[ -n ${MOCK_MACLAB_ROOT:-} ]]; then
+  print -r -- "$*" >> "$MOCK_MACLAB_ROOT/launchctl-commands"
+fi
+if [[ -n ${MOCK_MACLAB_TRACE:-} ]]; then
+  print -r -- "launchctl $*" >> "$MOCK_MACLAB_TRACE"
+fi
+
+case "${1:-}" in
+  submit|remove|disable|enable) exit 0 ;;
+  *) print -u2 -r -- "unexpected mock launchctl command: $*"; exit 64 ;;
+esac

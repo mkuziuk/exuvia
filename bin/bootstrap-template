@@ -1,0 +1,394 @@
+#!/bin/zsh
+set -euo pipefail
+
+typeset -gr MACLAB_HOME=${MACLAB_HOME:-${0:A:h:h}}
+source "$MACLAB_HOME/config/pins.zsh"
+
+action=${1:-}
+shift $(( $# > 0 ? 1 : 0 ))
+platform=macos
+replace=false
+while (( $# )); do
+  case "$1" in
+    --platform)
+      (( $# >= 2 )) || { print -u2 "--platform requires a value"; exit 64; }
+      platform=$2
+      shift 2
+      ;;
+    --replace)
+      replace=true
+      shift
+      ;;
+    *)
+      print -u2 -r -- "unknown argument: $1"
+      exit 64
+      ;;
+  esac
+done
+[[ "$action" == prepare || "$action" == verify ]] || {
+  print -u2 "usage: bootstrap-template prepare|verify [--platform macos] [--replace]"
+  exit 64
+}
+[[ "$platform" == macos ]] || {
+  print -u2 -r -- "BLOCKED: bootstrap-template implements macOS only; use bin/exuvia template $action --platform $platform"
+  exit 2
+}
+
+tools_dir="$MACLAB_HOME/.tools"
+tart=${MACLAB_TART_BIN:-$tools_dir/tart-$MACLAB_TART_VERSION/tart.app/Contents/MacOS/tart}
+peekaboo_dir="$tools_dir/peekaboo-$MACLAB_PEEKABOO_VERSION"
+downloads_dir="$tools_dir/downloads"
+config_dir=${MACLAB_CONFIG_DIR:-$HOME/.config/maclab}
+key=${MACLAB_SSH_KEY:-$config_dir/id_ed25519}
+source "$MACLAB_HOME/libexec/state-dir.zsh"
+state_dir=$MACLAB_STATE_DIR
+template_state_dir="$state_dir/template-macos"
+known_hosts=${MACLAB_TEMPLATE_KNOWN_HOSTS:-$template_state_dir/known_hosts}
+logs_dir="$state_dir/template"
+active_dir="$state_dir/active/$platform"
+template_command_dir="$template_state_dir/command-lock"
+template_command_owner="$action:$$"
+template_command_claimed=false
+template_lock_owner="template:macos"
+label=com.maclab.template.macos.staging
+bridge="/Users/admin/Library/Application Support/Peekaboo/bridge.sock"
+mkdir -p "$logs_dir" "$template_state_dir" "$state_dir/active"
+touch "$known_hosts"
+chmod 600 "$known_hosts"
+
+release_template_command() {
+  local owner=""
+  [[ "$template_command_claimed" == true ]] || return 0
+  [[ -f "$template_command_dir/owner" ]] && owner=$(<"$template_command_dir/owner")
+  if [[ -z "$owner" || "$owner" == "$template_command_owner" ]]; then
+    /bin/rm -f "$template_command_dir/owner"
+    /bin/rmdir "$template_command_dir" 2>/dev/null || true
+  fi
+  template_command_claimed=false
+}
+
+cleanup_template_process() {
+  [[ -z ${askpass:-} ]] || /bin/rm -f "$askpass"
+  release_template_command
+}
+
+trap cleanup_template_process EXIT INT TERM
+
+claim_template_lock() {
+  local owner=""
+  if ! /bin/mkdir "$template_command_dir" 2>/dev/null; then
+    [[ -f "$template_command_dir/owner" ]] && owner=$(<"$template_command_dir/owner") || owner=unknown
+    print -u2 -r -- "BLOCKED: $platform template maintenance is already owned by $owner"
+    exit 2
+  fi
+  template_command_claimed=true
+  print -r -- "$template_command_owner" > "$template_command_dir/owner"
+  if [[ -e "$state_dir/active/owner" || -L "$state_dir/active/owner" ]]; then
+    [[ -f "$state_dir/active/owner" ]] && owner=$(<"$state_dir/active/owner") || owner=unknown
+    print -u2 -r -- "BLOCKED: legacy macOS run ${owner:-unknown} owns the VM lock"
+    exit 2
+  fi
+  if /bin/mkdir "$active_dir" 2>/dev/null; then
+    print -r -- "$template_lock_owner" > "$active_dir/owner"
+    owner=$template_lock_owner
+  else
+    [[ -f "$active_dir/owner" ]] && owner=$(<"$active_dir/owner")
+    [[ "$owner" == "$template_lock_owner" ]] || { print -u2 -r -- "BLOCKED: Exuvia run ${owner:-unknown} owns the $platform VM lock"; exit 2; }
+  fi
+}
+
+release_template_lock() {
+  local owner=""
+  [[ -f "$active_dir/owner" ]] && owner=$(<"$active_dir/owner")
+  if [[ "$owner" == "$template_lock_owner" ]]; then
+    /bin/rm -f "$active_dir/owner"
+    /bin/rmdir "$active_dir" 2>/dev/null || true
+  fi
+  release_template_command
+}
+
+has_vm() {
+  "$tart" list --source local --quiet 2>/dev/null | /usr/bin/grep -Fxq "$1"
+}
+
+is_vm_running() {
+  "$tart" list --source local --format json 2>/dev/null | \
+    /usr/bin/jq -e --arg name "$1" 'any(.[]; .Name == $name and .Running == true)' >/dev/null
+}
+
+start_staging() {
+  local graphics=$1
+  if is_vm_running "$MACLAB_TEMPLATE_STAGING_NAME"; then
+    return
+  fi
+  /bin/launchctl remove "$label" >/dev/null 2>&1 || true
+  /bin/launchctl enable "gui/$(id -u)/$label" >/dev/null 2>&1 || true
+  local -a args
+  args=(run --no-audio --no-clipboard)
+  [[ "$graphics" == false ]] && args+=(--no-graphics)
+  args+=("$MACLAB_TEMPLATE_STAGING_NAME")
+  /bin/launchctl submit -l "$label" -o "$logs_dir/tart.stdout.log" -e "$logs_dir/tart.stderr.log" -- "$tart" "${args[@]}"
+  /bin/launchctl disable "gui/$(id -u)/$label" >/dev/null 2>&1 || true
+}
+
+stop_staging() {
+  /bin/launchctl disable "gui/$(id -u)/$label" >/dev/null 2>&1 || true
+  "$tart" stop "$MACLAB_TEMPLATE_STAGING_NAME" --timeout 240 >/dev/null 2>&1 || true
+  /bin/launchctl remove "$label" >/dev/null 2>&1 || true
+}
+
+wait_ip() {
+  "$tart" ip "$MACLAB_TEMPLATE_STAGING_NAME" --wait 300
+}
+
+key_options() {
+  printf '%s\n' -i "$key" -o BatchMode=yes -o ConnectTimeout=8 \
+    -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$known_hosts"
+}
+
+key_ssh() {
+  local ip=$1
+  shift
+  local -a options
+  local quoted="" arg
+  options=("${(@f)$(key_options)}")
+  for arg in "$@"; do
+    quoted+="${(q)arg} "
+  done
+  /usr/bin/ssh "${options[@]}" "admin@$ip" "$quoted"
+}
+
+key_scp_to() {
+  local ip=$1 local_path=$2 remote_path=$3
+  local -a options
+  options=("${(@f)$(key_options)}")
+  /usr/bin/scp "${options[@]}" -- "$local_path" "admin@$ip:$remote_path"
+}
+
+password_options() {
+  printf '%s\n' -o PreferredAuthentications=password -o PubkeyAuthentication=no \
+    -o NumberOfPasswordPrompts=1 -o ConnectTimeout=8 \
+    -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$known_hosts"
+}
+
+with_password_env() {
+  local askpass=$1
+  shift
+  DISPLAY=dummy SSH_ASKPASS_REQUIRE=force SSH_ASKPASS="$askpass" "$@" </dev/null
+}
+
+prepare() {
+  "$MACLAB_HOME/bin/bootstrap-host"
+  claim_template_lock
+  if has_vm "$MACLAB_TEMPLATE_NAME"; then
+    if [[ "$replace" != true ]]; then
+      print -u2 -r -- "BLOCKED: final template $MACLAB_TEMPLATE_NAME already exists; use --replace to rebuild it recoverably"
+      release_template_lock
+      exit 2
+    fi
+    [[ -f "$state_dir/template-manifest.json" ]] || {
+      print -u2 "BLOCKED: --replace requires the existing macOS template manifest"
+      release_template_lock
+      exit 2
+    }
+  elif [[ "$replace" == true ]]; then
+    print -u2 -r -- "BLOCKED: --replace requires existing final template $MACLAB_TEMPLATE_NAME"
+    release_template_lock
+    exit 2
+  fi
+  if ! has_vm "$MACLAB_TEMPLATE_STAGING_NAME"; then
+    print -r -- "Pulling the pinned Tahoe base image. This is a one-time large download."
+    "$tart" clone "$MACLAB_TAHOE_SOURCE" "$MACLAB_TEMPLATE_STAGING_NAME"
+    "$tart" set "$MACLAB_TEMPLATE_STAGING_NAME" --cpu 4 --memory 8192 --display 1728x1117 --no-display-refit --random-mac
+  fi
+  start_staging false
+  ip=$(wait_ip)
+  if ! key_ssh "$ip" /usr/bin/true >/dev/null 2>&1; then
+    askpass=$(mktemp /tmp/maclab-askpass.XXXXXX)
+    printf '#!/bin/sh\nprintf "%%s\\n" admin\n' > "$askpass"
+    chmod 700 "$askpass"
+    local -a password_args
+    password_args=("${(@f)$(password_options)}")
+
+    deadline=$(( SECONDS + 300 ))
+    until with_password_env "$askpass" /usr/bin/ssh "${password_args[@]}" "admin@$ip" /usr/bin/true >/dev/null 2>&1; do
+      (( SECONDS < deadline )) || { print -u2 "BLOCKED: initial password SSH did not become ready"; exit 2; }
+      /bin/sleep 2
+    done
+
+    app_archive="$downloads_dir/Peekaboo-$MACLAB_PEEKABOO_VERSION.app.zip"
+    cli_archive="$downloads_dir/peekaboo-$MACLAB_PEEKABOO_VERSION-macos-universal.tar.gz"
+    public_key_file="$key.pub"
+    for item in "$app_archive" "$cli_archive" "$public_key_file" "$MACLAB_HOME/libexec/provision-template.zsh"; do
+      with_password_env "$askpass" /usr/bin/scp "${password_args[@]}" -- "$item" "admin@$ip:/tmp/${item:t}"
+    done
+    remote_command="/bin/zsh /tmp/provision-template.zsh /tmp/${app_archive:t} /tmp/${cli_archive:t} /tmp/${public_key_file:t} ${(q)MACLAB_PEEKABOO_VERSION} ${(q)MACLAB_PEEKABOO_TEAM_ID}"
+    with_password_env "$askpass" /usr/bin/ssh "${password_args[@]}" "admin@$ip" "$remote_command"
+    key_ssh "$ip" /usr/bin/true
+  fi
+  stop_staging
+  start_staging true
+  ip=$(wait_ip)
+  deadline=$(( SECONDS + 180 ))
+  until key_ssh "$ip" /usr/bin/true >/dev/null 2>&1; do
+    (( SECONDS < deadline )) || { print -u2 "BLOCKED: key-only SSH did not become ready after reboot"; exit 2; }
+    /bin/sleep 2
+  done
+  if [[ -n ${askpass:-} ]]; then
+    if with_password_env "$askpass" /usr/bin/ssh "${password_args[@]}" "admin@$ip" /usr/bin/true >/dev/null 2>&1; then
+      print -u2 "BLOCKED: SSH password authentication is still enabled"
+      exit 2
+    fi
+    /bin/rm -f "$askpass"
+    askpass=""
+  fi
+  key_ssh "$ip" /usr/bin/open -gja /Applications/Peekaboo.app || true
+  key_ssh "$ip" /usr/local/bin/peekaboo permissions grant || true
+  key_ssh "$ip" /usr/bin/env "PEEKABOO_BRIDGE_SOCKET=$bridge" /usr/local/bin/peekaboo permissions request-event-synthesizing --json || true
+  print -r -- "MANUAL_ACTION_REQUIRED"
+  print -r -- "The staging VM is running with graphics. Grant Screen Recording, Accessibility, and Event Synthesizing to Peekaboo.app, then run:"
+  if [[ "$replace" == true ]]; then
+    print -r -- "  $MACLAB_HOME/bin/exuvia template verify --platform macos --replace"
+  else
+    print -r -- "  $MACLAB_HOME/bin/exuvia template verify --platform macos"
+  fi
+  exit 3
+}
+
+verify() {
+  claim_template_lock
+  has_vm "$MACLAB_TEMPLATE_STAGING_NAME" || { print -u2 "BLOCKED: staging template is missing; run template prepare"; release_template_lock; exit 2; }
+  if [[ "$replace" == true ]]; then
+    [[ -f "$state_dir/template-manifest.json" ]] \
+      || { print -u2 "BLOCKED: --replace requires the existing macOS template manifest"; release_template_lock; exit 2; }
+  else
+    [[ ! -f "$state_dir/template-manifest.json" ]] \
+      || { print -u2 "BLOCKED: a finalized template manifest already exists; use --replace to rebuild it recoverably"; release_template_lock; exit 2; }
+  fi
+  start_staging true
+  ip=$(wait_ip)
+  deadline=$(( SECONDS + 180 ))
+  until key_ssh "$ip" /usr/bin/true >/dev/null 2>&1; do
+    (( SECONDS < deadline )) || { print -u2 "BLOCKED: SSH is unavailable in staging VM"; exit 2; }
+    /bin/sleep 2
+  done
+  askpass=$(mktemp /tmp/maclab-verify-askpass.XXXXXX)
+  printf '#!/bin/sh\nprintf "%%s\\n" admin\n' > "$askpass"
+  chmod 700 "$askpass"
+  local -a password_args
+  password_args=("${(@f)$(password_options)}")
+  if with_password_env "$askpass" /usr/bin/ssh "${password_args[@]}" "admin@$ip" /usr/bin/true >/dev/null 2>&1; then
+    print -u2 "BLOCKED: staging VM still accepts the base SSH password"
+    exit 2
+  fi
+  /bin/rm -f "$askpass"
+  askpass=""
+
+  key_ssh "$ip" /usr/bin/grep -Eq '^PasswordAuthentication no$' /etc/ssh/sshd_config.d/maclab.conf || {
+    print -u2 "BLOCKED: key-only SSH configuration is missing"
+    exit 2
+  }
+  key_ssh "$ip" /usr/bin/pmset -g custom > "$logs_dir/pmset.txt"
+  key_ssh "$ip" /usr/local/bin/peekaboo --version > "$logs_dir/peekaboo-version.txt"
+  /usr/bin/grep -Fq "$MACLAB_PEEKABOO_VERSION" "$logs_dir/peekaboo-version.txt" || { print -u2 "BLOCKED: guest Peekaboo version drifted"; exit 2; }
+  key_ssh "$ip" /usr/bin/codesign -dv --verbose=4 /Applications/Peekaboo.app > "$logs_dir/peekaboo-codesign.txt" 2>&1
+  /usr/bin/grep -Fq "TeamIdentifier=$MACLAB_PEEKABOO_TEAM_ID" "$logs_dir/peekaboo-codesign.txt" || { print -u2 "BLOCKED: guest Peekaboo Team ID is wrong"; exit 2; }
+  key_ssh "$ip" /usr/bin/pkill -x Peekaboo >/dev/null 2>&1 || true
+  /bin/sleep 1
+  key_ssh "$ip" /usr/bin/open -gja /Applications/Peekaboo.app || true
+  deadline=$(( SECONDS + 60 ))
+  until key_ssh "$ip" /bin/test -S "$bridge" >/dev/null 2>&1; do
+    if (( SECONDS >= deadline )); then
+      print -u2 "MANUAL_ACTION_REQUIRED: Peekaboo app-owned daemon socket is unavailable"
+      exit 3
+    fi
+    /bin/sleep 2
+  done
+
+  env_prefix=(/usr/bin/env "PEEKABOO_BRIDGE_SOCKET=$bridge" /usr/local/bin/peekaboo)
+  deadline=$(( SECONDS + 60 ))
+  while true; do
+    key_ssh "$ip" "${env_prefix[@]}" bridge status --json > "$logs_dir/bridge.pending.json" 2>&1 || true
+    if /usr/bin/jq -e '.data.selected.source == "remote" and (.data.selected.handshake.build | startswith("3.9.8"))' "$logs_dir/bridge.pending.json" >/dev/null 2>&1; then
+      /bin/mv "$logs_dir/bridge.pending.json" "$logs_dir/bridge.json"
+      break
+    fi
+    if (( SECONDS >= deadline )); then
+      /bin/mv "$logs_dir/bridge.pending.json" "$logs_dir/bridge.json"
+      print -u2 "MANUAL_ACTION_REQUIRED: Peekaboo Bridge handshake did not select the app-owned remote host"
+      exit 3
+    fi
+    /bin/sleep 2
+  done
+  key_ssh "$ip" "${env_prefix[@]}" permissions request-event-synthesizing --json > "$logs_dir/request-event-synthesizing.json" 2>&1 || true
+  key_ssh "$ip" "${env_prefix[@]}" permissions request-screen-recording --json > "$logs_dir/request-screen-recording.json" 2>&1 || true
+  key_ssh "$ip" "${env_prefix[@]}" permissions status --json > "$logs_dir/permissions.json"
+  /usr/bin/jq -e '.data.permissions | length >= 3 and all(.isGranted == true)' "$logs_dir/permissions.json" >/dev/null || {
+    print -u2 "MANUAL_ACTION_REQUIRED: one or more Peekaboo permissions are not granted"
+    /usr/bin/jq '.data.permissions' "$logs_dir/permissions.json" >&2
+    exit 3
+  }
+
+  key_ssh "$ip" "${env_prefix[@]}" app launch TextEdit --json > "$logs_dir/textedit-launch.json"
+  /bin/sleep 2
+  key_ssh "$ip" "${env_prefix[@]}" type 'maclab vision proof' --app TextEdit --foreground --json > "$logs_dir/textedit-type.json"
+  key_ssh "$ip" "${env_prefix[@]}" see --app TextEdit --json --path /tmp/maclab-template-textedit.png > "$logs_dir/textedit-see.json"
+  local -a options
+  options=("${(@f)$(key_options)}")
+  /usr/bin/scp "${options[@]}" -- "admin@$ip:/tmp/maclab-template-textedit.png" "$logs_dir/textedit.png"
+  [[ -s "$logs_dir/textedit.png" ]] || { print -u2 "BLOCKED: TextEdit screenshot was not pulled"; exit 2; }
+  /usr/bin/jq -e '.success == true and .data != null' "$logs_dir/textedit-see.json" >/dev/null || {
+    print -u2 "BLOCKED: Peekaboo did not return a successful TextEdit window capture"
+    exit 2
+  }
+
+  sw_vers=$(key_ssh "$ip" /usr/bin/sw_vers | /usr/bin/tr '\n' ';')
+  stop_staging
+  manifest="$state_dir/template-manifest.json"
+  manifest_partial="$manifest.partial.$$"
+  /bin/rm -f "$manifest_partial"
+  /usr/bin/jq -n \
+    --arg template "$MACLAB_TEMPLATE_NAME" --arg source "$MACLAB_TAHOE_SOURCE" \
+    --arg tart_version "$MACLAB_TART_VERSION" --arg peekaboo_version "$MACLAB_PEEKABOO_VERSION" \
+    --arg peekaboo_team_id "$MACLAB_PEEKABOO_TEAM_ID" --arg guest "$sw_vers" \
+    --arg verified_at "$(date -u +%FT%TZ)" \
+    '{template:$template,source:$source,tart_version:$tart_version,peekaboo_version:$peekaboo_version,peekaboo_team_id:$peekaboo_team_id,guest:$guest,verified_at:$verified_at,vision_proof:"passed"}' \
+    > "$manifest_partial"
+  [[ -s "$manifest_partial" ]] || { print -u2 "BLOCKED: replacement macOS manifest was not staged"; exit 2; }
+  backup_name=""
+  backup_manifest=""
+  if has_vm "$MACLAB_TEMPLATE_NAME"; then
+    [[ "$replace" == true ]] || { print -u2 "BLOCKED: final template already exists"; release_template_lock; exit 2; }
+    backup_stamp=$(date -u +%Y%m%dT%H%M%SZ)
+    backup_name="$MACLAB_TEMPLATE_NAME-backup-$backup_stamp"
+    backup_dir="$state_dir/template-backups/macos/$backup_stamp"
+    backup_manifest="$backup_dir/template-manifest.json"
+    has_vm "$backup_name" && { print -u2 -r -- "BLOCKED: macOS replacement backup already exists: $backup_name"; exit 2; }
+    /bin/mkdir -p "${backup_dir:h}"
+    /bin/mkdir "$backup_dir" || { print -u2 "BLOCKED: macOS replacement backup directory already exists"; exit 2; }
+    /bin/cp "$manifest" "$backup_manifest" || { print -u2 "BLOCKED: existing macOS manifest could not be backed up"; exit 2; }
+    "$tart" clone "$MACLAB_TEMPLATE_NAME" "$backup_name" \
+      || { print -u2 "BLOCKED: existing macOS template could not be cloned to a recoverable backup"; exit 2; }
+    "$tart" delete "$MACLAB_TEMPLATE_NAME" \
+      || { print -u2 "BLOCKED: existing macOS template could not be retired after backup"; exit 2; }
+  elif [[ "$replace" == true ]]; then
+    print -u2 "BLOCKED: existing macOS template disappeared during replacement"
+    exit 2
+  fi
+  if ! "$tart" clone "$MACLAB_TEMPLATE_STAGING_NAME" "$MACLAB_TEMPLATE_NAME"; then
+    [[ -z "$backup_name" ]] || "$tart" clone "$backup_name" "$MACLAB_TEMPLATE_NAME" >/dev/null 2>&1 || true
+    print -u2 "BLOCKED: could not finalize the macOS template; the prior template backup was retained"
+    exit 2
+  fi
+  /bin/mv "$manifest_partial" "$manifest" || { print -u2 "BLOCKED: verified macOS manifest could not be activated"; exit 2; }
+  "$tart" delete "$MACLAB_TEMPLATE_STAGING_NAME"
+  release_template_lock
+  print -r -- "PASS: template finalized"
+  print -r -- "VISION_PROOF=$logs_dir/textedit.png"
+  if [[ -n "$backup_name" ]]; then
+    print -r -- "BACKUP_TEMPLATE=$backup_name"
+    print -r -- "BACKUP_MANIFEST=$backup_manifest"
+  fi
+}
+
+"$action"

@@ -1,0 +1,82 @@
+#!/bin/zsh
+set -euo pipefail
+
+root=${MOCK_MACLAB_ROOT:?}
+joined="$*"
+print -r -- "$joined" >> "$root/winapp-commands"
+[[ ${MOCK_WINAPP_FAIL:-0} != 1 ]] || {
+  print -r -- '{"success":false,"error":{"code":"winapp_unavailable","message":"WinApp mock failure"}}'
+  exit 1
+}
+
+command=${1:-inspect}
+readiness_text="$root/winapp-readiness-text"
+case "$command" in
+  --version|version)
+    print -r -- "${MACLAB_WINAPP_VERSION:-0.5.0}"
+    ;;
+  health)
+    print -r -- '{"success":true,"data":{"interactive":true,"desktop":"console","resolution":"1440x900","input":true,"capture":true}}'
+    ;;
+  list-windows)
+    [[ ${MOCK_WINDOWS_FAIL_WINDOW:-0} != 1 ]] || { print -r -- '{"value":[],"Count":0}'; exit 0; }
+    print -r -- '{"value":[{"hwnd":"0x00123456","title":"Maclab Fixture","processId":5150,"className":"MaclabFixtureWindow","width":1440,"height":900}],"Count":1}'
+    ;;
+  inspect)
+    [[ ${MOCK_WINDOWS_AMBIGUOUS:-0} != 1 ]] || {
+      print -r -- '{"depth":8,"interactive":true,"windows":[{"hwnd":"0x1","title":"Maclab Fixture","className":"Fixture","elementCount":1,"elements":[]},{"hwnd":"0x2","title":"Maclab Fixture","className":"Fixture","elementCount":1,"elements":[]}]}';
+      exit 0
+    }
+    print -r -- '{"depth":8,"interactive":true,"windows":[{"hwnd":"0x00123456","title":"Maclab Fixture","className":"MaclabFixtureWindow","elementCount":3,"elements":[{"selector":"PasswordInput","automationId":"PasswordInput","name":"Password","controlType":"Edit","isPassword":true,"isEnabled":true,"supportsValuePattern":true,"bounds":{"x":100,"y":200,"width":300,"height":32},"children":[]},{"selector":"SubmitButton","automationId":"SubmitButton","name":"Submit","controlType":"Button","isPassword":false,"isEnabled":true,"supportsValuePattern":false,"bounds":{"x":100,"y":250,"width":120,"height":32},"children":[{"selector":"window:0/control:1/text:0","automationId":"","name":"Submit","controlType":"Text","isPassword":false,"isEnabled":true,"supportsValuePattern":false,"bounds":{"x":110,"y":255,"width":80,"height":20},"children":[]}]}]}]}'
+    ;;
+  screenshot)
+    print -r -- '{"filePath":"C:\\Temp\\maclab.png","width":1426,"height":893,"processId":4242,"windowTitle":"Maclab Fixture","hwnd":"0x00123456"}'
+    ;;
+  search)
+    print -r -- '{"matchCount":1,"hasMore":false,"matches":[{"selector":"window:0/control:1","name":"Submit","controlType":"Button","hwnd":"0x00123456"}]}'
+    ;;
+  invoke)
+    [[ ${2:-} != --selector ]] || exit 64
+    print -r -- '{"success":true,"action":"invoke","selector":"SubmitButton"}'
+    ;;
+  click)
+    print -r -- '{"success":true,"action":"click","selector":"window:0/control:1","fallback":"SendInput"}'
+    ;;
+  send-keys)
+    if [[ ${MOCK_WINDOWS_DROP_TYPED_TEXT:-0} == 1 ]]; then
+      : > "$readiness_text"
+    else
+      print -rn -- "${2:-}" > "$readiness_text"
+    fi
+    print -r -- '{"success":true,"action":"type","valueOmitted":true}'
+    ;;
+  set-value)
+    [[ ${2:-} != --selector && ${3:-} != --value ]] || exit 64
+    print -r -- '{"success":true,"action":"type","valueOmitted":true}'
+    ;;
+  wait-for)
+    expected=""
+    for (( i = 1; i <= $#; i++ )); do
+      if [[ ${@[$i]} == --value && $i -lt $# ]]; then
+        expected=${@[$(( i + 1 ))]}
+        break
+      fi
+    done
+    actual=""
+    [[ ! -f "$readiness_text" ]] || actual=$(<"$readiness_text")
+    if [[ -n "$expected" && "$actual" != "$expected" ]]; then
+      print -r -- '{"found":false,"waitedMs":5000,"timedOut":true}'
+      exit 1
+    fi
+    print -r -- '{"found":true,"waitedMs":12,"timedOut":false,"element":{"selector":"window:0/control:1","name":"Text editor","controlType":"Document"}}'
+    ;;
+  get-value)
+    actual=""
+    [[ ! -f "$readiness_text" ]] || actual=$(<"$readiness_text")
+    /usr/bin/jq -cn --arg text "$actual" '{elementId:"Text editor",text:$text}'
+    ;;
+  *)
+    print -r -- '{"success":false,"error":{"code":"unsupported_command","message":"unsupported WinApp mock command"}}'
+    exit 64
+    ;;
+esac

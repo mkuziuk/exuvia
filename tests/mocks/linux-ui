@@ -1,0 +1,44 @@
+#!/bin/zsh
+set -euo pipefail
+
+command=${1:-health}
+shift || true
+
+case "$command" in
+  health)
+    /usr/bin/jq -cn \
+      --argjson atspi "$([[ ${MOCK_LINUX_FAIL_ATSPI:-0} == 1 ]] && print false || print true)" \
+      --argjson capture "$([[ ${MOCK_LINUX_FAIL_HEALTH_CAPTURE:-0} == 1 ]] && print false || print true)" \
+      --argjson input "$([[ ${MOCK_LINUX_FAIL_HEALTH_INPUT:-0} == 1 ]] && print false || print true)" \
+      '{success:true,data:{session_type:"x11",display:":0",atspi:$atspi,capture:$capture,input:$input,resolution:"1440x900"}}'
+    ;;
+  see)
+    [[ ${MOCK_LINUX_UI_FAIL_SEE:-0} != 1 ]] || {
+      print -r -- '{"success":false,"error":{"code":"ambiguous_window","message":"mock ambiguity"}}'
+      exit 1
+    }
+    # Odd width and height on purpose: a web-view field is rarely an even number
+    # of pixels, and its half-pixel centre is what broke real credential entry.
+    print -r -- '{"success":true,"data":{"snapshot_id":"sha256:fixture","app":"Maclab Fixture","window_title":"Maclab Fixture","window_bounds":{"x":20,"y":40,"width":900,"height":700},"image_path":"/tmp/fixture.png","ui_elements":[{"id":"atspi:0/1/4","name":"Password","role":"password text","role_description":"secure text field","is_actionable":true,"bounds":{"x":957,"y":394,"width":243,"height":37}}]}}'
+    ;;
+  windows)
+    print -r -- '{"success":true,"data":{"applications":[{"id":"atspi:0/0","name":"Maclab Fixture","role":"application","pid":5150,"windows":[{"id":"atspi:0/0/0","title":"Maclab Fixture","role":"frame","pid":5150,"bounds":{"x":20,"y":40,"width":900,"height":700}}]}],"ewmh_client_ids":["4194307"]}}'
+    ;;
+  click)
+    print -r -- '{"success":true,"data":{"action":"click","element_id":"atspi:0/1/4"}}'
+    ;;
+  type)
+    print -r -- '{"success":true,"data":{"action":"type","value_omitted":true}}'
+    ;;
+  scroll)
+    print -r -- '{"success":true,"data":{"action":"scroll","direction":"down","amount":3}}'
+    ;;
+  app)
+    [[ ${1:-} == launch ]] || exit 64
+    print -r -- '{"success":true,"data":{"action":"launch","app":"Maclab Fixture","unit":"maclab-app-fixture"}}'
+    ;;
+  *)
+    print -r -- '{"success":false,"error":{"code":"unsupported_command","message":"unsupported mock command"}}'
+    exit 64
+    ;;
+esac

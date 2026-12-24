@@ -1,0 +1,88 @@
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark) and (prefers-reduced-motion: reduce)" srcset="docs/brand/night-still.png">
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/brand/day-still.png">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/night.png">
+    <img src="docs/brand/day.png" alt="A sleeping turquoise gecko with three glowing spots" width="92" height="92">
+  </picture>
+  <br>
+  Exuvia
+</h1>
+
+<p align="center">
+  Give Codex a fresh desktop for every test.<br>
+  Test macOS, Ubuntu and Windows builds in disposable VMs on one Apple silicon Mac.
+</p>
+
+<p align="center">
+  <a href="#replay-the-evidence">Replay the evidence</a> ·
+  <a href="docs/example/report.md">Example report</a> ·
+  <a href="docs/install.md">Install</a> ·
+  <a href="#supported-apps">Supported apps</a> ·
+  <a href="docs/runner.md">Runbook</a>
+</p>
+
+## Does the plot survive closing the book?
+
+<a href="docs/demo/plot.webp">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/demo/plot.png">
+    <img src="docs/demo/plot.webp" width="900" alt="In a fresh macOS guest, Codex saves a damped wave in The Time Machine. A click selects the book, so Codex reopens it through the menu and checks the full plot. The guest is deleted.">
+  </picture>
+</a>
+
+Exuvia installed [Rillo](https://github.com/mkuziuk/rillo) in a clean macOS guest. Codex plotted a wave on page 4 of *The Time Machine*, saved it and went back to the shelf. Clicking the cover selected the book. Codex inspected the screen, tried **Open book** from the menu and found the curve intact.
+
+**PASS_WITH_RETRY** · [Watch the recording](docs/demo/plot.mp4?raw=1) · [Follow the screenshots](docs/example/timeline.md) · [Read the report](docs/example/report.md)
+
+## Catch a black page that still has text
+
+<a href="docs/demo/scan.webp">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/demo/scan.png">
+    <img src="docs/demo/scan.webp" width="900" alt="A visible reader shows three orange tide markers. In a separate offscreen test the scan goes blank, then black. Six OCR text nodes exist while every pixel on the canvas is black.">
+  </picture>
+</a>
+
+In an earlier Rillo release candidate, the scan looked fine in the foreground. A diagnostic running two hidden readers in the guest caught a different result. OCR populated six text nodes while **all 1,171,848 pixels** on one page were black. A test that only counted text would have passed.
+
+**FAIL** · [Watch the comparison](docs/demo/scan.mp4?raw=1) · [Inspect the failure](docs/example/scan.md)
+
+## Replay the evidence
+
+With Python 3 and FFmpeg installed, run this from the checkout. It checks both pairs of screenshots locally. It needs no VM or Codex account.
+
+```sh
+python3 docs/example/replay.py
+```
+
+The [script](docs/example/replay.py) compares the teal stroke with `sin(4*x)*exp(-x^2/8)` column by column. It also checks the interior of each scanned page for solid black.
+
+## Test your app
+
+**The Codex executor has full access to your Mac.** It runs with `danger-full-access` in the application checkout. Use only trusted repositories, protocols and builds. Read the [security guide](SECURITY.md) before running a live test.
+
+[Install Exuvia and prepare a guest](docs/install.md). Give [`$exuvia`](skills/exuvia/SKILL.md) a repository, a built artifact and a behavior to check. Exuvia boots a clean clone, installs the build, lets Codex inspect and interact with its windows, then verifies that the clone is gone.
+
+```text
+Use $exuvia on macOS for ~/Projects/reader with dist/Reader.zip.
+Create a note, close the book and reopen it. Verify the note is still there.
+Stop at sign-in.
+```
+
+You can also [launch from Terminal](docs/install.md#test-another-repository). Use `--dry-run` to preview the request, `--protocol` to repeat a [regression check](tests/exuvia/rillo-macos.md) or `--record-video` to save a silent recording of the guest desktop. Recording is off by default. [Credential entry](docs/runner.md#keychain-backed-authentication) discards the entire video before reading a secret.
+
+## Supported apps
+
+| Desktop | Guest | Builds |
+| --- | --- | --- |
+| macOS Tahoe | ARM64 · Tart · Peekaboo | `.app`, `.dmg`, `.zip` |
+| Ubuntu 24.04 | ARM64 · Tart · GNOME on X11 | arm64 or `all` DEB, AArch64 AppImage |
+| Ubuntu with `--linux-x64` | ARM64 · Tart · Rosetta | amd64 DEB, x86_64 AppImage |
+| Windows 11 | ARM64 · VMware Fusion · WinApp | ARM64 or x64 MSI, portable EXE |
+
+Keep Fusion open during Windows tests. Installer EXEs are unsupported. Linux and Windows run x64 applications under translation. Native x64 performance, drivers, GPU behavior and Wayland need separate testing.
+
+Exuvia is experimental. See [what’s been tested](docs/acceptance.md) and [how to contribute](CONTRIBUTING.md).
+
+[Template setup](docs/template-setup.md) · [Diagnostics](docs/runner-reference.md) · [Artwork and demos](docs/credits.md) · [MIT license](LICENSE)

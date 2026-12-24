@@ -1,0 +1,49 @@
+#!/bin/zsh
+set -euo pipefail
+
+root=${MOCK_MACLAB_ROOT:?}
+vms="$root/vms"
+touch "$vms"
+print -r -- "$*" >> "$root/tart-commands"
+if [[ -n ${MOCK_MACLAB_TRACE:-} ]]; then
+  print -r -- "tart $*" >> "$MOCK_MACLAB_TRACE"
+fi
+
+case "${1:-}" in
+  --version)
+    print -r -- 2.34.0
+    ;;
+  list)
+    [[ ${MOCK_TART_FAIL_LIST:-0} != 1 ]] || exit 1
+    if [[ " $* " == *' --format json '* ]]; then
+      [[ ${MOCK_TART_INVALID_JSON:-0} != 1 ]] || { print -r -- '{invalid'; exit 0; }
+      /usr/bin/jq -Rn --arg running "${MOCK_TART_RUNNING_VM:-}" \
+        '[inputs | select(length > 0) | {Name:.,Running:(. == $running)}]' < "$vms"
+    else
+      /bin/cat "$vms"
+    fi
+    ;;
+  clone)
+    print -r -- "$3" >> "$vms"
+    ;;
+  rename)
+    [[ ${MOCK_TART_RENAME_FAIL:-0} != 1 ]] || exit 1
+    /usr/bin/awk -v old="$2" -v new="$3" '{print ($0 == old ? new : $0)}' "$vms" > "$vms.tmp.$$"
+    /bin/mv "$vms.tmp.$$" "$vms"
+    ;;
+  set|stop|run)
+    ;;
+  ip)
+    [[ ${MOCK_TART_FAIL_IP:-0} != 1 ]] || exit 1
+    print -r -- 192.0.2.10
+    ;;
+  delete)
+    [[ ${MOCK_TART_DELETE_FAIL:-0} != 1 ]] || exit 1
+    /usr/bin/awk -v target="$2" '$0 != target' "$vms" > "$vms.tmp.$$"
+    /bin/mv "$vms.tmp.$$" "$vms"
+    ;;
+  *)
+    print -u2 -r -- "unexpected mock Tart command: $*"
+    exit 64
+    ;;
+esac

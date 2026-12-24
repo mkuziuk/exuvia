@@ -1,0 +1,19 @@
+#!/bin/zsh
+set -euo pipefail
+
+root=${MOCK_MACLAB_ROOT:?}
+printf '%s\0' "$@" > "$root/security-args"
+
+case "${1:-}" in
+  find-generic-password)
+    [[ ${MOCK_SECURITY_FAIL:-0} != 1 ]] || exit 44
+    print -r -- "${MOCK_MACLAB_VALUE-available-secret}"
+    ;;
+  add-generic-password)
+    [[ ${MOCK_SECURITY_SET_FAIL:-0} != 1 ]] || exit 45
+    ;;
+  *)
+    print -u2 -r -- "unexpected mock security command"
+    exit 64
+    ;;
+esac

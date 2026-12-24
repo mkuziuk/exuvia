@@ -1,0 +1,129 @@
+#!/bin/zsh
+set -euo pipefail
+
+output_dir=${1:-}
+if [[ -z "$output_dir" ]]; then
+  print -u2 "usage: make-fixture.zsh OUTPUT_DIR"
+  exit 64
+fi
+
+expected_secret_hash=${MACLAB_FIXTURE_SECRET_SHA256:-}
+hash_pattern='^[0-9a-f]{64}$'
+[[ -z "$expected_secret_hash" || "$expected_secret_hash" =~ $hash_pattern ]] || {
+  print -u2 "MACLAB_FIXTURE_SECRET_SHA256 must be empty or 64 lowercase hexadecimal characters"
+  exit 64
+}
+
+mkdir -p "$output_dir"
+app="$output_dir/Maclab Fixture.app"
+zip="$output_dir/Maclab-Fixture.zip"
+dmg_root="$output_dir/dmg-root"
+dmg="$output_dir/Maclab-Fixture.dmg"
+source_file="$output_dir/main.swift"
+
+/bin/rm -rf "$app" "$dmg_root"
+/bin/rm -f "$zip" "$dmg"
+
+printf '%s\n' \
+  'import AppKit' \
+  'import CryptoKit' \
+  '' \
+  'final class AppDelegate: NSObject, NSApplicationDelegate {' \
+  '    private var window: NSWindow!' \
+  '    private var statusLabel: NSTextField!' \
+  '    private var input: NSTextField!' \
+  '    private var secretInput: NSSecureTextField!' \
+  "    private let expectedSecretHash = \"$expected_secret_hash\"" \
+  '' \
+  '    func applicationDidFinishLaunching(_ notification: Notification) {' \
+  '        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 340),' \
+  '                          styleMask: [.titled, .closable, .miniaturizable],' \
+  '                          backing: .buffered, defer: false)' \
+  '        window.title = "Maclab Fixture"' \
+  '        window.isReleasedWhenClosed = false' \
+  '' \
+  '        statusLabel = NSTextField(labelWithString: "maclab fixture ready")' \
+  '        statusLabel.frame = NSRect(x: 32, y: 284, width: 456, height: 24)' \
+  '        statusLabel.setAccessibilityIdentifier("fixture-status")' \
+  '' \
+  '        input = NSTextField(frame: NSRect(x: 32, y: 232, width: 456, height: 30))' \
+  '        input.placeholderString = "Enter test value"' \
+  '        input.setAccessibilityIdentifier("fixture-input")' \
+  '' \
+  '        let button = NSButton(title: "Change state", target: self, action: #selector(changeState))' \
+  '        button.frame = NSRect(x: 368, y: 184, width: 120, height: 32)' \
+  '        button.bezelStyle = .rounded' \
+  '        button.setAccessibilityIdentifier("fixture-change-state")' \
+  '' \
+  '        secretInput = NSSecureTextField(frame: NSRect(x: 32, y: 112, width: 456, height: 30))' \
+  '        secretInput.placeholderString = "Authorized test credential"' \
+  '        secretInput.setAccessibilityIdentifier("fixture-secret")' \
+  '' \
+  '        let authenticate = NSButton(title: "Authenticate", target: self, action: #selector(authenticate))' \
+  '        authenticate.frame = NSRect(x: 368, y: 64, width: 120, height: 32)' \
+  '        authenticate.bezelStyle = .rounded' \
+  '        authenticate.setAccessibilityIdentifier("fixture-authenticate")' \
+  '' \
+  '        window.contentView?.addSubview(statusLabel)' \
+  '        window.contentView?.addSubview(input)' \
+  '        window.contentView?.addSubview(button)' \
+  '        window.contentView?.addSubview(secretInput)' \
+  '        window.contentView?.addSubview(authenticate)' \
+  '        window.initialFirstResponder = input' \
+  '        window.center()' \
+  '        window.makeKeyAndOrderFront(nil)' \
+  '        NSApp.activate(ignoringOtherApps: true)' \
+  '    }' \
+  '' \
+  '    @objc private func changeState() {' \
+  '        statusLabel.stringValue = "maclab fixture changed: \(input.stringValue)"' \
+  '    }' \
+  '' \
+  '    @objc private func authenticate() {' \
+  '        let digest = SHA256.hash(data: Data(secretInput.stringValue.utf8))' \
+  '            .map { String(format: "%02x", $0) }.joined()' \
+  '        secretInput.stringValue = ""' \
+  '        if !expectedSecretHash.isEmpty && digest == expectedSecretHash {' \
+  '            statusLabel.stringValue = "maclab secret accepted"' \
+  '        } else {' \
+  '            statusLabel.stringValue = "maclab secret rejected"' \
+  '        }' \
+  '    }' \
+  '' \
+  '    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }' \
+  '}' \
+  '' \
+  'let app = NSApplication.shared' \
+  'let delegate = AppDelegate()' \
+  'app.delegate = delegate' \
+  'app.setActivationPolicy(.regular)' \
+  'app.run()' > "$source_file"
+
+mkdir -p "$app/Contents/MacOS"
+swiftc=$(/usr/bin/xcrun --find swiftc)
+sdk=$(/usr/bin/xcrun --show-sdk-path)
+# The Tahoe 26.x Command Line Tools SDK currently lacks an arm64 Swift
+# standard-library slice on this host. Prefer the installed 15.4 SDK for this
+# deliberately macOS 14-compatible fixture until Apple fixes that toolchain.
+[[ ! -d /Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk ]] || \
+  sdk=/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk
+"$swiftc" -sdk "$sdk" -target arm64-apple-macos14.0 "$source_file" -framework AppKit -o "$app/Contents/MacOS/MaclabFixture"
+/usr/bin/plutil -create xml1 "$app/Contents/Info.plist"
+/usr/bin/plutil -insert CFBundleIdentifier -string com.maclab.fixture "$app/Contents/Info.plist"
+/usr/bin/plutil -insert CFBundleName -string 'Maclab Fixture' "$app/Contents/Info.plist"
+/usr/bin/plutil -insert CFBundleDisplayName -string 'Maclab Fixture' "$app/Contents/Info.plist"
+/usr/bin/plutil -insert CFBundleExecutable -string MaclabFixture "$app/Contents/Info.plist"
+/usr/bin/plutil -insert CFBundlePackageType -string APPL "$app/Contents/Info.plist"
+/usr/bin/plutil -insert CFBundleShortVersionString -string 1.0 "$app/Contents/Info.plist"
+/usr/bin/plutil -insert CFBundleVersion -string 1 "$app/Contents/Info.plist"
+/usr/bin/plutil -insert LSMinimumSystemVersion -string 14.0 "$app/Contents/Info.plist"
+/usr/bin/codesign --force --deep --sign - "$app"
+/usr/bin/ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
+mkdir -p "$dmg_root"
+/usr/bin/ditto "$app" "$dmg_root/Maclab Fixture.app"
+/usr/bin/hdiutil create -quiet -fs HFS+ -srcfolder "$dmg_root" "$dmg"
+
+/usr/bin/shasum -a 256 "$zip" "$dmg"
+print -r -- "$app"
+print -r -- "$zip"
+print -r -- "$dmg"

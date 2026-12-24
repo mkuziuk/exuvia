@@ -1,0 +1,7 @@
+interface:
+  display_name: "Exuvia"
+  short_description: "Test desktop apps in disposable virtual machines"
+  icon_small: "./assets/exuvia.png"
+  icon_large: "./assets/exuvia.png"
+  brand_color: "#087F83"
+  default_prompt: "Use $exuvia to test my desktop build in a fresh VM and show me the screenshot timeline and cleanup result."

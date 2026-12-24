@@ -1,0 +1,33 @@
+.state/
+.tools/
+config/state-dir.local
+results/
+tests/tmp/
+*.log
+.DS_Store
+.env
+.env.*
+!.env.example
+.venv/
+*.pem
+*.key
+*.vmwarevm/
+*.vmdk
+*.iso
+*.qcow2
+
+# Local executor transcripts when --output-dir is inside the checkout.
+codex.jsonl
+codex.err
+launch.json
+launcher.json
+process.json
+prompt.txt
+request.md
+result.json
+
+# Built test artifacts (large, reproducible from tests/create-windows-acceptance-fixture.ps1)
+dist/
+tests/fixtures/windows/bin/
+tests/fixtures/windows/obj/
+__pycache__/

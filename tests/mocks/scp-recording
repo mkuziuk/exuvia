@@ -1,0 +1,38 @@
+#!/bin/zsh
+set -euo pipefail
+
+root=${MOCK_MACLAB_ROOT:?}
+
+# Helpers the image carries were copied off the tools ISO, so they arrive with
+# the read-only attribute set and cannot be opened for writing until it is
+# cleared — regardless of ACLs or elevation. ssh-windows records the clearing.
+if [[ ${MOCK_WINDOWS_RUNNER_READONLY:-0} == 1 && "$*" == *'maclab/interactive-runner.ps1'* ]] \
+  && ! /usr/bin/grep -Fq 'interactive-runner.ps1' "$root/guest-readonly-cleared" 2>/dev/null; then
+  print -u2 -r -- 'scp: dest open "C:/ProgramData/maclab/interactive-runner.ps1": Permission denied'
+  exit 1
+fi
+
+print -r -- "$*" >> "$root/scp-commands"
+
+# Pulls need to leave a file for callers that validate collected evidence.
+destination=${@[-1]}
+if [[ "$destination" == *:/tmp/maclab-artifacts/artifact.* ]]; then
+  /bin/cp "${@[-2]}" "$root/linux-upload"
+fi
+if [[ "$destination" != *:* && "$destination" != /dev/null ]]; then
+  mkdir -p "${destination:h}"
+  if [[ "$*" == *':/usr/local/libexec/maclab/fixture-amd64.deb '* ]]; then
+    print -r -- "${MOCK_X64_FIXTURE_CONTENT:-mock amd64 fixture}" > "$destination"
+  elif [[ "$destination" == */template-linux-x64/fixture.png ]]; then
+    # 64x48 grayscale ramp for the simulated editor window.
+    print -rn -- 'iVBORw0KGgoAAAANSUhEUgAAAEAAAAAwCAAAAACEICPDAAAAZUlEQVR4nGNgYGRiZmFlY+fg5OLm4eXjFxAUEhYRFROXkJSSlpGVk1dQVFJWUVVT19DU0tbR1dM3MDQyNjE1M7ewtLK2sbWzZxg1YNSAUQNGDRg1YNSAUQNGDRg1YNSAUQOGqwEAA0B6EFsr0i8AAAAASUVORK5CYII=' \
+      | /usr/bin/base64 -D > "$destination"
+  elif [[ "$destination" == *.png ]]; then
+    [[ ${MOCK_FAIL_PULL:-0} != 1 ]] || exit 1
+    print -rn -- 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' \
+      | /usr/bin/base64 -D > "$destination"
+    /bin/dd if=/dev/zero bs=1024 count=2 >> "$destination" 2>/dev/null
+  else
+    : > "$destination"
+  fi
+fi

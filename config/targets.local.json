@@ -1,0 +1,5 @@
+{
+  "macos": {"host": "local", "hypervisor": "tart", "architecture": "arm64"},
+  "linux": {"host": "local", "hypervisor": "tart", "architecture": "aarch64"},
+  "windows": {"host": "local", "hypervisor": "fusion", "architecture": "arm64"}
+}

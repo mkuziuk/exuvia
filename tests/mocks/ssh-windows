@@ -1,0 +1,251 @@
+#!/bin/zsh
+set -euo pipefail
+
+root=${MOCK_MACLAB_ROOT:?}
+joined="$*"
+print -r -- "$joined" >> "$root/ssh-windows-commands"
+[[ ${MOCK_WINDOWS_SSH_FAIL:-0} != 1 ]] || exit 255
+
+encoded=$(print -rn -- "$joined" | /usr/bin/perl -ne 'print $1 if /(?:-EncodedCommand|-enc)(?:=|\s+)([A-Za-z0-9+\/=]+)/i')
+decoded=""
+if [[ -n "$encoded" ]]; then
+  decoded=$(print -rn -- "$encoded" | /usr/bin/base64 -D 2>/dev/null | /usr/bin/iconv -f UTF-16LE -t UTF-8 2>/dev/null || true)
+fi
+print -r -- "$decoded" >> "$root/powershell-decoded"
+
+# Recover the independently encoded argv solely for mock dispatch and
+# round-trip assertions. The SSH argv and decoded wrapper contain no raw args.
+typeset -a remote_argv
+remote_argv=()
+tokens=$(print -rn -- "$decoded" | /usr/bin/perl -ne 'if (/\$encoded\s*=\s*\@\((.*?)\)/s) { $x=$1; while ($x =~ /'\''([A-Za-z0-9+\/=]*)'\''/g) { print "X$1\n" } }')
+if [[ -n "$tokens" ]]; then
+  for token in ${(f)tokens}; do
+    token=${token#X}
+    remote_argv+=("$(print -rn -- "$token" | /usr/bin/base64 -D 2>/dev/null || true)")
+  done
+fi
+semantic="${(j: :)remote_argv}"
+if (( ${#remote_argv} )); then
+  printf '%s\n' "${remote_argv[@]}" >> "$root/windows-argv-lines"
+  print -r -- '--' >> "$root/windows-argv-lines"
+fi
+
+# The interactive client receives an opaque JSON request. Decode it only in
+# this host mock so lifecycle tests can emulate the guest bridge contract.
+request_base64=""
+typeset -i i
+for (( i = 1; i <= ${#remote_argv}; i++ )); do
+  if [[ ${remote_argv[$i]} == -RequestBase64 && $i -lt ${#remote_argv} ]]; then
+    request_base64=${remote_argv[$(( i + 1 ))]}
+    break
+  fi
+done
+
+if [[ -n "$request_base64" ]]; then
+  [[ ${MOCK_WINDOWS_FAIL_BRIDGE:-0} != 1 ]] || exit 1
+  request=$(print -rn -- "$request_base64" | /usr/bin/base64 -D 2>/dev/null || true)
+  print -r -- "$request" >> "$root/windows-bridge-requests"
+  action=$(print -rn -- "$request" | /usr/bin/jq -r '.action // empty' 2>/dev/null || true)
+  session_id=1
+  active_session=1
+  user='DESKTOP\admin'
+  [[ ${MOCK_WINDOWS_FAIL_SESSION:-0} != 1 ]] || session_id=0
+
+  case "$action" in
+    health)
+      interactive=true
+      explorer=true
+      capture=true
+      input=true
+      winapp=true
+      nonblank=true
+      [[ ${MOCK_WINDOWS_FAIL_SESSION:-0} != 1 ]] || interactive=false
+      [[ ${MOCK_WINDOWS_FAIL_EXPLORER:-0} != 1 ]] || explorer=false
+      [[ ${MOCK_WINDOWS_FAIL_CAPTURE:-0} != 1 ]] || { capture=false; nonblank=false; }
+      [[ ${MOCK_WINDOWS_FAIL_INPUT:-0} != 1 ]] || input=false
+      [[ ${MOCK_WINAPP_FAIL:-0} != 1 ]] || winapp=false
+      /usr/bin/jq -cn \
+        --argjson session "$session_id" --argjson active "$active_session" --arg user "$user" \
+        --argjson interactive "$interactive" --argjson explorer "$explorer" \
+        --argjson capture "$capture" --argjson input "$input" --argjson winapp "$winapp" \
+        --argjson nonblank "$nonblank" \
+        '{success:true,session:{pid:4242,sessionId:$session,activeConsoleSessionId:$active,user:$user},
+          output:{interactive:$interactive,explorer:$explorer,winapp:$winapp,winappVersion:"WinApp 0.5.0",capture:$capture,input:$input,
+            display:{width:1440,height:900},nonblankPixelProof:$nonblank,
+            fixtureInspect:true,fixtureInput:$input,
+            pipeFirstInstance:true,pipeRejectRemoteClients:true,pipeInstances:1,
+            pipeAclSids:["S-1-5-18","S-1-5-21-1000"]}}'
+      ;;
+    exec|launch)
+      /usr/bin/jq -cn --argjson session "$session_id" --argjson active "$active_session" --arg user "$user" \
+        --argjson request "$request" --argjson pid "${MOCK_LAUNCH_WINDOW_PID:-5150}" \
+        --argjson count "${MOCK_LAUNCH_WINDOW_COUNT:-1}" --argjson patch "${MOCK_LAUNCH_PATCH:-null}" '
+        {success:true,exitCode:0,session:{pid:4242,sessionId:$session,activeConsoleSessionId:$active,user:$user},
+         output:{processId:5150,filePath:$request.arguments[0]}}
+        | if $request.action == "launch" then
+            .output.window = {processId:$pid,hwnd:"0x00123456",title:"Maclab Fixture"}
+            | .output.probes = [{timeout_seconds:30,bridge_status:0,window_count:$count}]
+          else . end | if $patch != null then . * $patch else . end'
+      ;;
+    readiness)
+      run=$(jq -er 'select(.arguments | length == 1) | .arguments[0]' <<< "$request")
+      if [[ ${MOCK_READINESS_LAUNCH_FAIL:-0} == 1 ]]; then
+        print -r -- '{"success":false,"error":{"code":"readiness_failed","message":"launch-fixture"}}'
+        exit 1
+      fi
+      fixture='C:\ProgramData\maclab\runs\template\apps\notepad.exe'
+      [[ ${MOCK_READINESS_WRONG_SESSION:-0} != 1 ]] || session_id=2
+      marker="maclab windows per-run proof $run"
+      image="C:\\ProgramData\\maclab\\runs\\$run\\readiness.png"
+      winapp="$MACLAB_HOME/tests/mocks/winapp"
+      hwnd=0x00123456
+      window=$("$winapp" list-windows -a notepad --json | jq -ce 'select(.Count == 1) | .value[0] + {processId:5150}')
+      tree=$("$winapp" inspect -w "$hwnd" --interactive --json)
+      "$winapp" click 'Text editor' -w "$hwnd" --json >/dev/null
+      "$winapp" send-keys "$marker" --verbatim --via send-input -w "$hwnd" --json >/dev/null
+      waited=$("$winapp" wait-for 'Text editor' -w "$hwnd" --value "$marker" --timeout 5000 --json)
+      value=$("$winapp" get-value 'Text editor' -w "$hwnd" --json)
+      [[ ${MOCK_READINESS_BAD_VALUE:-0} != 1 ]] || value='{"text":"stale marker"}'
+      shot=$("$winapp" screenshot -w "$hwnd" --output "$image" --json \
+        | jq -c --arg image "$image" --argjson pid "${MOCK_READINESS_BAD_PID:-5150}" '.filePath = $image | .processId = $pid')
+      jq -cn --argjson session "$session_id" --argjson active "$active_session" --arg user "$user" \
+        --arg fixture "$fixture" --argjson pid "${MOCK_READINESS_LAUNCH_PID:-5150}" \
+        --argjson window "$window" --arg tree "$tree" --arg waited "$waited" --arg value "$value" --arg shot "$shot" \
+        '{success:true,exitCode:0,session:{pid:4242,sessionId:$session,activeConsoleSessionId:$active,user:$user},
+          output:{launch:{filePath:$fixture,processId:$pid,hwnd:null,windowTitle:null},
+            window:$window,inspect:$tree,wait:$waited,value:$value,screenshot:$shot}}'
+      ;;
+    see)
+      print -r -- "$request" >> "$root/see-requests"
+      image=$(jq -r '.arguments[2]' <<< "$request")
+      tree=$("$MACLAB_HOME/tests/mocks/winapp" inspect -w 0x00123456 --json)
+      shot=$("$MACLAB_HOME/tests/mocks/winapp" screenshot -w 0x00123456 --output "$image" --json \
+        | jq -c --arg image "$image" --arg hwnd "${MOCK_SHOT_HWND:-0x00123456}" '.filePath = $image | .hwnd = $hwnd')
+      jq -cn --arg shot "$shot" --arg tree "$tree" \
+        '{success:true,exitCode:0,output:{title:"Maclab Fixture",hwnd:"0x00123456",inspect:$tree,screenshot:$shot}}'
+      ;;
+    winapp)
+      typeset -a winapp_args
+      winapp_args=("${(@f)$(print -rn -- "$request" | /usr/bin/jq -r '.arguments[]')}")
+      [[ ${winapp_args[1]:-} != ui ]] || winapp_args=("${winapp_args[@]:1}")
+      command=${winapp_args[1]:-inspect}
+      set +e
+      raw=$("$MACLAB_HOME/tests/mocks/winapp" "${winapp_args[@]}" 2>/dev/null)
+      code=$?
+      set -e
+      if [[ "$command" == screenshot ]]; then
+        requested_path=""
+        for (( i = 1; i <= ${#winapp_args}; i++ )); do
+          if [[ ${winapp_args[$i]} == --output && $i -lt ${#winapp_args} ]]; then
+            requested_path=${winapp_args[$(( i + 1 ))]}
+            break
+          fi
+        done
+        [[ -z "$requested_path" ]] || raw=$(print -rn -- "$raw" | /usr/bin/jq -c --arg path "$requested_path" '.filePath = $path')
+      fi
+      if [[ -z "$raw" ]]; then
+        raw='{"error":{"code":"empty_output","message":"WinApp returned no JSON"}}'
+      fi
+      /usr/bin/jq -cn --argjson session "$session_id" --argjson active "$active_session" --arg user "$user" \
+        --argjson output "$raw" --argjson success "$([[ $code == 0 ]] && print true || print false)" \
+        '{success:$success,exitCode:(if $success then 0 else 1 end),session:{pid:4242,sessionId:$session,activeConsoleSessionId:$active,user:$user},output:$output}'
+      exit "$code"
+      ;;
+    secret-type)
+      # Prove the exact byte stream without keeping the test value in logs.
+      /usr/bin/shasum -a 256 > "$root/windows-secret-stdin.sha256"
+      print -r -- "$joined" > "$root/windows-secret-argv"
+      [[ ${MOCK_WINDOWS_SECRET_TYPE_FAIL:-0} != 1 ]] || exit 70
+      /usr/bin/jq -cn --argjson session "$session_id" --argjson active "$active_session" --arg user "$user" \
+        '{success:true,session:{pid:4242,sessionId:$session,activeConsoleSessionId:$active,user:$user},output:{typed:true,method:"UIA ValuePattern",valueOmitted:true}}'
+      ;;
+    secret-clear)
+      print -r -- "$joined" >> "$root/windows-secret-clear-argv"
+      [[ ${MOCK_WINDOWS_SECRET_CLEAR_FAIL:-0} != 1 ]] || exit 71
+      /usr/bin/jq -cn --argjson session "$session_id" --argjson active "$active_session" --arg user "$user" \
+        '{success:true,session:{pid:4242,sessionId:$session,activeConsoleSessionId:$active,user:$user},output:{cleared:true,method:"UIA ValuePattern"}}'
+      ;;
+    *)
+      print -r -- '{"success":false,"error":{"code":"unsupported_action","message":"unsupported bridge action"}}'
+      exit 64
+      ;;
+  esac
+  exit 0
+fi
+
+# Guest-side hash readback for the run-time helpers the harness uploads on every
+# `up`. Must precede the installer branch: the installer's guest path appears in
+# this command's arguments too.
+#
+# Run-owned helpers do not exist before SCP. The image may already carry the
+# right runner, or its read-only copy may need replacing.
+if [[ "$semantic" == *'Get-ScheduledTaskInfo'* && "$semantic" == *'ParseFile('* ]]; then
+  print -r -- '{"taskState":"Ready","lastTaskResult":1,"explorerSessions":[],"logonUI":true,"passwordExpired":false,"scripts":[]}'
+elif [[ "$semantic" == *'Get-FileHash'* && "$semantic" == *'New-Item -ItemType Directory'* ]]; then
+  print -r -- prepare >> "$root/guest-helper-checks"
+  [[ "$semantic" == *'Test-Path -LiteralPath $dir -PathType Container'* ]]
+  [[ ${remote_argv[-3]} == *'\helpers' && ${remote_argv[-2]} == 'C:\ProgramData\maclab\interactive-runner.ps1' ]]
+  hash=$(/usr/bin/shasum -a 256 -- "$MACLAB_HOME/libexec/guest/windows/interactive-runner.ps1" | /usr/bin/awk '{print $1}')
+  [[ ${MOCK_WINDOWS_RUNNER_STALE:-0} != 1 ]] || hash=$(printf '%064d' 0)
+  if [[ "$hash" != "${remote_argv[-1]}" && "$semantic" == *'IsReadOnly = $false'* ]]; then
+    print -r -- "${remote_argv[-2]}" >> "$root/guest-readonly-cleared"
+  fi
+  printf '%s\r\n' "${hash:u}"
+elif [[ "$semantic" == *'Get-FileHash'* && "$semantic" == *'ConvertTo-Json'* ]]; then
+  print -r -- verify >> "$root/guest-helper-checks"
+  [[ ${MOCK_WINDOWS_HELPER_UPLOAD_FAIL:-0} != 1 ]] || exit 1
+  for guest_path in "${remote_argv[@]:6}"; do
+    helper=${guest_path##*\\}
+    if [[ "$helper" != interactive-runner.ps1 || ${MOCK_WINDOWS_RUNNER_STALE:-0} == 1 ]]; then
+      /usr/bin/grep -Fq -- "${guest_path//\\//}" "$root/scp-commands" || exit 1
+    fi
+    hash=$(/usr/bin/shasum -a 256 -- "$MACLAB_HOME/libexec/guest/windows/$helper" | /usr/bin/awk '{print $1}')
+    [[ ${MOCK_WINDOWS_HELPER_STALE:-} != "$helper" ]] || hash=$(printf '%064d' 0)
+    [[ ${MOCK_WINDOWS_HELPER_WRONG_PATH:-0} != 1 ]] || guest_path="C:\\wrong\\$helper"
+    /usr/bin/jq -cn --arg guest_path "$guest_path" --arg sha256 "$hash" '{guest_path:$guest_path,sha256:$sha256}'
+  done | /usr/bin/jq -cs .
+elif [[ "$semantic" == *'Get-FileHash'* && ${remote_argv[-1]} == *'\staging\artifact.exe' ]]; then
+  [[ "$semantic" == *'Get-FileHash -LiteralPath $args[0]'* ]]
+  printf '%s\r\n' "${MOCK_GUEST_ARTIFACT_HASH:?}"
+elif [[ "$semantic" == *'New-Item -ItemType Directory'* && ${remote_argv[-1]} == *'\staging' ]]; then
+  [[ "$semantic" == *'Test-Path -LiteralPath $args[0] -PathType Container'* ]]
+  [[ ${MOCK_WINDOWS_FAIL_STAGING:-0} != 1 ]] || exit 1
+elif [[ "$semantic" == *'install-artifact.ps1'* ]]; then
+  artifact=unsupported
+  if [[ "$semantic" == *'artifact.msi'* ]]; then
+    artifact='C:\Temp\fixture.msi'
+  elif [[ "$semantic" == *'artifact.exe'* ]]; then
+    artifact='C:\Temp\Fixture.exe'
+  fi
+  MOCK_WINDOWS_PE_ARCH=${MOCK_WINDOWS_PE_ARCH:-arm64} \
+    "$MACLAB_HOME/tests/mocks/windows-installer" "$artifact" 'MaclabFixture'
+elif [[ "$semantic" == *'Win32_OperatingSystem'* && "$semantic" == *'Win32_Processor'* ]]; then
+  [[ ${MOCK_WINDOWS_FAIL_SYSTEM:-0} != 1 && "$semantic" == *vmtoolsd.exe*'VersionInfo.FileVersion'* ]] || exit 1
+  architecture=arm64
+  [[ ${MOCK_WINDOWS_UNSUPPORTED_GUEST_ARCH:-0} != 1 ]] || architecture=unsupported
+  tools=Running
+  [[ ${MOCK_VMRUN_FAIL_TOOLS:-0} != 1 ]] || tools=Stopped
+  /usr/bin/jq -cn --arg architecture "$architecture" --arg tools "$tools" \
+    '{caption:"Microsoft Windows 11 Pro",version:"10.0.26100",build:"26100.1742",updateLevel:"",architecture:$architecture,toolsStatus:$tools,toolsVersion:"13.0.0",displayWidth:1440,displayHeight:900}'
+elif [[ "$semantic" == *'prove-image.ps1'* ]]; then
+  if [[ ${MOCK_WINDOWS_FAIL_VARIANCE:-0} == 1 ]]; then
+    print -r -- '{"nonblank":false,"sampledColors":1,"width":1426,"height":893}'
+  else
+    print -r -- '{"nonblank":true,"sampledColors":2,"width":1426,"height":893}'
+  fi
+elif [[ "$semantic" == *'Get-CimInstance Win32_OperatingSystem'* ]]; then
+  print -r -- '{"Caption":"Microsoft Windows 11 Pro","Version":"10.0.26100","BuildNumber":"26100.1742"}'
+elif [[ "$semantic" == *'Get-WinEvent'* ]]; then
+  print -r -- '[{"Id":1000,"ProviderName":"MaclabFixture"}]'
+elif [[ "$semantic" == *'Windows\WER'* ]]; then
+  [[ "$semantic" == *'ConvertTo-Json -InputObject @(Get-ChildItem'* ]] || exit 1
+  print -r -- '[]'
+elif [[ "$semantic" == *'Get-NetTCPConnection'* || "$semantic" == *'netstat.exe'* ]]; then
+  print -r -- 'TCP 0.0.0.0:22 0.0.0.0:0 LISTENING 100'
+elif [[ "$semantic" == *'Get-Process'* ]]; then
+  print -r -- '[{"Name":"explorer","Id":1234,"SessionId":1}]'
+elif [[ "$semantic" == *'whoami'* ]]; then
+  print -r -- 'desktop\admin'
+elif [[ "$semantic" == *'Test-Path'* ]]; then
+  print -r -- True
+fi

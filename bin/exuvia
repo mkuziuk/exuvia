@@ -1,0 +1,1353 @@
+#!/bin/zsh
+set -uo pipefail
+umask 077
+
+typeset -gr MACLAB_HOME=${MACLAB_HOME:-${0:A:h:h}}
+source "$MACLAB_HOME/config/pins.zsh"
+
+source "$MACLAB_HOME/libexec/state-dir.zsh" || exit 2
+if [[ $# == 1 && $1 == state-dir ]]; then
+  print -r -- "$MACLAB_STATE_DIR"
+  exit 0
+fi
+typeset -gr MACLAB_RESULTS_DIR=${MACLAB_RESULTS_DIR:-$MACLAB_HOME/results}
+typeset -gr MACLAB_CONFIG_DIR=${MACLAB_CONFIG_DIR:-$HOME/.config/maclab}
+typeset -gr MACLAB_SSH_USER=${MACLAB_SSH_USER:-admin}
+typeset -gr MACLAB_SSH_KEY=${MACLAB_SSH_KEY:-$MACLAB_CONFIG_DIR/id_ed25519}
+typeset -gr MACLAB_KNOWN_HOSTS=${MACLAB_KNOWN_HOSTS:-$MACLAB_CONFIG_DIR/known_hosts}
+typeset -gr MACLAB_REMOTE_PEEKABOO=${MACLAB_REMOTE_PEEKABOO:-/usr/local/bin/peekaboo}
+typeset -gr MACLAB_REMOTE_BRIDGE=${MACLAB_REMOTE_BRIDGE:-/Users/$MACLAB_SSH_USER/Library/Application\ Support/Peekaboo/bridge.sock}
+typeset -gr MACLAB_SSH_BIN=${MACLAB_SSH_BIN:-/usr/bin/ssh}
+typeset -gr MACLAB_SCP_BIN=${MACLAB_SCP_BIN:-/usr/bin/scp}
+typeset -gr MACLAB_LAUNCHCTL_BIN=${MACLAB_LAUNCHCTL_BIN:-/bin/launchctl}
+typeset -gr MACLAB_JQ_BIN=${MACLAB_JQ_BIN:-/usr/bin/jq}
+typeset -gr MACLAB_SECURITY_BIN=${MACLAB_SECURITY_BIN:-/usr/bin/security}
+typeset -gr MACLAB_VM_TIMEOUT_SECONDS=${MACLAB_VM_TIMEOUT_SECONDS:-300}
+typeset -gr MACLAB_SSH_TIMEOUT_SECONDS=${MACLAB_SSH_TIMEOUT_SECONDS:-300}
+typeset -gr MACLAB_UI_TIMEOUT_SECONDS=${MACLAB_UI_TIMEOUT_SECONDS:-15}
+typeset -gr MACLAB_BRIDGE_TIMEOUT_SECONDS=${MACLAB_BRIDGE_TIMEOUT_SECONDS:-60}
+# How long platform session readiness waits after SSH answers: Linux uses it for
+# GDM/session, D-Bus/X11/AT-SPI, and painted-capture gates; Windows uses it for
+# the InteractiveToken console bridge. SSH readiness has its own earlier timeout.
+typeset -gr MACLAB_SESSION_TIMEOUT_SECONDS=${MACLAB_SESSION_TIMEOUT_SECONDS:-180}
+
+source "$MACLAB_HOME/libexec/keychain.zsh"
+source "$MACLAB_HOME/libexec/runner-client.zsh"
+source "$MACLAB_HOME/libexec/workflow.zsh"
+
+mkdir -p "$MACLAB_STATE_DIR/runs" "$MACLAB_RESULTS_DIR" "$MACLAB_CONFIG_DIR"
+chmod 700 "$MACLAB_CONFIG_DIR"
+
+typeset -g MACLAB_LOADED_ADAPTER="" MACLAB_SELECTED_RUN="" MACLAB_SELECTED_RESULT=""
+
+fail() {
+  print -u2 -r -- "$1"
+  exit ${2:-1}
+}
+
+notice() {
+  print -u2 -r -- "$1"
+}
+
+need_command() {
+  command -v "$1" >/dev/null 2>&1 || fail "BLOCKED: required command is missing: $1" 2
+}
+
+tart_bin() {
+  if [[ -n ${MACLAB_TART_BIN:-} && -x ${MACLAB_TART_BIN} ]]; then
+    print -r -- "$MACLAB_TART_BIN"
+    return
+  fi
+  local bundled="$MACLAB_HOME/.tools/tart-$MACLAB_TART_VERSION/tart.app/Contents/MacOS/tart"
+  if [[ -x "$bundled" ]]; then
+    print -r -- "$bundled"
+    return
+  fi
+  local discovered
+  discovered=$(command -v tart 2>/dev/null || true)
+  [[ -n "$discovered" ]] || fail "BLOCKED: Tart is not installed; run $MACLAB_HOME/bin/bootstrap-host" 2
+  print -r -- "$discovered"
+}
+
+version_ge() {
+  local -a have required
+  have=("${(@s:.:)${1%%-*}}")
+  required=("${(@s:.:)${2%%-*}}")
+  local index left right
+  for index in 1 2 3; do
+    left=${have[$index]:-0}
+    right=${required[$index]:-0}
+    (( left > right )) && return 0
+    (( left < right )) && return 1
+  done
+  return 0
+}
+
+validate_run_id() {
+  local pattern='^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+  [[ -n "$1" && "$1" =~ $pattern ]] \
+    || fail "invalid run ID (must start with alphanumeric and be at most 128 safe characters): $1" 64
+}
+
+validate_secret_name() {
+  local pattern='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+  [[ -n "$1" && "$1" =~ $pattern ]] || fail "secret name must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}" 64
+}
+
+state_file() {
+  validate_run_id "$1"
+  print -r -- "$MACLAB_STATE_DIR/runs/$1/state.json"
+}
+
+require_state() {
+  local file="$MACLAB_STATE_DIR/runs/$1/state.json"
+  validate_run_id "$1"
+  [[ -f "$file" ]] || fail "BLOCKED: no Exuvia run record for $1" 2
+  print -r -- "$file"
+}
+
+state_get() {
+  local run_id=$1 key=$2 file
+  if [[ "$key" == result_dir && "$run_id" == "$MACLAB_SELECTED_RUN" && -n "$MACLAB_SELECTED_RESULT" ]]; then
+    print -r -- "$MACLAB_SELECTED_RESULT"
+    return
+  fi
+  file=$(require_state "$run_id") || return 2
+  "$MACLAB_JQ_BIN" -er ".$key" "$file"
+}
+
+state_set() {
+  local run_id=$1 filter=$2 file tmp
+  shift 2
+  file=$(require_state "$run_id")
+  tmp="$file.tmp.$$"
+  "$MACLAB_JQ_BIN" "$@" "$filter" "$file" > "$tmp" || {
+    /bin/rm -f "$tmp"
+    fail "failed to update run state for $run_id"
+  }
+  /bin/mv "$tmp" "$file"
+}
+
+validate_platform() {
+  case "$1" in
+    macos|linux|windows) ;;
+    *) fail "invalid platform: $1 (expected macos, linux, or windows)" 64 ;;
+  esac
+}
+
+run_platform() {
+  local file platform
+  if [[ -n "$MACLAB_SELECTED_RUN" && "$1" == "$MACLAB_SELECTED_RUN" ]]; then
+    print -r -- "$MACLAB_SELECTED_PLATFORM"
+    return
+  fi
+  file=$(require_state "$1") || return 2
+  platform=$("$MACLAB_JQ_BIN" -r '.platform // "macos"' "$file")
+  validate_platform "$platform"
+  print -r -- "$platform"
+}
+
+# A single CLI command can call up, install, UI and transfer helpers for the
+# same run. Share its immutable routing fields. Status, credential policy,
+# connection details and VM ownership proofs are always read afresh.
+load_run_adapter() {
+  [[ -n "$MACLAB_SELECTED_RUN" && "$MACLAB_SELECTED_RUN" == "$1" ]] || load_platform_adapter "" "$1"
+}
+
+load_platform_adapter() {
+  local platform=$1 run_id=${2:-} linux_x64=${3:-false} adapter backend key selection file
+  local -a fields
+  typeset -g MACLAB_SELECTED_RECORD_VIDEO=false
+  MACLAB_SELECTED_RUN=""
+  MACLAB_SELECTED_RESULT=""
+  if [[ -n "$run_id" ]]; then
+    file=$(require_state "$run_id") || fail "BLOCKED: run identity is unavailable" 2
+    selection=$("$MACLAB_JQ_BIN" -ser --arg id "$run_id" '
+      select(length == 1) | .[0] |
+      select((has("run_id") | not) or .run_id == $id) |
+      select((has("linux_x64") | not) or (.linux_x64 | type == "boolean")) |
+      (if has("platform") then .platform else "macos" end) as $platform |
+      (if has("hypervisor") then .hypervisor elif $platform == "windows" then "fusion" else "tart" end) as $backend |
+      select(if $backend == "kvm" then (.execution_host | type == "string" and . != "local" and length > 0)
+             else (has("execution_host") | not) or .execution_host == "local" end) |
+      [$platform, $backend, ((.linux_x64 // false) | tostring), (has("video") | tostring), (.result_dir // "")] |
+      select(all(.[]; type == "string" and index("\u0000") == null)) | join("\u0000")
+    ' "$file") || fail "BLOCKED: invalid recorded execution mode" 2
+    fields=("${(@0)selection}")
+    [[ -z "$platform" || "$platform" == "$fields[1]" ]] || fail "BLOCKED: recorded platform changed" 2
+    platform=$fields[1]
+    validate_platform "$platform"
+    backend=$fields[2]
+    linux_x64=$fields[3]
+    MACLAB_SELECTED_RECORD_VIDEO=$fields[4]
+    MACLAB_SELECTED_RESULT=${fields[5]:-}
+    MACLAB_SELECTED_RUN=$run_id
+    if [[ "$MACLAB_SELECTED_RECORD_VIDEO" == true ]]; then
+      source "$MACLAB_HOME/libexec/video.zsh" || fail "BLOCKED: video helpers unavailable" 2
+    fi
+  else
+    validate_platform "$platform"
+    backend=$(runner_target "$platform" | "$MACLAB_JQ_BIN" -er '.hypervisor') || fail "BLOCKED: invalid execution target" 2
+  fi
+  [[ "$linux_x64" == false || "$platform:$backend" == linux:tart ]] \
+    || fail "BLOCKED: --linux-x64 requires local Linux on Tart" 2
+  case "$platform:$backend" in
+    macos:tart|linux:tart|windows:fusion|linux:kvm|windows:kvm) ;;
+    *) fail "BLOCKED: incompatible recorded platform/backend: $platform/$backend" 2 ;;
+  esac
+  key="$platform:$backend:$linux_x64"
+  [[ "$MACLAB_LOADED_ADAPTER" != "$key" ]] || return 0
+  [[ -z "$MACLAB_LOADED_ADAPTER" ]] || fail "BLOCKED: cannot change an active platform adapter" 2
+  adapter="$MACLAB_HOME/libexec/platform/$platform.zsh"
+  [[ -f "$adapter" ]] || fail "BLOCKED: $platform platform adapter is missing" 2
+  typeset -g MACLAB_SELECTED_LINUX_X64=$linux_x64
+  source "$adapter" || fail "BLOCKED: $platform platform adapter could not be loaded" 2
+  typeset -g MACLAB_SELECTED_PLATFORM=$platform
+  typeset -g MACLAB_SELECTED_BACKEND=$backend
+  if [[ "$backend" == kvm ]]; then
+    source "$MACLAB_HOME/libexec/platform/kvm.zsh" || fail 'BLOCKED: KVM adapter could not be loaded' 2
+  fi
+  MACLAB_LOADED_ADAPTER=$key
+}
+
+# Return the recorded VM, launch label and result path together. Both Tart
+# adapters use the same schema. Only cleanup may accept the old identities.
+recorded_tart_identity() {
+  local run_id=$1 platform=$2 action=$3 file record
+  file=$(require_state "$run_id") || return 2
+  record=$("$MACLAB_JQ_BIN" -ser --arg id "$run_id" --arg platform "$platform" --arg action "$action" '
+    select(length == 1) | .[0] |
+    select((.platform // "macos") == $platform and (.hypervisor // "tart") == "tart"
+           and (.execution_host // "local") == "local") |
+    select($action == "cleanup" or ($action == "start" and .status == "created")) |
+    if .identity_schema == 2 then
+      select(.vm_name == ("maclab2-run-" + $platform + "-" + $id) and
+             .launch_label == ("com.maclab.run." + $platform + "." + $id))
+    elif $action != "cleanup" or (has("identity_schema") and .identity_schema != 1 and .identity_schema != 0) then empty
+    elif $platform == "linux" then
+      select(.vm_name == ("maclab-linux-" + $id) and .launch_label == ("com.maclab.vm.linux." + $id))
+    else
+      (if has("platform") then $id else ($id | gsub("_"; "-")) end) as $label |
+      select(.vm_name == ("maclab-" + $id) and .launch_label == ("com.maclab.vm." + $label))
+    end |
+    [.vm_name, .launch_label, .result_dir] |
+    select(all(.[]; type == "string" and length > 0 and index("\u0000") == null)) | join("\u0000")
+  ' "$file") || { notice "BLOCKED: invalid recorded $platform identity or status for $action of $run_id"; return 2; }
+  reply=("${(@0)record}")
+}
+
+validate_timeline_text() {
+  local label=$1 value=$2 maximum=$3
+  [[ -n "$value" ]] || fail "$label must not be empty" 64
+  [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || fail "$label must be a single line" 64
+  (( ${#value} <= maximum )) || fail "$label must be no longer than $maximum characters" 64
+}
+
+validate_result_artifact() {
+  local result=$1 label=$2 relative=$3 candidate resolved_result resolved_candidate
+  [[ -n "$relative" ]] || return 0
+  [[ "$relative" != /* && "$relative" != *../* && "$relative" != ../* ]] || fail "$label must stay inside the run directory" 64
+  [[ "$relative" != *[^A-Za-z0-9._/-]* ]] || fail "$label must use a safe relative path" 64
+  candidate="$result/$relative"
+  [[ -f "$candidate" ]] || fail "$label does not exist: $relative" 64
+  resolved_result=${result:A}
+  resolved_candidate=${candidate:A}
+  [[ "$resolved_candidate" == "$resolved_result"/* ]] || fail "$label must not resolve outside the run directory" 64
+}
+
+validate_secret_snapshot() {
+  local run_id=$1 relative=$2 element_id=$3 result snapshot
+  result=$(state_get "$run_id" result_dir) || return 2
+  validate_result_artifact "$result" "secret snapshot" "$relative"
+  snapshot="$result/$relative"
+  if ! "$MACLAB_JQ_BIN" -e --arg id "$element_id" '
+    .success == true
+    and (.data.snapshot_id | type == "string" and length > 0)
+    and ([.data.ui_elements[]?
+      | select(
+          .id == $id
+          and .is_actionable == true
+          and .role_description == "secure text field"
+          and (.bounds.x | type == "number")
+          and (.bounds.y | type == "number")
+          and (.bounds.width | type == "number" and . > 0)
+          and (.bounds.height | type == "number" and . > 0)
+        )]
+      | length == 1)
+  ' "$snapshot" >/dev/null 2>&1; then
+    fail "BLOCKED: selected element is not one actionable secure text field in the supplied snapshot" 2
+  fi
+  typeset -g SECRET_SNAPSHOT_ID SECRET_WINDOW_TITLE SECRET_COORDS
+  SECRET_SNAPSHOT_ID=$("$MACLAB_JQ_BIN" -r '.data.snapshot_id' "$snapshot")
+  SECRET_WINDOW_TITLE=$("$MACLAB_JQ_BIN" -r '.data.window_title // ""' "$snapshot")
+  # Rounded, because the centre of a field with an odd width or height is a half
+  # pixel and the Linux guest helper requires whole ones — it validates the pair
+  # as integers before it will touch the credential. An unrounded `243`-wide
+  # field sent `1078.5`, which the helper rejected as a malformed argument; the
+  # matching clear call was rejected the same way, so the harness could not prove
+  # the field was empty and deleted the guest mid-run. Half a pixel was never
+  # worth anything to either consumer: macOS clicks the centre point, and Linux
+  # re-resolves the element and only uses these to prove the snapshot carried
+  # usable bounds.
+  SECRET_COORDS=$("$MACLAB_JQ_BIN" -r --arg id "$element_id" \
+    '.data.ui_elements[] | select(.id == $id) | "\((.bounds.x + (.bounds.width / 2)) | round),\((.bounds.y + (.bounds.height / 2)) | round)"' \
+    "$snapshot")
+}
+
+render_timeline() {
+  local run_id=$1 result=$2 entries output temp
+  entries="$result/timeline.jsonl"
+  output="$result/timeline.md"
+  temp="$output.tmp.$$"
+  : >> "$entries" || fail "failed to open action timeline"
+  # A single pass keeps the live Markdown view current even on long runs.
+  "$MACLAB_JQ_BIN" -sr --arg id "$run_id" -f "$MACLAB_HOME/libexec/timeline.jq" "$entries" > "$temp" || {
+    /bin/rm -f "$temp"
+    fail "failed to render action timeline"
+  }
+  /bin/mv "$temp" "$output"
+}
+
+add_timeline_entry() {
+  local run_id=$1 title=$2 description=$3 outcome=$4 screenshot=${5:-} accessibility=${6:-}
+  local result entries sequence
+  validate_timeline_text "timeline title" "$title" 120
+  validate_timeline_text "timeline description" "$description" 280
+  case "$outcome" in
+    PASS|PASS_WITH_RETRY|FAIL|BLOCKED|SKIPPED) ;;
+    *) fail "invalid timeline status: $outcome" 64 ;;
+  esac
+  result=$(state_get "$run_id" result_dir) || fail "failed to resolve the action timeline"
+  validate_result_artifact "$result" "timeline screenshot" "$screenshot"
+  validate_result_artifact "$result" "timeline accessibility snapshot" "$accessibility"
+  entries="$result/timeline.jsonl"
+  : >> "$entries" || fail "failed to open action timeline"
+  sequence=$(( $(/usr/bin/wc -l < "$entries") + 1 ))
+  "$MACLAB_JQ_BIN" -cn \
+    --argjson sequence "$sequence" \
+    --arg title "$title" --arg description "$description" --arg status "$outcome" \
+    --arg screenshot "$screenshot" --arg accessibility "$accessibility" \
+    '{sequence:$sequence,timestamp:(now | todateiso8601),title:$title,description:$description,status:$status}
+      + (if $screenshot == "" then {} else {screenshot:$screenshot} end)
+      + (if $accessibility == "" then {} else {accessibility:$accessibility} end)' >> "$entries" \
+    || fail "failed to record timeline entry"
+  render_timeline "$run_id" "$result"
+}
+
+# Only export a recognizable host and repository path. The original origin
+# may contain credentials. Keep Keychain identity resolution independent.
+report_origin() {
+  local url network='^((https?|ssh|git)://)([^/[:space:]]*@)?([a-zA-Z0-9._-]+(:[0-9]+)?/[a-zA-Z0-9._~+/-]+)$'
+  local scp='^([^/@:[:space:]]+@)?([a-zA-Z0-9._-]+):([a-zA-Z0-9._~+/-]+)$'
+  url=$(git -C "$1" remote get-url origin 2>/dev/null) || return 0
+  # Queries, fragments, remote helpers and local paths do not belong in reports.
+  url=${url%%[\?\#]*}
+  if [[ "$url" =~ $network ]]; then
+    print -r -- "$match[1]$match[4]"
+  elif [[ "$url" =~ $scp ]]; then
+    print -r -- "ssh://$match[2]/$match[3]"
+  fi
+}
+
+repo_slug() {
+  local repo=$1 origin=$2 slug digest
+  if [[ -n "$origin" ]]; then
+    slug=$(print -r -- "$origin" | /usr/bin/sed -E 's#^[^@]+@[^:]+:##; s#^[a-z]+://[^/]+/##; s#\.git$##; s#[^A-Za-z0-9._-]+#-#g')
+  else
+    digest=$(print -rn -- "$repo" | /usr/bin/shasum -a 256 | /usr/bin/awk '{print substr($1,1,8)}')
+    slug="${repo:t}-$digest"
+  fi
+  if [[ -z "$slug" || "$slug" == . || "$slug" == .. || "$slug" == *[^A-Za-z0-9._-]* ]]; then
+    digest=$(print -rn -- "$repo" | /usr/bin/shasum -a 256 | /usr/bin/awk '{print substr($1,1,8)}')
+    slug="repo-$digest"
+  fi
+  print -r -- "$slug"
+}
+
+tart_has_vm() {
+  local name=$1 binary candidate
+  binary=$(tart_bin) || return $?
+  while IFS= read -r candidate; do
+    [[ "$candidate" == "$name" ]] && return 0
+  done < <("$binary" list --source local --quiet 2>/dev/null)
+  return 1
+}
+
+# Read the transport identity from one state snapshot per operation. Keep
+# options as an array, so a path is never split into additional SSH arguments.
+guest_ssh_args() {
+  local run_id=$1 file fields
+  local -A guest
+  file=$(require_state "$run_id") || return 2
+  fields=$("$MACLAB_JQ_BIN" -ser --arg user "$MACLAB_SSH_USER" --arg known "$MACLAB_KNOWN_HOSTS" '
+    select(length == 1) | .[0] |
+    {ip, user:(.ssh_user // $user), known:(.known_hosts // $known),
+     platform:(.platform // "macos"), shell:(.remote_shell // "powershell.exe"),
+     host:(.execution_host // "local"), owner:(.runner_owner // ""), backend:(.hypervisor // ""),
+     lease:((.runner_lease_at // 0) | tostring)}
+    | select(all(.[]; type == "string" and index("\u0000") == null))
+    | to_entries | map(.key, .value) | join("\u0000")
+  ' "$file") || { notice "BLOCKED: invalid guest connection record for $run_id"; return 2; }
+  guest=("${(@0)fields}")
+  validate_platform "$guest[platform]"
+  case "$guest[platform]:$guest[backend]" in
+    linux:kvm|windows:kvm) ;;
+    macos:tart|linux:tart|windows:fusion|macos:|linux:|windows:)
+      [[ "$guest[host]" == local ]] || { notice 'BLOCKED: inconsistent recorded execution host'; return 2; } ;;
+    *) notice 'BLOCKED: incompatible recorded guest platform and hypervisor'; return 2 ;;
+  esac
+  [[ "$guest[user]" =~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$' ]] \
+    || { notice "BLOCKED: unsafe SSH user in run state"; return 2; }
+  [[ -n "$guest[ip]" && -n "$guest[known]" ]] \
+    || { notice "BLOCKED: missing guest address or known_hosts"; return 2; }
+  typeset -g GUEST_SSH_DEST="$guest[user]@$guest[ip]" GUEST_WINDOWS_SHELL=""
+  if [[ "$guest[platform]" == windows ]]; then
+    case "$guest[shell]" in
+      powershell.exe|pwsh.exe) GUEST_WINDOWS_SHELL=$guest[shell] ;;
+      *) notice "BLOCKED: unsafe Windows remote shell in run state"; return 2 ;;
+    esac
+  fi
+  typeset -ga GUEST_SSH_OPTIONS=(
+    -i "$MACLAB_SSH_KEY"
+    -o IdentitiesOnly=yes
+    -o BatchMode=yes
+    -o ConnectTimeout=8
+    -o ServerAliveInterval=15
+    -o ServerAliveCountMax=2
+    -o StrictHostKeyChecking=accept-new
+    -o "UserKnownHostsFile=$guest[known]"
+  )
+  if [[ "$guest[backend]" == kvm ]]; then
+    [[ "$guest[host]" != local && "$guest[host]" =~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' ]] \
+      || { notice 'BLOCKED: invalid recorded runner host'; return 2; }
+    [[ "$guest[owner]" =~ '^[a-f0-9-]{36}$' ]] \
+      || { notice 'BLOCKED: invalid recorded runner owner'; return 2; }
+    runner_lease "$run_id" "$guest[lease]" "$guest[ip]" \
+      || { notice 'BLOCKED: the remote guest lease could not be renewed'; return 2; }
+    GUEST_SSH_OPTIONS+=(-o "ProxyCommand=/usr/bin/ssh -T -o BatchMode=yes $guest[host] .local/share/maclab/bin/maclab-tunnel $run_id $guest[owner] %h")
+  fi
+}
+
+# The login probe has a fixed command on each OS. No user arguments or
+# PowerShell wrapper are needed before the first Windows helper request.
+wait_for_guest_ssh() {
+  local run_id=$1 result=$2 probe=/usr/bin/true deadline
+  guest_ssh_args "$run_id" || return 2
+  [[ -z "$GUEST_WINDOWS_SHELL" ]] || probe='cmd.exe /d /c exit 0'
+  deadline=$(( SECONDS + MACLAB_SSH_TIMEOUT_SECONDS ))
+  while (( SECONDS < deadline )); do
+    "$MACLAB_SSH_BIN" "${GUEST_SSH_OPTIONS[@]}" "$GUEST_SSH_DEST" "$probe" \
+      >/dev/null 2>"$result/ssh-last-error.txt" && return 0
+    (( SECONDS < deadline )) || break
+    /bin/sleep $(( deadline - SECONDS > 2 ? 2 : 1 ))
+  done
+  return 1
+}
+
+run_ssh_user() {
+  local file ssh_user pattern='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+  file=$(require_state "$1")
+  ssh_user=$("$MACLAB_JQ_BIN" -r --arg fallback "$MACLAB_SSH_USER" '.ssh_user // $fallback' "$file")
+  [[ "$ssh_user" =~ $pattern ]] || fail "BLOCKED: unsafe SSH user in run state" 2
+  print -r -- "$ssh_user"
+}
+
+windows_powershell_encoded_argv() {
+  (( $# > 0 )) || fail "Windows remote execution requires a command" 64
+  local encoded_args script encoded_script
+  # The Base64 alphabet needs only single quotes in the PowerShell array.
+  # Encode the complete argv in one process, preserving empty arguments.
+  encoded_args=$("$MACLAB_JQ_BIN" -nr '$ARGS.positional | map(@base64 | @sh) | join(",")' --args -- "$@") \
+    || fail "BLOCKED: could not encode Windows command arguments" 2
+  script='$utf8 = [System.Text.UTF8Encoding]::new($false); '
+  script+='[Console]::OutputEncoding = $utf8; $OutputEncoding = $utf8; '
+  script+="\$encoded = @($encoded_args); "
+  script+='$argv = @($encoded | ForEach-Object { $utf8.GetString([Convert]::FromBase64String($_)) }); '
+  # Keep both splats as arrays even for a single argument. PowerShell
+  # unrolls the output of an if expression into a scalar.
+  script+='$exe = $argv[0]; $rest = @(); if ($argv.Count -gt 1) { $rest = @($argv[1..($argv.Count - 1)]) }; '
+  script+='$global:LASTEXITCODE = 0; '
+  script+='$isPowerShell = $exe -ieq "powershell.exe" -or $exe -ieq "pwsh.exe"; '
+  script+='$commandIndexes = @(); if ($isPowerShell) { for ($i = 0; $i -lt $rest.Count; $i++) { if ($rest[$i] -ieq "-Command") { $commandIndexes += $i } } }; '
+  script+='if ($isPowerShell -and $commandIndexes.Count -eq 1) { '
+  script+='  $commandIndex = $commandIndexes[0]; if ($commandIndex + 1 -ge $rest.Count) { exit 64 }; '
+  script+='  $allowed = @("-NoLogo", "-NoProfile", "-NonInteractive"); $invalid = @(); '
+  script+='  for ($i = 0; $i -lt $commandIndex; $i++) { if ($rest[$i] -notin $allowed) { $invalid += $rest[$i] } }; '
+  script+='  if ($invalid.Count -ne 0) { exit 64 }; '
+  script+='  $source = $rest[$commandIndex + 1]; '
+  script+='  $scriptArgs = @(); if ($commandIndex + 2 -lt $rest.Count) { $scriptArgs = @($rest[($commandIndex + 2)..($rest.Count - 1)]) }; '
+  script+='  & ([ScriptBlock]::Create($source)) @scriptArgs '
+  script+='} else { & $exe @rest }; $ok = $?; $code = $LASTEXITCODE; '
+  script+='if (-not $ok -and $code -eq 0) { exit 1 }; exit $code'
+  encoded_script=$(print -rn -- "$script" | /usr/bin/iconv -f UTF-8 -t UTF-16LE | /usr/bin/base64 | /usr/bin/tr -d '\r\n') \
+    || fail "BLOCKED: could not encode the Windows PowerShell command" 2
+  print -r -- "$encoded_script"
+}
+
+remote_exec() {
+  local run_id=$1
+  shift
+  run_guest_command "$run_id" "" "$@"
+}
+
+remote_exec_timed() {
+  [[ "$2" == <1-999> ]] || fail "invalid UI timeout: $2" 64
+  run_guest_command "$@"
+}
+
+run_guest_command() {
+  local run_id=$1 timeout=$2
+  shift 2
+  guest_ssh_args "$run_id" || return 2
+  local -a remote_command
+  if [[ -n "$GUEST_WINDOWS_SHELL" ]]; then
+    local encoded_command
+    encoded_command=$(windows_powershell_encoded_argv "$@") || return $?
+    remote_command=("$GUEST_WINDOWS_SHELL" -NoLogo -NoProfile -NonInteractive -EncodedCommand "$encoded_command")
+  else
+    local quoted="" arg
+    for arg in "$@"; do
+      quoted+="${(q)arg} "
+    done
+    remote_command=("$quoted")
+  fi
+  if [[ -z "$timeout" ]]; then
+    "$MACLAB_SSH_BIN" "${GUEST_SSH_OPTIONS[@]}" "$GUEST_SSH_DEST" "${remote_command[@]}"
+    return
+  fi
+  /usr/bin/perl -e '$timeout=shift; $pid=fork(); defined $pid or exit 127; if (!$pid) { exec @ARGV or exit 127 } $SIG{ALRM}=sub { kill "TERM", $pid; waitpid($pid, 0); exit 124 }; alarm $timeout; waitpid($pid, 0); alarm 0; exit($? == -1 ? 127 : $? >> 8)' \
+    "$timeout" "$MACLAB_SSH_BIN" "${GUEST_SSH_OPTIONS[@]}" "$GUEST_SSH_DEST" "${remote_command[@]}"
+}
+
+release_lock() {
+  local run_id=$1 platform=${2:-} lock owner="" legacy_lock legacy_owner=""
+  [[ -n "$platform" ]] || platform=$(run_platform "$run_id")
+  validate_platform "$platform"
+  lock="$MACLAB_STATE_DIR/active/$platform"
+  if [[ -f "$lock/owner" ]]; then
+    owner=$(<"$lock/owner")
+  fi
+  if [[ "$owner" == "run:$run_id" || "$owner" == "$run_id" ]]; then
+    /bin/rm -f "$lock/owner"
+    /bin/rmdir "$lock" 2>/dev/null || true
+  fi
+  if [[ "$platform" == macos ]]; then
+    legacy_lock="$MACLAB_STATE_DIR/active"
+    [[ -f "$legacy_lock/owner" ]] && legacy_owner=$(<"$legacy_lock/owner")
+    if [[ "$legacy_owner" == "$run_id" ]]; then
+      /bin/rm -f "$legacy_lock/owner"
+      /bin/rmdir "$legacy_lock" 2>/dev/null || true
+    fi
+  fi
+}
+
+acquire_lock() {
+  local run_id=$1 platform=${2:-} lock owner="unknown" owner_display legacy_owner=""
+  [[ -n "$platform" ]] || platform=$(run_platform "$run_id")
+  validate_platform "$platform"
+  mkdir -p "$MACLAB_STATE_DIR/active"
+  if [[ "$platform" == macos && -f "$MACLAB_STATE_DIR/active/owner" ]]; then
+    legacy_owner=$(<"$MACLAB_STATE_DIR/active/owner")
+    fail "BLOCKED: legacy Exuvia run ${legacy_owner:-unknown} owns the macos VM lock; clean it up before starting another macOS run" 2
+  fi
+  lock="$MACLAB_STATE_DIR/active/$platform"
+  if ! /bin/mkdir "$lock" 2>/dev/null; then
+    [[ -f "$lock/owner" ]] && owner=$(<"$lock/owner")
+    [[ "$owner" == "run:$run_id" || "$owner" == "$run_id" ]] \
+      && fail "BLOCKED: run $run_id already owns the $platform VM lock; use cleanup before retrying" 2
+    owner_display=${owner#run:}
+    fail "BLOCKED: ${owner_display:-unknown} already owns the $platform VM lock" 2
+  fi
+  print -r -- "run:$run_id" > "$lock/owner"
+}
+
+stop_and_delete_recorded_vm() {
+  local run_id=$1 keep=${2:-false} platform
+  # Reread the persisted route even when rolling back within the up command.
+  load_platform_adapter "" "$run_id"
+  platform=$MACLAB_SELECTED_PLATFORM
+  # Loss of optional evidence must never strand a VM or its platform lock.
+  if [[ "$MACLAB_SELECTED_RECORD_VIDEO" == true ]] && ! (video_stop "$run_id"); then
+    notice "BLOCKED: video recording could not be verified. Continuing VM cleanup."
+  fi
+  if ! platform_stop_and_delete "$run_id" "$keep"; then
+    state_set "$run_id" '.status = "cleanup_failed" | .finished_at = $finished' --arg finished "$(date -u +%FT%TZ)"
+    add_timeline_entry "$run_id" "VM cleanup blocked" "The harness could not safely clean up its recorded disposable VM." BLOCKED
+    fail "BLOCKED: failed to clean up the recorded $platform VM" 2
+  fi
+  if [[ "$keep" == true ]]; then
+    state_set "$run_id" '.status = "kept" | .finished_at = $finished' --arg finished "$(date -u +%FT%TZ)"
+    add_timeline_entry "$run_id" "VM retained" "The disposable VM was stopped and retained because keep-on-failure was explicitly requested." SKIPPED
+  else
+    state_set "$run_id" '.status = "deleted" | .finished_at = $finished' --arg finished "$(date -u +%FT%TZ)"
+    add_timeline_entry "$run_id" "VM deleted" "The disposable VM was stopped and deleted." PASS
+  fi
+  release_lock "$run_id" "$platform"
+}
+
+rollback_up() {
+  local run_id=$1 reason=$2 result
+  result=$(state_get "$run_id" result_dir)
+  print -r -- "$reason" >> "$result/blocked.txt"
+  state_set "$run_id" '.status = "blocked" | .blocked_reason = $reason' --arg reason "$reason"
+  add_timeline_entry "$run_id" "VM startup blocked" "$reason" BLOCKED
+  stop_and_delete_recorded_vm "$run_id" false
+  fail "BLOCKED: $reason" 2
+}
+
+cmd_help() {
+  print -r -- "Exuvia — disposable desktops for GUI testing"
+  print -r -- ""
+  print -r -- "Commands:"
+  print -r -- "  state-dir"
+  print -r -- "  doctor [--host-only] [--all | --run-id ID | --linux-x64]"
+  print -r -- "  new-run [--platform macos|linux|windows] [--linux-x64] [--record-video] [--repo PATH] [--run-id ID] [--lease-seconds 60..3600]"
+  print -r -- "  --record-video saves a silent guest display MP4. Credential entry discards it."
+  print -r -- "  start --run-id ID --artifact PATH [--app-name NAME]"
+  print -r -- "  observe --run-id ID --name STEP [--app APP] [--window-title TITLE] [--window-id ID]"
+  print -r -- "  finish --run-id ID --status STATUS --summary TEXT [--app NAME] [--bundle-id ID] [--request-file PATH] [--details-file PATH]"
+  print -r -- "  status --run-id ID"
+  print -r -- "  up --run-id ID"
+  print -r -- "  exec --run-id ID -- COMMAND [ARG ...]"
+  print -r -- "  ui --run-id ID [--timeout SECONDS] -- PEEKABOO_COMMAND [ARG ...]"
+  print -r -- "  push --run-id ID LOCAL_PATH REMOTE_PATH"
+  print -r -- "  pull --run-id ID REMOTE_PATH RESULT_RELATIVE_PATH"
+  print -r -- "  install --run-id ID --artifact PATH [--app-name NAME]"
+  print -r -- "  secret set|check [--repo PATH] --name NAME"
+  print -r -- "  secret type|clear --run-id ID --app APP --snapshot RELATIVE --element-id ID [--name NAME]"
+  print -r -- "  collect --run-id ID [--app NAME] [--bundle-id ID]"
+  print -r -- "  timeline add --run-id ID --title TEXT --description TEXT --status STATUS [--name STEP | --screenshot RELATIVE --accessibility RELATIVE]"
+  print -r -- "  down --run-id ID [--keep-on-failure]"
+  print -r -- "  report --run-id ID --status STATUS --summary TEXT [--request-file PATH] [--details-file PATH]"
+  print -r -- "  cleanup --run-id ID"
+  print -r -- "  template prepare|verify [--platform macos|linux|windows] [--linux-x64] [--replace]"
+  print -r -- "  template prepare --platform linux [--linux-x64] [--replace] --fresh-staging"
+  print -r -- "  --linux-x64 selects the local Ubuntu ARM64 template with Rosetta for amd64 DEBs and x86_64 AppImages."
+  print -r -- "  template verify --platform windows --refresh"
+}
+
+cmd_doctor() {
+  local host_only=false run_id="" platform=macos all=false linux_x64=false rc=0 lock
+  while (( $# )); do
+    case "$1" in
+      --host-only) host_only=true; shift ;;
+      --linux-x64) linux_x64=true; platform=linux; shift ;;
+      --all) all=true; shift ;;
+      --run-id) run_id=${2:-}; shift 2 ;;
+      *) fail "unknown doctor option: $1" 64 ;;
+    esac
+  done
+  if [[ "$linux_x64" == true && ( "$all" == true || -n "$run_id" ) ]]; then
+    fail "doctor --linux-x64 cannot be combined with --all or --run-id" 64
+  fi
+  if [[ "$all" == true ]]; then
+    [[ -z "$run_id" ]] || fail "doctor --all cannot be combined with --run-id" 64
+    for platform in macos linux windows; do
+      print -r -- "[$platform]"
+      lock="$MACLAB_STATE_DIR/active/$platform"
+      if [[ "$platform" == macos && -f "$MACLAB_STATE_DIR/active/owner" ]]; then
+        print -r -- "BUSY: legacy owner $(<"$MACLAB_STATE_DIR/active/owner")"
+      elif [[ -d "$lock" ]]; then
+        if [[ -f "$lock/owner" ]]; then print -r -- "BUSY: $(<"$lock/owner")"; else print -r -- "BUSY: owner unknown"; fi
+      fi
+      # Adapters define the same functions. Keep the probes independent.
+      (load_platform_adapter "$platform" && platform_doctor "" "$host_only") || rc=2
+    done
+    return "$rc"
+  fi
+  [[ -z "$run_id" ]] || platform=""
+  load_platform_adapter "$platform" "$run_id" "$linux_x64" || return 2
+  platform_doctor "$run_id" "$host_only"
+}
+
+typeset -g NEW_RUN_ROLLBACK_ACTIVE=false
+typeset -g NEW_RUN_ROLLBACK_RUN_ID=""
+typeset -g NEW_RUN_ROLLBACK_RUN_DIR=""
+typeset -g NEW_RUN_ROLLBACK_RESULT_DIR=""
+typeset -g NEW_RUN_ROLLBACK_RESULT_CREATED=false
+
+rollback_new_run_reservation() {
+  [[ "$NEW_RUN_ROLLBACK_ACTIVE" == true ]] || return 0
+  NEW_RUN_ROLLBACK_ACTIVE=false
+  local expected_run_dir="$MACLAB_STATE_DIR/runs/$NEW_RUN_ROLLBACK_RUN_ID"
+  if [[ "$NEW_RUN_ROLLBACK_RESULT_CREATED" == true \
+    && -n "$NEW_RUN_ROLLBACK_RESULT_DIR" \
+    && "$NEW_RUN_ROLLBACK_RESULT_DIR" == "${MACLAB_RESULTS_DIR:A}"/* \
+    && "${NEW_RUN_ROLLBACK_RESULT_DIR:t}" == "$NEW_RUN_ROLLBACK_RUN_ID" \
+    && ! -L "$NEW_RUN_ROLLBACK_RESULT_DIR" ]]; then
+    /bin/rm -rf -- "$NEW_RUN_ROLLBACK_RESULT_DIR"
+  fi
+  if [[ -n "$NEW_RUN_ROLLBACK_RUN_ID" \
+    && "$NEW_RUN_ROLLBACK_RUN_DIR" == "$expected_run_dir" \
+    && ! -L "$NEW_RUN_ROLLBACK_RUN_DIR" ]]; then
+    /bin/rm -rf -- "$NEW_RUN_ROLLBACK_RUN_DIR"
+  fi
+}
+
+cmd_new_run() {
+  local repo=$PWD run_id="" platform=macos target backend owner="" lease_seconds=900 linux_x64=false
+  local record_video=false
+  while (( $# )); do
+    case "$1" in
+      --platform) platform=${2:-}; shift 2 ;;
+      --lease-seconds) lease_seconds=${2:-}; shift 2 ;;
+      --linux-x64) linux_x64=true; shift ;;
+      --record-video) record_video=true; shift ;;
+      --repo) repo=$2; shift 2 ;;
+      --run-id) run_id=$2; shift 2 ;;
+      *) fail "unknown new-run option: $1" 64 ;;
+    esac
+  done
+  repo=${repo:A}
+  validate_platform "$platform"
+  target=$(runner_target "$platform") || return 2
+  backend=$("$MACLAB_JQ_BIN" -er '.hypervisor' <<< "$target") || return 2
+  if [[ "$linux_x64" == true ]]; then
+    [[ "$platform" == linux ]] || fail "--linux-x64 requires --platform linux" 64
+    [[ "$backend" == tart ]] || fail "BLOCKED: --linux-x64 requires the local Tart target" 2
+  fi
+  if [[ "$backend" == kvm ]]; then
+    [[ "$record_video" == false ]] || fail "BLOCKED: --record-video requires a local execution target" 2
+    owner=$(uuidgen) || fail "BLOCKED: could not assign a remote run owner" 2
+    owner=${owner:l}
+  fi
+  [[ "$lease_seconds" == <60-3600> ]] || fail "lease must be 60-3600 seconds" 64
+  if [[ "$backend" == fusion ]]; then
+    if [[ -n ${MACLAB_WINDOWS_TEMPLATE_VMX:-} ]]; then
+      [[ "$MACLAB_WINDOWS_TEMPLATE_VMX" == /* && "$MACLAB_WINDOWS_TEMPLATE_VMX" == *.vmx && ! -L "$MACLAB_WINDOWS_TEMPLATE_VMX" ]] \
+        || fail "BLOCKED: MACLAB_WINDOWS_TEMPLATE_VMX must be an absolute, non-symlink VMX path" 2
+    else
+      [[ "$MACLAB_WINDOWS_TEMPLATE_RELATIVE_VMX" != /* \
+        && "$MACLAB_WINDOWS_TEMPLATE_RELATIVE_VMX" != ../* \
+        && "$MACLAB_WINDOWS_TEMPLATE_RELATIVE_VMX" != *../* \
+        && "$MACLAB_WINDOWS_TEMPLATE_RELATIVE_VMX" == *.vmx ]] \
+        || fail "BLOCKED: pinned Windows template VMX path is unsafe" 2
+    fi
+  fi
+  [[ -d "$repo" ]] || fail "repository path does not exist: $repo" 64
+  [[ -n "$run_id" ]] || run_id="$(date -u +%Y%m%dT%H%M%SZ)-$$-$RANDOM"
+  validate_run_id "$run_id"
+  local file run_dir dir result_root slug_dir result_parent slug revision origin dirty started vm label secret_scope known_hosts template_name template_manifest template_vmx ssh_user remote_shell ui_driver vm_dir vmx_path fusion_snapshot
+  file=$(state_file "$run_id")
+  run_dir=${file:h}
+  if ! /bin/mkdir "$run_dir" 2>/dev/null; then
+    fail "run already exists: $run_id" 64
+  fi
+  NEW_RUN_ROLLBACK_ACTIVE=true
+  NEW_RUN_ROLLBACK_RUN_ID=$run_id
+  NEW_RUN_ROLLBACK_RUN_DIR=$run_dir
+  NEW_RUN_ROLLBACK_RESULT_DIR=""
+  NEW_RUN_ROLLBACK_RESULT_CREATED=false
+  trap 'rollback_new_run_reservation' EXIT
+  trap 'rollback_new_run_reservation; exit 130' INT
+  trap 'rollback_new_run_reservation; exit 143' TERM
+  origin=$(report_origin "$repo")
+  slug=$(repo_slug "$repo" "$origin")
+  revision=$(git -C "$repo" rev-parse --short=12 HEAD 2>/dev/null || print -r -- no-git)
+  # Capture the worktree once. Porcelain v1 with --branch always starts with
+  # a branch line, followed by one or more lines only for a dirty worktree.
+  local branch_line changed_file git_warnings
+  dirty=false
+  if git_warnings=$(git -C "$repo" status --porcelain=v1 --branch 2>&1 > "$run_dir/git-status.txt") &&
+    { IFS= read -r branch_line && IFS= read -r changed_file; } < "$run_dir/git-status.txt"; then
+    dirty=true
+    revision="$revision-dirty"
+  fi
+  [[ -z "$git_warnings" ]] || print -r -- "$git_warnings" >> "$run_dir/git-status.txt"
+  result_root=${MACLAB_RESULTS_DIR:A}
+  slug_dir="$result_root/$slug"
+  [[ ! -L "$slug_dir" ]] || fail "repository result path must not be a symlink" 64
+  /bin/mkdir "$slug_dir" 2>/dev/null || [[ -d "$slug_dir" && ! -L "$slug_dir" ]] \
+    || fail "failed to create repository result directory"
+  result_parent="$slug_dir/$revision"
+  [[ ! -L "$result_parent" ]] || fail "revision result path must not be a symlink" 64
+  /bin/mkdir "$result_parent" 2>/dev/null || [[ -d "$result_parent" && ! -L "$result_parent" ]] \
+    || fail "failed to create revision result directory"
+  dir="$result_parent/$run_id"
+  if ! /bin/mkdir "$dir" 2>/dev/null; then
+    fail "result directory already exists for run $run_id" 64
+  fi
+  NEW_RUN_ROLLBACK_RESULT_DIR=$dir
+  NEW_RUN_ROLLBACK_RESULT_CREATED=true
+  mkdir "$dir/evidence" "$dir/install" "$dir/logs" || fail "failed to create result tree for run $run_id"
+  chmod 700 "$dir" "$dir/evidence" "$dir/install" "$dir/logs" || fail "failed to secure result tree for run $run_id"
+  known_hosts="$dir/known_hosts"
+  : > "$known_hosts" || fail "failed to create run-owned known_hosts for $run_id"
+  chmod 600 "$known_hosts" || fail "failed to secure run-owned known_hosts for $run_id"
+  secret_scope=$(repo_secret_scope "$repo")
+  started=$(date -u +%FT%TZ)
+  case "$platform" in
+    macos)
+      template_name=$MACLAB_TEMPLATE_NAME
+      template_manifest="${MACLAB_STATE_DIR:A}/template-manifest.json"
+      ssh_user=$MACLAB_SSH_USER
+      remote_shell=posix
+      ui_driver=peekaboo
+      vm="maclab2-run-macos-$run_id"
+      label="com.maclab.run.macos.$run_id"
+      ;;
+    linux)
+      if [[ "$linux_x64" == true ]]; then
+        template_name=$MACLAB_LINUX_X64_TEMPLATE_NAME
+        template_manifest="${MACLAB_STATE_DIR:A}/template-manifest-linux-x64.json"
+      else
+        template_name=$MACLAB_LINUX_TEMPLATE_NAME
+        template_manifest="${MACLAB_STATE_DIR:A}/template-manifest-linux.json"
+      fi
+      ssh_user=$MACLAB_SSH_USER
+      remote_shell=posix
+      ui_driver=maclab-linux-ui
+      vm="maclab2-run-linux-$run_id"
+      label="com.maclab.run.linux.$run_id"
+      ;;
+    windows)
+      template_name=${MACLAB_WINDOWS_TEMPLATE_NAME:-maclab-windows-11-v1}
+      template_manifest="${MACLAB_STATE_DIR:A}/template-manifest-windows.json"
+      if [[ "$backend" == fusion ]]; then
+        if [[ -n ${MACLAB_WINDOWS_TEMPLATE_VMX:-} ]]; then
+          template_vmx=${MACLAB_WINDOWS_TEMPLATE_VMX:A}
+        else
+          template_vmx="${MACLAB_STATE_DIR:A}/$MACLAB_WINDOWS_TEMPLATE_RELATIVE_VMX"
+        fi
+      fi
+      ssh_user=$MACLAB_SSH_USER
+      remote_shell=powershell.exe
+      ui_driver=winapp
+      vm="maclab-run-windows-$run_id"
+      label=""
+      vm_dir="${MACLAB_STATE_DIR:A}/vms/windows/$run_id"
+      vmx_path="$vm_dir/$vm.vmx"
+      fusion_snapshot=${MACLAB_WINDOWS_FUSION_SNAPSHOT:-$MACLAB_WINDOWS_TEMPLATE_SNAPSHOT}
+      ;;
+  esac
+  "$MACLAB_JQ_BIN" -n \
+    --arg run_id "$run_id" --arg repo "$repo" --arg repo_slug "$slug" \
+    --arg revision "$revision" --arg origin "$origin" --arg result_dir "$dir" \
+    --arg started_at "$started" --arg vm_name "$vm" --arg launch_label "$label" \
+    --arg secret_scope "$secret_scope" --arg platform "$platform" \
+    --argjson target "$target" --arg owner "$owner" --argjson lease "$lease_seconds" \
+    --arg template_name "$template_name" --arg known_hosts "$known_hosts" \
+    --arg template_manifest "$template_manifest" --arg template_vmx "$template_vmx" --arg ssh_user "$ssh_user" --arg remote_shell "$remote_shell" \
+    --arg ui_driver "$ui_driver" --arg vm_dir "$vm_dir" --arg vmx_path "$vmx_path" --arg fusion_snapshot "$fusion_snapshot" \
+    --argjson dirty "$dirty" --argjson linux_x64 "$linux_x64" --argjson video "$record_video" \
+    '{
+      run_id:$run_id, identity_schema:2, repo:$repo, repo_slug:$repo_slug, revision:$revision,
+      origin:$origin, dirty:$dirty, result_dir:$result_dir, started_at:$started_at, platform:$platform,
+      hypervisor:$target.hypervisor, execution_host:$target.host, expected_architecture:$target.architecture,
+      runner_lease_seconds:$lease, template_name:$template_name, template_manifest:$template_manifest,
+      known_hosts:$known_hosts, ssh_user:$ssh_user, ssh_authentication:"public-key-only", remote_shell:$remote_shell,
+      ui_driver:$ui_driver, vm_name:$vm_name, launch_label:$launch_label, secret_scope:$secret_scope,
+      secret_bearing:false, secret_uses:[], status:"created"
+    } | if .platform == "linux" then .linux_x64 = $linux_x64 else . end
+    | if $video then .video = {status:"requested"} else . end
+    | if .hypervisor == "kvm" then
+      .runner_protocol = 1 | .runner_owner = $owner | .template_name = (.platform + "-x64-v1")
+      | .template_manifest = ("/var/lib/maclab/templates/" + .template_name + "/manifest.json")
+      | .vm_dir = ("/var/lib/maclab/vms/" + .run_id)
+    elif .hypervisor == "fusion" then
+      . + {vm_dir:$vm_dir,vmx_path:$vmx_path,fusion_snapshot:$fusion_snapshot,template_vmx:$template_vmx}
+    else . end' > "$file" || fail "failed to write run state for $run_id"
+  /bin/mv "$run_dir/git-status.txt" "$dir/git-status.txt" || fail "failed to record repository status"
+  git -C "$repo" rev-parse HEAD > "$dir/git-head.txt" 2>&1 || true
+  git -C "$repo" diff --stat > "$dir/git-diff-stat.txt" 2>&1 || true
+  add_timeline_entry "$run_id" "Run created" "Created an isolated functional test run and captured the repository state." PASS
+  NEW_RUN_ROLLBACK_ACTIVE=false
+  trap - EXIT INT TERM
+  print -r -- "RUN_ID=$run_id"
+  print -r -- "RESULT_DIR=$dir"
+}
+
+cmd_status() {
+  local run_id=""
+  [[ $# == 2 && ${1:-} == --run-id ]] && run_id=$2
+  [[ -n "$run_id" ]] || fail "usage: exuvia status --run-id ID" 64
+  "$MACLAB_JQ_BIN" . "$(require_state "$run_id")"
+}
+
+cmd_up() {
+  local run_id=""
+  [[ $# == 2 && ${1:-} == --run-id ]] && run_id=$2
+  [[ -n "$run_id" ]] || fail "usage: exuvia up --run-id ID" 64
+  load_run_adapter "$run_id"
+  [[ "$MACLAB_SELECTED_RECORD_VIDEO" != true ]] || video_preflight
+  platform_up "$run_id" || return $?
+  if [[ "$MACLAB_SELECTED_RECORD_VIDEO" == true ]] && ! (video_start "$run_id"); then
+    rollback_up "$run_id" "Could not start guest video recording"
+  fi
+  return 0
+}
+
+parse_run_and_separator() {
+  typeset -g PARSED_RUN_ID=""
+  while (( $# )); do
+    case "$1" in
+      --run-id) PARSED_RUN_ID=$2; shift 2 ;;
+      --) shift; break ;;
+      *) fail "expected --run-id ID -- COMMAND" 64 ;;
+    esac
+  done
+  [[ -n "$PARSED_RUN_ID" && $# -gt 0 ]] || fail "expected --run-id ID -- COMMAND" 64
+  typeset -ga PARSED_ARGS
+  PARSED_ARGS=("$@")
+}
+
+cmd_exec() {
+  parse_run_and_separator "$@"
+  load_run_adapter "$PARSED_RUN_ID"
+  if (( $+functions[platform_exec] )); then
+    platform_exec "$PARSED_RUN_ID" "${PARSED_ARGS[@]}"
+    return
+  fi
+  remote_exec "$PARSED_RUN_ID" "${PARSED_ARGS[@]}"
+}
+
+cmd_ui() {
+  local run_id="" timeout=$MACLAB_UI_TIMEOUT_SECONDS
+  while (( $# )); do
+    case "$1" in
+      --run-id) run_id=$2; shift 2 ;;
+      --timeout) timeout=$2; shift 2 ;;
+      --) shift; break ;;
+      *) fail "expected --run-id ID [--timeout SECONDS] -- PEEKABOO_COMMAND" 64 ;;
+    esac
+  done
+  [[ -n "$run_id" && $# -gt 0 ]] || fail "expected --run-id ID [--timeout SECONDS] -- PEEKABOO_COMMAND" 64
+  local ui_status launched=false secret_bearing result evidence_index
+  load_run_adapter "$run_id"
+  [[ "${1:-}" == app && "${2:-}" == launch ]] && launched=true
+  (platform_ui "$run_id" "$timeout" "$@")
+  ui_status=$?
+  if (( ui_status == 0 )); then
+    if [[ "$launched" == true ]]; then
+      state_set "$run_id" '.app_launched = true | .app_launched_at = $launched_at' \
+        --arg launched_at "$(date -u +%FT%TZ)"
+    fi
+    return 0
+  fi
+
+  if [[ "$launched" != true ]]; then
+    launched=$("$MACLAB_JQ_BIN" -r '.app_launched // false' "$(require_state "$run_id")")
+  fi
+  [[ "$launched" == true ]] || return $ui_status
+
+  secret_bearing=$("$MACLAB_JQ_BIN" -r '.secret_bearing // false' "$(require_state "$run_id")")
+  result=$(state_get "$run_id" result_dir)
+  if [[ "$secret_bearing" == true ]]; then
+    print -r -- "Post-launch screenshot and window inventory were suppressed because this run entered a Keychain credential." \
+      > "$result/evidence/post-launch-evidence-skipped.txt"
+    add_timeline_entry "$run_id" "Post-launch UI blocked" \
+      "The UI command failed after launch; visual and window-list evidence were suppressed because the run is secret-bearing." BLOCKED
+    return $ui_status
+  fi
+
+  evidence_index=$("$MACLAB_JQ_BIN" -r '(.ui_failure_evidence_count // 0) + 1' "$(require_state "$run_id")")
+  state_set "$run_id" '.ui_failure_evidence_count = $count' --argjson count "$evidence_index"
+  if (( $+functions[platform_capture_blocked_evidence] )); then
+    (platform_capture_blocked_evidence "$run_id" "$evidence_index") || true
+  fi
+  return $ui_status
+}
+
+cmd_push() {
+  local run_id=""
+  [[ ${1:-} == --run-id ]] || fail "usage: exuvia push --run-id ID LOCAL REMOTE" 64
+  run_id=$2
+  shift 2
+  (( $# == 2 )) || fail "usage: exuvia push --run-id ID LOCAL REMOTE" 64
+  local local_path=${1:A} remote_path=$2
+  [[ -e "$local_path" ]] || fail "local path does not exist: $local_path" 64
+  load_run_adapter "$run_id"
+  if [[ "$MACLAB_SELECTED_PLATFORM" == windows ]]; then
+    (( $+functions[platform_push] )) \
+      || fail "BLOCKED: Windows file transfer is not implemented by the platform adapter" 2
+    platform_push "$run_id" "$local_path" "$remote_path"
+    return
+  fi
+  guest_ssh_args "$run_id" || return 2
+  local -a recursive
+  recursive=()
+  [[ -d "$local_path" ]] && recursive=(-r)
+  "$MACLAB_SCP_BIN" "${GUEST_SSH_OPTIONS[@]}" "${recursive[@]}" -- "$local_path" "$GUEST_SSH_DEST:$remote_path"
+}
+
+cmd_pull() {
+  local run_id=""
+  [[ ${1:-} == --run-id ]] || fail "usage: exuvia pull --run-id ID REMOTE RESULT_RELATIVE" 64
+  run_id=$2
+  shift 2
+  (( $# == 2 )) || fail "usage: exuvia pull --run-id ID REMOTE RESULT_RELATIVE" 64
+  local remote_path=$1 relative=$2 result destination
+  [[ "$relative" != /* && "$relative" != *../* && "$relative" != ../* ]] || fail "result destination must stay inside the run directory" 64
+  load_run_adapter "$run_id"
+  result=$(state_get "$run_id" result_dir)
+  destination="$result/$relative"
+  mkdir -p "${destination:h}"
+  if [[ "$MACLAB_SELECTED_PLATFORM" == windows ]]; then
+    (( $+functions[platform_pull] )) \
+      || fail "BLOCKED: Windows file transfer is not implemented by the platform adapter" 2
+    platform_pull "$run_id" "$remote_path" "$destination" || return 2
+    print -r -- "$destination"
+    return
+  fi
+  guest_ssh_args "$run_id" || return 2
+  "$MACLAB_SCP_BIN" "${GUEST_SSH_OPTIONS[@]}" -r -- "$GUEST_SSH_DEST:$remote_path" "$destination" || return 2
+  print -r -- "$destination"
+}
+
+cmd_install() {
+  local run_id="" artifact="" app_name="" raw_artifact
+  while (( $# )); do
+    case "$1" in
+      --run-id) run_id=$2; shift 2 ;;
+      --artifact) artifact=$2; shift 2 ;;
+      --app-name) app_name=$2; shift 2 ;;
+      *) fail "unknown install option: $1" 64 ;;
+    esac
+  done
+  [[ -n "$run_id" && -n "$artifact" ]] || fail "usage: exuvia install --run-id ID --artifact PATH [--app-name NAME]" 64
+  raw_artifact=$artifact
+  load_run_adapter "$run_id"
+  if [[ "$MACLAB_SELECTED_PLATFORM" == linux && ( ! -f "$raw_artifact" || -L "$raw_artifact" ) ]]; then
+    fail "BLOCKED: Linux artifacts must be regular non-symlink files" 2
+  fi
+  artifact=${artifact:A}
+  [[ -e "$artifact" ]] || fail "artifact does not exist: $artifact" 64
+  platform_install "$run_id" "$artifact" "$app_name"
+}
+
+secret_repo_and_name() {
+  typeset -g SECRET_REPO=$PWD SECRET_NAME=""
+  while (( $# )); do
+    case "$1" in
+      --repo) SECRET_REPO=$2; shift 2 ;;
+      --name) SECRET_NAME=$2; shift 2 ;;
+      *) fail "unknown secret option: $1" 64 ;;
+    esac
+  done
+  SECRET_REPO=${SECRET_REPO:A}
+  [[ -d "$SECRET_REPO" ]] || fail "repository path does not exist: $SECRET_REPO" 64
+  validate_secret_name "$SECRET_NAME"
+}
+
+mark_secret_bearing() {
+  local run_id=$1 name=$2 used result platform
+  used=$(date -u +%FT%TZ)
+  state_set "$run_id" \
+    '.secret_bearing = true | .secret_uses = ((.secret_uses // []) + [{alias:$alias,used_at:$used}])' \
+    --arg alias "$name" --arg used "$used"
+  result=$(state_get "$run_id" result_dir)
+  platform=$(run_platform "$run_id")
+  if [[ "$platform" == linux ]]; then
+    /bin/rm -f "$result/logs/system-journal.txt" "$result/logs/user-journal.txt" \
+      "$result/logs/coredumps.txt" "$result/logs/xsession-errors.txt" "$result/logs/app-unit.log"
+    /bin/rm -rf "$result/crashes"
+  else
+    /bin/rm -f "$result/logs/app-unified.log" "$result/logs/recent-crashes.txt" "$result/crashes/diagnostic-reports.tar.gz"
+  fi
+}
+
+unsafe_secret_cleanup() {
+  local run_id=$1 reason=$2
+  state_set "$run_id" '.secret_cleanup = "unsafe" | .secret_failure = $reason' --arg reason "$reason"
+  add_timeline_entry "$run_id" "Credential safety blocked" "The verified secure field could not be cleared; no further visual evidence was captured." BLOCKED
+  stop_and_delete_recorded_vm "$run_id" false
+  fail "BLOCKED: $reason; the disposable VM was deleted without further capture" 2
+}
+
+cmd_secret_set() {
+  secret_repo_and_name "$@"
+  [[ -t 0 ]] || fail "BLOCKED: secret set requires an interactive terminal" 2
+  local service
+  service=$(repo_secret_service "$SECRET_REPO")
+  if ! "$MACLAB_SECURITY_BIN" add-generic-password -U -s "$service" -a "$SECRET_NAME" -T /usr/bin/security -w; then
+    fail "BLOCKED" 2
+  fi
+  print -r -- "PRESENT"
+}
+
+cmd_secret_check() {
+  secret_repo_and_name "$@"
+  if keychain_secret_stream "$SECRET_REPO" "$SECRET_NAME" >/dev/null; then
+    print -r -- "PRESENT"
+  else
+    print -r -- "BLOCKED"
+    return 2
+  fi
+}
+
+cmd_secret_run_action() {
+  local action=$1
+  shift
+  local run_id="" name="" app="" snapshot="" element_id=""
+  while (( $# )); do
+    case "$1" in
+      --run-id) run_id=$2; shift 2 ;;
+      --name) name=$2; shift 2 ;;
+      --app) app=$2; shift 2 ;;
+      --snapshot) snapshot=$2; shift 2 ;;
+      --element-id) element_id=$2; shift 2 ;;
+      *) fail "unknown secret $action option: $1" 64 ;;
+    esac
+  done
+  [[ -n "$run_id" && -n "$app" && -n "$snapshot" && -n "$element_id" ]] \
+    || fail "usage: exuvia secret $action --run-id ID $([[ "$action" == type ]] && print -r -- '--name NAME ')--app APP --snapshot RELATIVE --element-id ID" 64
+  [[ "$action" != type || -n "$name" ]] || fail "usage: exuvia secret type --run-id ID --name NAME --app APP --snapshot RELATIVE --element-id ID" 64
+  [[ "$action" != clear || -z "$name" ]] || fail "secret clear does not accept --name" 64
+  [[ "$app" != *$'\n'* && "$app" != *$'\r'* ]] || fail "app must be a single line" 64
+  [[ "$(state_get "$run_id" status)" == running ]] || fail "BLOCKED: run $run_id is not running" 2
+  validate_secret_snapshot "$run_id" "$snapshot" "$element_id" || return 2
+  load_run_adapter "$run_id"
+
+  if [[ "$action" == clear ]]; then
+    if ! platform_secret_clear "$run_id" "$app" "$element_id" >/dev/null 2>&1; then
+      unsafe_secret_cleanup "$run_id" "the verified secure field could not be cleared"
+    fi
+    state_set "$run_id" '.secret_field_cleared_at = $cleared | .secret_cleanup = "safe"' --arg cleared "$(date -u +%FT%TZ)"
+    add_timeline_entry "$run_id" "Secure field cleared" "Cleared the verified secure field without retrieving a Keychain value." PASS
+    print -r -- "PASS"
+    return
+  fi
+
+  validate_secret_name "$name"
+  # Stop and prove removal before looking up or streaming any credential.
+  if [[ "$MACLAB_SELECTED_RECORD_VIDEO" == true ]]; then
+    video_stop "$run_id" discard || fail "BLOCKED: could not prove video stopped and discarded before credential entry" 2
+  fi
+  local service keychain_status transport_status
+  local -a transfer_status
+  service="com.maclab.secret.$(state_get "$run_id" secret_scope)"
+  keychain_secret_stream_for_service "$service" "$name" \
+    | platform_secret_type "$run_id" "$app" "$element_id" >/dev/null 2>&1
+  transfer_status=("${pipestatus[@]}")
+  keychain_status=${transfer_status[1]:-1}
+  transport_status=${transfer_status[2]:-1}
+  if (( keychain_status != 0 || transport_status != 0 )); then
+    (( transport_status == 0 )) || mark_secret_bearing "$run_id" "$name"
+    if platform_secret_clear "$run_id" "$app" "$element_id" >/dev/null 2>&1; then
+      add_timeline_entry "$run_id" "Credential entry blocked" "Credential entry did not complete; the verified secure field was cleared before any further evidence capture." BLOCKED
+      fail "BLOCKED: Keychain retrieval or secret transport failed; the secure field was cleared" 2
+    fi
+    unsafe_secret_cleanup "$run_id" "credential entry failed and the secure field could not be cleared"
+  fi
+  mark_secret_bearing "$run_id" "$name"
+  add_timeline_entry "$run_id" "Credential entered" "Entered an explicitly authorized Keychain credential into a verified secure field; value omitted." PASS
+  print -r -- "PASS"
+}
+
+cmd_secret() {
+  local action=${1:-}
+  (( $# > 0 )) && shift
+  case "$action" in
+    set) cmd_secret_set "$@" ;;
+    check) cmd_secret_check "$@" ;;
+    type|clear) cmd_secret_run_action "$action" "$@" ;;
+    *) fail "usage: exuvia secret set|check|type|clear ..." 64 ;;
+  esac
+}
+
+cmd_collect() {
+  local run_id="" app="" bundle_id=""
+  while (( $# )); do
+    case "$1" in
+      --run-id) run_id=$2; shift 2 ;;
+      --app) app=$2; shift 2 ;;
+      --bundle-id) bundle_id=$2; shift 2 ;;
+      *) fail "unknown collect option: $1" 64 ;;
+    esac
+  done
+  [[ -n "$run_id" ]] || fail "usage: exuvia collect --run-id ID [--app NAME] [--bundle-id ID]" 64
+  # Resolve the evidence directory and omission policy together, before
+  # issuing any diagnostic request. Legacy runs can lack the boolean.
+  local file context
+  local -a fields
+  file=$(require_state "$run_id") || return 2
+  context=$("$MACLAB_JQ_BIN" -ser '
+    select(length == 1) | .[0] |
+    select((has("secret_bearing") | not) or (.secret_bearing | type == "boolean")) |
+    [(.platform // "macos"), .result_dir, ((.secret_bearing // false) | tostring)] |
+    select(all(.[]; type == "string" and length > 0 and index("\u0000") == null)) | join("\u0000")
+  ' "$file") || fail "BLOCKED: invalid collection state" 2
+  fields=("${(@0)context}")
+  load_platform_adapter "$fields[1]" "$run_id" || return 2
+  # This command owns all background reads, including in finish's subshell.
+  # Drain them on an early adapter exit before finish can start teardown.
+  setopt localoptions localtraps
+  # zsh skips EXIT for an unhandled signal.
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'wait' EXIT
+  platform_collect "$run_id" "$fields[2]" "$fields[3]" "$app" "$bundle_id" </dev/null
+}
+
+cmd_timeline() {
+  local action=${1:-}
+  [[ "$action" == add ]] || fail "usage: exuvia timeline add --run-id ID --title TEXT --description TEXT --status STATUS [--screenshot RELATIVE] [--accessibility RELATIVE]" 64
+  shift
+  local run_id="" title="" description="" outcome="" screenshot="" accessibility="" name=""
+  while (( $# )); do
+    case "$1" in
+      --run-id) run_id=$2; shift 2 ;;
+      --title) title=$2; shift 2 ;;
+      --description) description=$2; shift 2 ;;
+      --status) outcome=$2; shift 2 ;;
+      --screenshot) screenshot=$2; shift 2 ;;
+      --accessibility) accessibility=$2; shift 2 ;;
+      --name) name=$2; shift 2 ;;
+      *) fail "unknown timeline option: $1" 64 ;;
+    esac
+  done
+  [[ -n "$run_id" && -n "$title" && -n "$description" && -n "$outcome" ]] \
+    || fail "usage: exuvia timeline add --run-id ID --title TEXT --description TEXT --status STATUS [--screenshot RELATIVE] [--accessibility RELATIVE]" 64
+  if [[ -n "$name" ]]; then
+    [[ -z "$screenshot" && -z "$accessibility" ]] || fail "use either --name or explicit evidence paths" 64
+    checkpoint_name "$name"
+    screenshot="evidence/$name.png"
+    accessibility="evidence/$name.json"
+  fi
+  add_timeline_entry "$run_id" "$title" "$description" "$outcome" "$screenshot" "$accessibility"
+  print -r -- "$(state_get "$run_id" result_dir)/timeline.md"
+}
+
+cmd_down() {
+  local run_id="" keep=false
+  while (( $# )); do
+    case "$1" in
+      --run-id) run_id=$2; shift 2 ;;
+      --keep-on-failure) keep=true; shift ;;
+      *) fail "unknown down option: $1" 64 ;;
+    esac
+  done
+  [[ -n "$run_id" ]] || fail "usage: exuvia down --run-id ID [--keep-on-failure]" 64
+  stop_and_delete_recorded_vm "$run_id" "$keep"
+  print -r -- "CLEANUP=$([[ "$keep" == true ]] && print kept || print deleted)"
+}
+
+cmd_report() {
+  local run_id="" outcome="" summary="" request_file="" details_file=""
+  while (( $# )); do
+    case "$1" in
+      --run-id) run_id=$2; shift 2 ;;
+      --status) outcome=$2; shift 2 ;;
+      --summary) summary=$2; shift 2 ;;
+      --request-file) request_file=${2:A}; shift 2 ;;
+      --details-file) details_file=${2:A}; shift 2 ;;
+      *) fail "unknown report option: $1" 64 ;;
+    esac
+  done
+  [[ -n "$run_id" && -n "$outcome" && -n "$summary" ]] || fail "usage: exuvia report --run-id ID --status STATUS --summary TEXT [--request-file PATH] [--details-file PATH]" 64
+  case "$outcome" in
+    PASS|PASS_WITH_RETRY|FAIL|BLOCKED|SKIPPED) ;;
+    *) fail "invalid report status: $outcome" 64 ;;
+  esac
+  [[ -z "$request_file" || -f "$request_file" ]] || fail "request file does not exist: $request_file" 64
+  [[ -z "$details_file" || -f "$details_file" ]] || fail "details file does not exist: $details_file" 64
+
+  local file result checksum="" have_request=false temp video_failure=false video_valid=false
+  file=$(require_state "$run_id") || return 2
+  result=$("$MACLAB_JQ_BIN" -er '(has("video") | tostring) + ":" + .result_dir' "$file") || return 2
+  if [[ "$result" == true:* ]]; then
+    if python3 "$MACLAB_HOME/libexec/video.py" check "$file" >/dev/null; then
+      video_valid=true
+    elif [[ "$outcome" == PASS* ]]; then
+      notice "BLOCKED: requested guest video is missing or invalid"
+      outcome=BLOCKED
+      summary="Requested guest video is missing or invalid. $summary"
+      video_failure=true
+    fi
+  fi
+  result=${result#*:}
+  [[ -z "$request_file" || "$request_file" -ef "$result/executed-request.md" ]] \
+    || /bin/cp "$request_file" "$result/executed-request.md" || return 2
+  [[ ! -f "$result/executed-request.md" ]] || have_request=true
+  [[ ! -f "$result/install/artifact.sha256" ]] || checksum=$(/usr/bin/awk '{print $1}' "$result/install/artifact.sha256")
+  render_timeline "$run_id" "$result" || return 2
+
+  # Render from one snapshot. A failed render must not publish a partial report.
+  temp="$result/report.md.tmp.$$"
+  "$MACLAB_JQ_BIN" -er --arg id "$run_id" --arg outcome "$outcome" --arg summary "$summary" \
+    --arg user "$MACLAB_SSH_USER" --arg checksum "$checksum" --argjson have_request "$have_request" \
+    --argjson video_valid "$video_valid" \
+    --arg details_file "$details_file" --rawfile details "${details_file:-/dev/null}" \
+    -f "$MACLAB_HOME/libexec/report.jq" "$file" > "$temp" || {
+    /bin/rm -f "$temp"
+    fail "failed to render report"
+  }
+  /bin/mv "$temp" "$result/report.md" || return 2
+  state_set "$run_id" '.outcome = $outcome | .reported_at = $reported' --arg outcome "$outcome" --arg reported "$(date -u +%FT%TZ)"
+  print -r -- "$result/report.md"
+  [[ "$video_failure" == false ]] || return 2
+}
+
+cmd_cleanup() {
+  [[ $# == 2 && ${1:-} == --run-id && -n ${2:-} ]] || fail "usage: exuvia cleanup --run-id ID" 64
+  stop_and_delete_recorded_vm "$2" false
+  print -r -- "CLEANUP=deleted"
+}
+
+cmd_template() {
+  local action=${1:-}
+  [[ "$action" == prepare || "$action" == verify ]] || fail "usage: exuvia template prepare|verify [--platform macos|linux|windows] [--replace] [--refresh]" 64
+  shift
+  local platform=macos replace=false refresh=false linux_x64=false fresh_staging=false
+  while (( $# )); do
+    case "$1" in
+      --platform) platform=${2:-}; shift 2 ;;
+      --replace) replace=true; shift ;;
+      --fresh-staging) fresh_staging=true; shift ;;
+      --linux-x64) linux_x64=true; shift ;;
+      --refresh) refresh=true; shift ;;
+      *) fail "unknown template option: $1" 64 ;;
+    esac
+  done
+  validate_platform "$platform"
+  # --refresh re-proves an existing verified image and rewrites its manifest
+  # without replacing anything. Only Windows records a manifest that can drift
+  # from an unchanged image, so only Windows implements it.
+  if [[ "$refresh" == true ]]; then
+    [[ "$replace" != true ]] || fail "BLOCKED: --replace and --refresh are mutually exclusive" 64
+    [[ "$action" == verify ]] || fail "BLOCKED: --refresh applies only to template verify" 64
+    [[ "$platform" == windows ]] || fail "BLOCKED: --refresh is supported only on windows" 64
+  fi
+  [[ "$linux_x64" == false || "$platform" == linux ]] || fail "--linux-x64 requires --platform linux" 64
+  [[ "$fresh_staging" == false || "$platform:$action" == linux:prepare ]] \
+    || fail "--fresh-staging requires template prepare --platform linux" 64
+  load_platform_adapter "$platform" "" "$linux_x64" || return 2
+  if [[ "$platform:$action" == linux:prepare ]]; then
+    platform_template_prepare "$replace" "$fresh_staging"
+  elif [[ "$action" == prepare ]]; then
+    platform_template_prepare "$replace"
+  else
+    platform_template_verify "$replace" "$refresh"
+  fi
+}
+
+main() {
+  local command=${1:-help}
+  (( $# > 0 )) && shift
+  case "$command" in
+    help|-h|--help) cmd_help "$@" ;;
+    doctor) cmd_doctor "$@" ;;
+    new-run) cmd_new_run "$@" ;;
+    start) cmd_start "$@" ;;
+    observe) cmd_observe "$@" ;;
+    finish) cmd_finish "$@" ;;
+    status) cmd_status "$@" ;;
+    up) cmd_up "$@" ;;
+    exec) cmd_exec "$@" ;;
+    ui) cmd_ui "$@" ;;
+    push) cmd_push "$@" ;;
+    pull) cmd_pull "$@" ;;
+    install) cmd_install "$@" ;;
+    secret) cmd_secret "$@" ;;
+    collect) cmd_collect "$@" ;;
+    timeline) cmd_timeline "$@" ;;
+    down) cmd_down "$@" ;;
+    report) cmd_report "$@" ;;
+    cleanup) cmd_cleanup "$@" ;;
+    template) cmd_template "$@" ;;
+    *) fail "unknown exuvia command: $command" 64 ;;
+  esac
+}
+
+main "$@"

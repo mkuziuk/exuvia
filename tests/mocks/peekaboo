@@ -1,0 +1,20 @@
+#!/bin/zsh
+set -euo pipefail
+
+root=${MOCK_MACLAB_ROOT:?}
+count_file="$root/peekaboo-count"
+count=0
+[[ ! -f "$count_file" ]] || count=$(<"$count_file")
+count=$(( count + 1 ))
+print -r -- "$count" > "$count_file"
+printf '%s\0' "$@" > "$root/peekaboo-$count.args"
+
+# Let a test make one kind of call fail, so the secret helper's focus and erase
+# paths can be exercised separately. Peekaboo itself fails per-subcommand like
+# this — an erase against an empty field is the case that matters.
+for arg in "$@"; do
+  [[ "$arg" == --clear && -n "${MOCK_PEEKABOO_FAIL_CLEAR:-}" ]] && exit 3
+  [[ "$arg" == click && -n "${MOCK_PEEKABOO_FAIL_CLICK:-}" ]] && exit 4
+done
+
+print -r -- '{"success":true}'

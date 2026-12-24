@@ -1,0 +1,32 @@
+#!/bin/zsh
+set -euo pipefail
+
+root=${MOCK_MACLAB_ROOT:?}
+vms="$root/vms"
+touch "$vms"
+
+case "${1:-}" in
+  --version)
+    print -r -- 2.34.0
+    ;;
+  list)
+    /bin/cat "$vms"
+    ;;
+  clone)
+    print -r -- "$3" >> "$vms"
+    ;;
+  set|stop|run)
+    ;;
+  ip)
+    [[ ${MOCK_TART_FAIL_IP:-0} != 1 ]] || exit 1
+    print -r -- 192.0.2.10
+    ;;
+  delete)
+    /usr/bin/awk -v target="$2" '$0 != target' "$vms" > "$vms.tmp"
+    /bin/mv "$vms.tmp" "$vms"
+    ;;
+  *)
+    print -u2 -r -- "unexpected mock Tart command: $*"
+    exit 64
+    ;;
+esac

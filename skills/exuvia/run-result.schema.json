@@ -1,0 +1,159 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "status",
+    "platform",
+    "run_id",
+    "summary",
+    "report_path",
+    "timeline_path",
+    "artifact",
+    "fidelity",
+    "secret",
+    "checks"
+  ],
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": [
+        "PASS",
+        "PASS_WITH_RETRY",
+        "FAIL",
+        "BLOCKED",
+        "SKIPPED"
+      ],
+      "description": "Overall run outcome. FAIL means the application misbehaved. BLOCKED means the harness or environment prevented a verdict."
+    },
+    "platform": {
+      "type": "string",
+      "enum": [
+        "macos",
+        "linux",
+        "windows",
+        ""
+      ],
+      "description": "The platform persisted in the run's state.json, or an empty string if no run was created."
+    },
+    "run_id": {
+      "type": "string",
+      "description": "The Exuvia run ID, or an empty string if no run was created."
+    },
+    "summary": {
+      "type": "string",
+      "description": "Two or three sentences describing what was observed."
+    },
+    "report_path": {
+      "type": "string",
+      "description": "Absolute path to report.md, or an empty string if none was generated."
+    },
+    "timeline_path": {
+      "type": "string",
+      "description": "Absolute path to timeline.md, or an empty string if none was generated."
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256",
+        "provenance",
+        "architecture"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "provenance": {
+          "type": "string",
+          "description": "How the artifact was obtained: supplied path, GitHub release tag, or the exact build command that was run."
+        },
+        "architecture": {
+          "type": "string",
+          "description": "Validated artifact architecture: amd64, x86_64, x64, arm64, aarch64, all, universal, or empty if not recorded."
+        }
+      }
+    },
+    "fidelity": {
+      "type": "string",
+      "description": "State the recorded guest architecture, backend, artifact architecture and applicable limits. Linux uses X11. When x64_emulated_smoke is true, identify x64 app emulation on ARM64 via Rosetta on Linux or Windows on ARM. Never claim native x64 coverage for emulated apps."
+    },
+    "secret": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "used",
+        "alias",
+        "evidence_suppressed"
+      ],
+      "description": "Keychain-backed authentication facts for this run. Never include a credential value in any field.",
+      "properties": {
+        "used": {
+          "type": "boolean",
+          "description": "True if bin/exuvia secret type was invoked during this run."
+        },
+        "alias": {
+          "type": "string",
+          "description": "The Keychain alias used, or an empty string. The alias name only, never its value."
+        },
+        "evidence_suppressed": {
+          "type": "boolean",
+          "description": "True when collect omitted the platform's sensitive evidence class because the run was secret-bearing: unified logs and diagnostic-report archives on macOS; journald, coredumps, .xsession-errors and app unit logs on Linux; event logs, WER, PowerShell operational logs and process command lines on Windows."
+        }
+      }
+    },
+    "checks": {
+      "type": "array",
+      "description": "One entry per requested behavior, in protocol order.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "status",
+          "expectation",
+          "observed",
+          "inferred",
+          "evidence"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "PASS",
+              "PASS_WITH_RETRY",
+              "FAIL",
+              "BLOCKED",
+              "SKIPPED"
+            ]
+          },
+          "expectation": {
+            "type": "string",
+            "description": "What the protocol required."
+          },
+          "observed": {
+            "type": "string",
+            "description": "What was actually seen in the VM."
+          },
+          "inferred": {
+            "type": "boolean",
+            "description": "True when the expectation was not explicit in the protocol and was conservatively inferred."
+          },
+          "evidence": {
+            "type": "array",
+            "description": "Run-relative paths to screenshots, accessibility dumps, logs or a saved evidence/recording.mp4 supporting this verdict. Never list an omitted video.",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  }
+}

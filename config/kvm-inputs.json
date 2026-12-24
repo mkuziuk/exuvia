@@ -1,0 +1,22 @@
+{
+  "ubuntu": {
+    "url": "https://cloud-images.ubuntu.com/releases/noble/release-20260826/ubuntu-24.04-server-cloudimg-amd64.img",
+    "sha256": "d0fe84bb5f80853425fa6be28e2c106f30104c3cfe8611933f2e65c9b63f0e30",
+    "filename": "ubuntu-amd64.img"
+  },
+  "windows": {
+    "url": "https://software-static.download.prss.microsoft.com/dbazure/888969d5-f34g-4e03-ac9d-1f9786c66749/26100.1742.240906-0331.ge_release_svc_refresh_CLIENT_LTSC_EVAL_x64FRE_en-us.iso",
+    "sha256": "67cec5865eaa037a72ddc633a717a10a2bed50778862267223ddb9c60ef5da68",
+    "filename": "windows-x64.iso"
+  },
+  "winapp": {
+    "url": "https://github.com/microsoft/winappCli/releases/download/v0.5.0/winappcli-x64.zip",
+    "sha256": "88735ce6c2582ac5fac6200194bf62467fdd72b44b2d230f3a4ed059fa79ee7d",
+    "filename": "winappcli-x64.zip"
+  },
+  "sevenzip": {
+    "url": "https://github.com/ip7z/7zip/releases/download/26.03/7z2603-linux-x64.tar.xz",
+    "sha256": "dc99eff5008f1ab79bd7084c68513701547a808a89502bf4133683535ab3c695",
+    "filename": "7zip-linux-x64.tar.xz"
+  }
+}

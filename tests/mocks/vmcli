@@ -1,0 +1,146 @@
+#!/bin/zsh
+set -euo pipefail
+
+root=${MOCK_MACLAB_ROOT:?}
+vm_root=${MOCK_WINDOWS_VM_ROOT:?}
+command_log="$root/vmcli-commands"
+running="$root/vmrun-running"
+powered="$root/vmcli-powered"
+touch "$command_log" "$running" "$powered"
+
+if [[ ${1:-} == -v || ${1:-} == --version ]]; then
+  print -r -- "$*" >> "$root/vmcli-discovery-commands"
+  print -r -- "vmcli version ${MACLAB_FUSION_VERSION:-26H1}"
+  exit 0
+fi
+
+# Module help is the capability probe: `vmcli <module> --help` is how the
+# harness proves Fusion still exposes the modules it depends on.
+if [[ ${2:-} == --help ]]; then
+  print -r -- "$*" >> "$root/vmcli-discovery-commands"
+  case "${1:-}" in
+    Power|Snapshot|Disk|MKS) exit 0 ;;
+    *) exit 64 ;;
+  esac
+fi
+
+# The golden VM is unencrypted, so no vmcli call carries a Fusion password any
+# more. Assert the absence rather than assume it: a credential reappearing on
+# stdin, in argv, or in the environment would be a regression this mock is the
+# only thing positioned to catch.
+if IFS= read -r -t 0 2>/dev/null; then
+  print -u2 -r -- 'mock vmcli received unexpected stdin; the unencrypted template needs no Fusion password'
+  exit 65
+fi
+for argument in "$@"; do
+  [[ "$argument" != *available-secret* ]] || {
+    print -u2 -r -- 'mock vmcli received a secret in argv'
+    exit 65
+  }
+done
+for environment_entry in ${(f)"$(/usr/bin/env)"}; do
+  [[ "${environment_entry#*=}" != available-secret ]] || {
+    print -u2 -r -- 'mock vmcli received a secret in the environment'
+    exit 65
+  }
+done
+print -r -- "$*" >> "$command_log"
+
+(( $# >= 3 )) || exit 64
+vmx=$1
+module=$2
+command=$3
+case "$module:$command" in
+  Snapshot:query)
+    [[ ${MOCK_VMCLI_FAIL_SNAPSHOTS:-0} != 1 ]] || exit 1
+    [[ ${4:-} == --format && ${5:-} == json ]] || exit 64
+    /usr/bin/jq -cn \
+      --arg name "${MOCK_WINDOWS_SNAPSHOT:-maclab-clean}" \
+      --argjson uid "${MOCK_VMCLI_SNAPSHOT_UID:-42}" \
+      '{currentUID:$uid,helperUID:0,snapshots:[{uid:$uid,parentUID:0,displayName:$name}]}'
+    ;;
+  Snapshot:Clone)
+    (( $# == 6 )) || exit 64
+    uid=$4
+    target=$5
+    name=$6
+    [[ "$uid" == "${MOCK_VMCLI_SNAPSHOT_UID:-42}" ]] || exit 64
+    [[ "$target" == "$vm_root"/*/*.vmx ]] || exit 64
+    [[ "$name" == "${target:t:r}" ]] || exit 64
+    [[ -d "${target:h}" && ! -L "${target:h}" ]] || exit 64
+    if [[ ${MOCK_WINDOWS_FAIL_IP:-0} == 1 ]]; then
+      print -r -- '.encoding = "UTF-8"' > "$target"
+    elif [[ ${MOCK_WINDOWS_TEMPLATE_IDENTITY_REUSED:-0} == 1 ]]; then
+      print -r -- 'ethernet0.present = "TRUE"' > "$target"
+      print -r -- 'ethernet0.connectionType = "nat"' >> "$target"
+      print -r -- 'ethernet0.addressType = "generated"' >> "$target"
+      print -r -- 'ethernet0.generatedAddress = "00:50:56:aa:bb:01"' >> "$target"
+      print -r -- 'uuid.bios = "11 11 11 11 11 11 11 11-11 11 11 11 11 11 11 11"' >> "$target"
+    else
+      print -r -- 'ethernet0.present = "TRUE"' > "$target"
+      print -r -- 'ethernet0.connectionType = "nat"' >> "$target"
+      print -r -- 'ethernet0.addressType = "generated"' >> "$target"
+      print -r -- 'ethernet0.generatedAddress = "00:50:56:aa:bb:cc"' >> "$target"
+      print -r -- 'uuid.bios = "22 22 22 22 22 22 22 22-22 22 22 22 22 22 22 22"' >> "$target"
+    fi
+    [[ ${MOCK_VMCLI_FAIL_CLONE:-0} != 1 ]] || exit 1
+    ;;
+  MKS:captureScreenshot)
+    [[ $4 == */evidence/windows-console.png ]] || exit 64
+    print -r -- 'pre-install diagnostic' > "$4"
+    ;;
+  Power:Start)
+    # --soft is required, not optional: it is what registers the VM with the
+    # Fusion service. Without it `Power query` and `vmrun list` cannot see the
+    # running guest, so the power and inventory proofs silently pass on a VM
+    # that never stopped. Rejecting the plain form here keeps a regression from
+    # reaching hardware.
+    (( $# == 4 )) || exit 64
+    [[ $4 == --soft ]] || exit 64
+    [[ ${MOCK_VMCLI_FAIL_START:-0} != 1 ]] || exit 1
+    /usr/bin/grep -Fxq "$vmx" "$powered" || print -r -- "$vmx" >> "$powered"
+    lease_started=$(/bin/date -u '+%Y/%m/%d %H:%M:%S')
+    print -r -- 'lease 192.0.2.20 { starts 1 2020/01/01 00:00:00; ends 1 2020/01/01 01:00:00; hardware ethernet 00:50:56:aa:bb:cc; binding state active; }' \
+      > "${MACLAB_VMWARE_NAT_LEASES:?}"
+    print -r -- 'lease 192.0.2.19 { starts 1 2020/01/01 00:00:00; ends never; hardware ethernet 00:50:56:aa:bb:01; binding state active; }' \
+      >> "$MACLAB_VMWARE_NAT_LEASES"
+    if [[ ${MOCK_WINDOWS_INACTIVE_LEASE:-0} == 1 ]]; then
+      print -r -- "lease 192.0.2.20 { starts 1 $lease_started; ends never; hardware ethernet 00:50:56:aa:bb:cc; binding state backup; next binding state free; }" \
+        >> "$MACLAB_VMWARE_NAT_LEASES"
+    else
+      print -r -- "lease 192.0.2.20 { starts 1 $lease_started; ends never; hardware ethernet 00:50:56:aa:bb:cc; }" \
+        >> "$MACLAB_VMWARE_NAT_LEASES"
+    fi
+    if [[ ${MOCK_WINDOWS_AMBIGUOUS_IP:-0} == 1 ]]; then
+      print -r -- "lease 192.0.2.21 { starts 1 $lease_started; ends never; hardware ethernet 00:50:56:aa:bb:cc; binding state active; }" \
+        >> "$MACLAB_VMWARE_NAT_LEASES"
+    fi
+    ;;
+  Power:query)
+    (( $# == 3 )) || exit 64
+    [[ ${MOCK_VMCLI_FAIL_POWER_QUERY:-0} != 1 ]] || exit 1
+    if [[ ${MOCK_VMCLI_AMBIGUOUS_POWER_QUERY:-0} == 1 ]]; then
+      print -r -- 'PowerState: on'
+      print -r -- 'PowerState: off'
+    elif /usr/bin/grep -Fxq "$vmx" "$powered"; then
+      print -r -- 'PowerState: on'
+    else
+      print -r -- 'PowerState: off'
+    fi
+    ;;
+  Power:Stop)
+    (( $# == 5 )) || exit 64
+    [[ "$4" == --opType && ("$5" == requireSoft || "$5" == hard) ]] || exit 64
+    [[ ${MOCK_VMCLI_FAIL_STOP:-0} != 1 ]] || exit 1
+    [[ "$5" != requireSoft || ${MOCK_VMCLI_FAIL_SOFT_STOP:-0} != 1 ]] || exit 1
+    if [[ ${MOCK_VMCLI_STOP_GHOST:-0} != 1 ]]; then
+      /usr/bin/awk -v target="$vmx" '$0 != target' "$powered" > "$powered.tmp.$$"
+      /bin/mv "$powered.tmp.$$" "$powered"
+    fi
+    : > "$root/vmcli-power-off-completed"
+    ;;
+  *)
+    print -u2 -r -- "unexpected mock vmcli command: $*"
+    exit 64
+    ;;
+esac

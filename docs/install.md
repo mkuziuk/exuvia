@@ -1,0 +1,175 @@
+# Install Exuvia on an Apple Silicon Mac
+
+Start with **one guest**. The walkthrough uses an Ubuntu desktop running an x64 editor under Rosetta. It provides its own test app. If you already have an app to test, you can [choose a different guest](#other-guests) and skip the editor example.
+
+**Review the [security guide](../SECURITY.md) first.** The app runs inside the guest. The Codex executor runs in the app checkout with `danger-full-access` on your Mac. Use a trusted checkout, protocol and artifact.
+
+## 1. Check the Mac
+
+Use a logged-in macOS desktop session with an internet connection. Allow space for the downloads, a reusable VM image and a disposable clone. Each standard guest is configured with 8 GiB of RAM. Use your normal user account.
+
+Install Git and Python 3.9 or newer, then [install the Codex CLI and sign in](https://developers.openai.com/codex/cli/). Run these checks in Terminal with zsh.
+
+```zsh
+uname -sm
+git --version
+python3 --version
+/usr/bin/jq --version
+codex --version
+codex exec --help | grep -E -- '--effort|--output-schema'
+```
+
+Expect `Darwin arm64`, a working system `/usr/bin/jq` and both Codex options. The harness requires Codex 0.145.0 or later. Use a current CLI if an option is missing. The launcher defaults to `gpt-6-astra` with low reasoning. Pass `--model` with an available model if your account uses a different one.
+
+For the editor walkthrough, check that [Apple's Linux translation runtime](template-setup.md#linux-x64-apps-on-apple-silicon) is available. If your Mac requires a separate Rosetta installation, complete it first. Have `zstd` on your PATH if the system tar needs it to read the DEB. Video is optional and requires `ffmpeg` with `libx264` and `ffprobe`.
+
+## 2. Clone and check the skill
+
+Use a stable location where you can keep the checkout and its VM state. Run the remaining commands from the repository root.
+
+```zsh
+git clone https://github.com/mkuziuk/exuvia.git
+cd exuvia
+test .agents/skills/exuvia/SKILL.md -ef skills/exuvia/SKILL.md
+python3 skills/exuvia/scripts/run.py --help
+```
+
+The help should list `--linux-x64` and `--record-video`. Open Codex in this checkout and look for `$exuvia`. The repository's `.agents/skills/exuvia` link points to the [tracked skill](../skills/exuvia/SKILL.md). [Codex follows skill directory symlinks](https://developers.openai.com/codex/skills/). No user-wide installation is required.
+
+If the repo entry is missing, verify that Git preserved the link, then restart Codex in this directory. The Python launcher also works directly.
+
+### Use the skill in other projects
+
+To make `$exuvia` available from any app checkout, link this trusted checkout once. Skip this step if you only work from the Exuvia directory. The following commands refuse to overwrite an existing skill.
+
+```zsh
+mkdir -p "$HOME/.agents/skills"
+skill="$HOME/.agents/skills/exuvia"
+if [[ ! -e "$skill" && ! -L "$skill" ]]; then
+  ln -s "$PWD/skills/exuvia" "$skill"
+fi
+test "$skill/SKILL.md" -ef skills/exuvia/SKILL.md
+```
+
+Restart Codex to refresh skill discovery. A symlink keeps the launcher, runbook and schema together across updates. If two entries appear, choose the one pointing to the configured checkout.
+
+## 3. Prepare Ubuntu for x64 apps
+
+Read the [runbook](runner.md) before operating any guest. Run each step only after the previous one succeeds. Use one configured checkout for setup, testing and cleanup. Separate checkouts have independent locks by default.
+
+```zsh
+bin/bootstrap-host --platform linux
+bin/exuvia template prepare --platform linux --linux-x64
+bin/exuvia template verify --platform linux --linux-x64
+bin/exuvia doctor --linux-x64
+```
+
+Bootstrap downloads and verifies Tart in `.tools/` and creates a dedicated SSH key under `~/.config/maclab/` if needed. Preparation also runs bootstrap, so the first command is useful for diagnosing host setup separately. The initial image and package downloads can take several minutes.
+
+Verification boots Ubuntu, runs the translated editor and checks keyboard input and screen capture. Look for `PASS: Linux host prerequisites` from the final command. Verification leaves the test package under `template-linux-x64/` in the state directory. The [editor protocol](../tests/exuvia/linux-x64.md) pins its checksum. The guest kernel remains ARM64.
+
+## 4. Preview and run the first test
+
+In the same zsh session, preview the request. This checks paths and prints JSON without starting Codex or a VM.
+
+```zsh
+state_dir=$(bin/exuvia state-dir) &&
+editor_check=(
+  python3 skills/exuvia/scripts/run.py --repo "$PWD"
+  --platform linux --linux-x64
+  --artifact "$state_dir/template-linux-x64/fixture-amd64.deb"
+  --protocol tests/exuvia/linux-x64.md
+)
+"${editor_check[@]}" --dry-run
+```
+
+Check that `harness` points to this checkout, `state_dir` matches the output of `bin/exuvia state-dir` and `linux_x64` is true. The live command starts a separate Codex executor with full host access. To record silent guest video, append `--record-video` to the launcher inside the array before previewing.
+
+```zsh
+out=$("${editor_check[@]}" | /usr/bin/jq -er .output_dir) &&
+  printf 'Executor output: %s\n' "$out" &&
+  python3 skills/exuvia/scripts/status.py "$out" --wait-seconds 30
+```
+
+Repeat **only the `python3 …/status.py` line** while the executor is starting or running. A completed executor can report a failed test. For a successful check, verify the following in the status JSON.
+
+- `result.status` is `PASS` or `PASS_WITH_RETRY` and `run.status` is `deleted`.
+- Open `result.timeline_path`. The document should start empty, show `exuvia x64 input`, then be empty again.
+- Open `result.report_path`. Check the ARM64 guest and amd64 application details and, if requested, play the recording.
+
+## Other guests
+
+Read the [runbook](runner.md), then create and verify one template at a time. Preparation runs the matching host bootstrap. Skip any guest you do not need.
+
+### Native Ubuntu ARM64
+
+```zsh
+bin/exuvia template prepare --platform linux
+bin/exuvia template verify --platform linux
+```
+
+Use an arm64 or architecture-independent DEB or an AArch64 AppImage. Both [Ubuntu templates](template-setup.md#linux) share a single Linux lock.
+
+### macOS
+
+```zsh
+bin/exuvia template prepare --platform macos
+```
+
+Follow the [Peekaboo permission steps](template-setup.md#macos-tahoe) **inside the guest**. Once those are complete, run the verification.
+
+```zsh
+bin/exuvia template verify --platform macos
+bin/exuvia doctor
+```
+
+### Windows 11 ARM
+
+Install VMware Fusion 26.0.0 or newer in `/Applications` and keep it open. Setup downloads the pinned Windows evaluation ISO and WinApp archive. Allow space for the rebuilt ISO and full clones. Review [Windows preparation](template-setup.md#windows-11-arm) before starting.
+
+With [macOS Accessibility access](https://support.apple.com/guide/mac-help/allow-accessibility-apps-to-access-your-mac-mh43185/mac) for the app running Exuvia, the harness can close the stopped VM's console window automatically. This permission is optional. If the window stays open, check the run's cleanup status before closing it manually. Leave Fusion running.
+
+```zsh
+bin/exuvia template prepare --platform windows
+bin/exuvia template verify --platform windows
+```
+
+Windows translates supported x64 applications automatically. Supply the executable basename with `--app-name` for a known portable EXE. Installer EXEs are unsupported.
+
+## Test another repository
+
+Keep Codex in the harness checkout. Give `$exuvia` the target repository, platform, existing artifact and expected behavior. For example, replace the paths below with your own.
+
+```text
+Use $exuvia on native Ubuntu for /path/to/app. Test its existing
+dist/App.deb and verify that the Settings window opens. Stop at sign-in.
+```
+
+You can also use the launcher from the harness root. `--repo` selects the application. The harness still comes from this checkout.
+
+```zsh
+python3 skills/exuvia/scripts/run.py --repo /path/to/app \
+  --platform linux --artifact dist/App.deb \
+  --request 'Open Settings and verify that its window appears.'
+```
+
+## Reuse a verified state directory
+
+Skip this section on a fresh install. Exuvia defaults to `.state/` inside its checkout. `bin/exuvia state-dir` prints the active path without starting a guest. Wherever this guide refers to `.state/`, use that directory.
+
+When replacing a checkout, finish all runs and template operations first. Leave the existing state directory, manifests, VM files and saved results in place. Windows records absolute VMX paths. Moving a template, revising a manifest by hand or symlinking `.state` can invalidate the safety checks.
+
+To use an existing state directory from a new checkout, put its absolute, physical path on one line in the ignored file `config/state-dir.local`. This file contains plain text. An explicit `MACLAB_STATE_DIR` environment variable takes priority. Confirm the selected path with `bin/exuvia state-dir` and run `bin/exuvia doctor --all` for all three default guests, or check only your prepared platform. Check the translation profile with `bin/exuvia doctor --linux-x64`. Use the same state root and checkout for the entire run, including cleanup.
+
+The `maclab` namespace in existing VM names, launch labels, Keychain service identifiers, SSH key locations and guest tools is intentional. It keeps existing images and records usable. `bin/maclab` is a compatibility link. New protocols go in `tests/exuvia/`. Existing app protocols can still be passed by their explicit path.
+
+## Troubleshooting and updates
+
+| Symptom | Next step |
+| --- | --- |
+| `doctor` asks for a guest you skipped | Plain `doctor` checks macOS. Use `doctor --linux-x64` for the editor. `doctor --all` expects macOS, native Ubuntu and Windows. Each `start` checks its own target. |
+| `BUSY` or an existing template | Leave the owner and assets alone. Reuse an already verified template. For an intentional rebuild, follow [replacement instructions](template-setup.md#replacing-a-verified-template). |
+| `executor_failed` | Inspect `process.json` and `codex.err` under the printed output directory. Confirm CLI sign-in and model access. |
+| Interrupted run | Check `bin/exuvia status --run-id ID` with the exact ID from `launch.json`. For your own interrupted guest, run `bin/exuvia cleanup --run-id ID` from the same checkout and confirm `deleted`. Never delete locks or VMs manually. |
+
+Keep `.tools/`, `.state/`, `results/` and SSH keys private. When the harness is idle, update a clean main checkout with `git pull --ff-only`. The repo skill updates with the code. Review [template changes](template-setup.md) before testing again because some guest helpers are baked into images.
