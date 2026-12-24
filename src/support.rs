@@ -43,18 +43,64 @@ pub fn sha256_file(path: &Path) -> Result<String> {
 /// Keep its digest and any guest readback private until the installer has
 /// succeeded and the adapter has validated its launch token.
 pub struct StagedArtifact {
-    source: String,
+    pub source: PathBuf,
+    pub payload: PathBuf,
+    _staging: tempfile::TempDir,
     started_at: String,
     digest: String,
     guest_path: Option<String>,
 }
 
 impl StagedArtifact {
-    pub fn new(source: &Path) -> Result<Self> {
+    pub fn new(run: &Run, source: &Path) -> Result<Self> {
+        let started_at = now();
+        if !source.try_exists()? {
+            return Err(Error::usage(format!(
+                "artifact does not exist: {}",
+                source.display()
+            )));
+        }
+        let kind = source.symlink_metadata()?.file_type();
+        let bundle = run.platform == crate::Platform::Macos
+            && kind.is_dir()
+            && source.extension().is_some_and(|s| s == "app");
+        if !bundle && !kind.is_file() {
+            return Err(Error::blocked(
+                "expected a regular, non-symlink artifact or macOS app bundle",
+            ));
+        }
+        let source = source.canonicalize()?;
+        checked_path(&source)?;
+        let staging = tempfile::Builder::new()
+            .prefix("exuvia-artifact-")
+            .tempdir()?;
+        // Never reopen the build output after validation. A rebuild may
+        // replace it while the VM is booting or SSH is preparing a transfer.
+        let payload = if bundle {
+            let zip = staging.path().join("artifact.zip");
+            let result = crate::transport::exchange(
+                std::process::Command::new("/usr/bin/ditto")
+                    .args(["-c", "-k", "--sequesterRsrc", "--keepParent"])
+                    .arg(&source)
+                    .arg(&zip),
+                None,
+                None,
+            )?;
+            if !result.status.success() {
+                return Err(Error::blocked("failed to package app bundle for transfer"));
+            }
+            zip
+        } else {
+            let copy = staging.path().join(source.file_name().unwrap());
+            fs::copy(&source, &copy)?;
+            copy
+        };
         Ok(Self {
-            source: checked_path(source)?.to_owned(),
-            started_at: now(),
-            digest: sha256_file(source)?,
+            source,
+            started_at,
+            digest: sha256_file(&payload)?,
+            payload,
+            _staging: staging,
             guest_path: None,
         })
     }
@@ -70,22 +116,12 @@ impl StagedArtifact {
     }
 
     pub fn publish(self, run: &Run, mut metadata: Value) -> Result<()> {
-        let artifact = metadata["artifact"]
-            .as_str()
-            .ok_or_else(|| Error::blocked("missing installed artifact identity"))?;
-        // A macOS bundle is transferred as a temporary ZIP. Retain the ZIP
-        // name instead of a temporary directory that was already removed.
-        let source = if self.source == artifact {
-            self.source.as_str()
-        } else if run.platform == crate::Platform::Macos
-            && artifact.ends_with(".app")
-            && Path::new(&self.source).ends_with("artifact.zip")
-        {
+        let artifact = checked_path(&self.source)?;
+        metadata["artifact"] = json!(artifact);
+        let source = if artifact.ends_with(".app") {
             "artifact.zip"
         } else {
-            return Err(Error::blocked(
-                "installed artifact differs from staged source",
-            ));
+            artifact
         };
         if self.guest_path.is_none() && (run.backend == crate::Backend::Kvm || run.linux_x64) {
             return Err(Error::blocked("missing artifact guest SHA-256 readback"));
@@ -112,7 +148,29 @@ impl StagedArtifact {
         // The atomic state replacement is authoritative for reports.
         metadata["artifact_sha256"] = self.digest.into();
         metadata["install_start_at"] = self.started_at.into();
-        run.update(metadata)
+        run.modify(|state| {
+            let record = state
+                .as_object_mut()
+                .ok_or_else(|| Error::blocked("invalid run state"))?;
+            // A successful installation invalidates every prior launch and
+            // window, even if the package happens to reuse the same token.
+            for key in [
+                "app_launched",
+                "app_launched_at",
+                "launched_app",
+                "launch_token",
+                "windows_hwnd",
+                "windows_window_title",
+                "windows_app",
+            ] {
+                record.remove(key);
+            }
+            let Value::Object(fields) = metadata else {
+                return Err(Error::blocked("invalid installation metadata"));
+            };
+            record.extend(fields);
+            Ok(())
+        })
     }
 }
 

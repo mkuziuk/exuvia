@@ -1,17 +1,17 @@
 //! Host staging and evidence. Installation itself belongs to the guest helpers.
 
-use std::{path::Path, process::Command};
+use std::path::Path;
 
 use serde_json::json;
 
 use crate::{
-    Backend, Error, Outcome, Platform, Result, Run, StagedArtifact, atomic_write, checked_path,
-    env_or, now, safe_name, safe_relative, transport, workflow,
+    Backend, Error, Outcome, Platform, Result, Run, StagedArtifact, atomic_write, env_or, now,
+    safe_name, safe_relative, transport, workflow,
 };
 
 const STAGING: &str = "/tmp/maclab-artifacts";
 
-pub fn install(run: &Run, artifact: &Path, app_name: &str) -> Result<String> {
+pub fn install(run: &Run, artifact: StagedArtifact, app_name: &str) -> Result<String> {
     match run.platform {
         Platform::Macos => macos(run, artifact, app_name),
         Platform::Linux => linux(run, artifact, app_name),
@@ -21,13 +21,11 @@ pub fn install(run: &Run, artifact: &Path, app_name: &str) -> Result<String> {
 
 fn record_install(
     run: &Run,
-    artifact: &Path,
     staged: StagedArtifact,
     token: &str,
     architecture: &str,
 ) -> Result<()> {
     let mut metadata = json!({
-        "artifact": checked_path(artifact)?,
         "artifact_architecture": architecture,
         "installed_app": token,
         "installed_at": now(),
@@ -43,11 +41,10 @@ fn record_install(
     )
 }
 
-fn stage(run: &Run, artifact: &Path, remote: &str) -> Result<StagedArtifact> {
-    let mut staged = StagedArtifact::new(artifact)?;
+fn stage(run: &Run, staged: &mut StagedArtifact, remote: &str) -> Result<()> {
     transport::remote(run, &["/bin/mkdir", "-p", STAGING])
         .map_err(|_| Error::blocked("could not prepare the artifact staging directory"))?;
-    transport::push(run, artifact, remote)?;
+    transport::push(run, &staged.payload, remote)?;
     if run.linux_x64 || run.backend == Backend::Kvm {
         let readback = transport::remote(run, &["/usr/bin/sha256sum", remote])
             .map_err(|_| Error::blocked("cannot verify artifact on guest"))?;
@@ -58,7 +55,7 @@ fn stage(run: &Run, artifact: &Path, remote: &str) -> Result<StagedArtifact> {
             .ok_or_else(|| Error::blocked("expected one artifact checksum from the guest"))?;
         staged.verify(actual, remote)?;
     }
-    Ok(staged)
+    Ok(())
 }
 
 fn execute(run: &Run, args: &[&str]) -> Result<String> {
@@ -80,51 +77,33 @@ fn execute(run: &Run, args: &[&str]) -> Result<String> {
     String::from_utf8(log).map_err(|_| Error::blocked("installer returned invalid UTF-8"))
 }
 
-fn macos(run: &Run, artifact: &Path, app_name: &str) -> Result<String> {
-    // Keep host filenames out of remote SCP and installer paths.
-    const ZIP: &str = "/tmp/maclab-artifacts/artifact.zip";
-    const DMG: &str = "/tmp/maclab-artifacts/artifact.dmg";
-    let extension = artifact.extension().unwrap_or_default();
-    let (remote, guest_name, staged) = if extension == "app" && artifact.is_dir() {
-        let bundle = artifact
+fn macos(run: &Run, mut staged: StagedArtifact, app_name: &str) -> Result<String> {
+    let remote = match staged
+        .payload
+        .extension()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .to_str()
+    {
+        Some("zip") => "/tmp/maclab-artifacts/artifact.zip",
+        Some("dmg") => "/tmp/maclab-artifacts/artifact.dmg",
+        _ => {
+            return Err(Error::blocked(
+                "expected a macOS application bundle, ZIP or DMG",
+            ));
+        }
+    };
+    stage(run, &mut staged, remote)?;
+    let guest_name = if app_name.is_empty() && staged.source.extension().is_some_and(|s| s == "app")
+    {
+        staged
+            .source
             .file_stem()
             .and_then(|s| s.to_str())
-            .ok_or_else(|| Error::blocked("invalid macOS artifact filename"))?;
-        let temp = tempfile::Builder::new().prefix("maclab-app.").tempdir()?;
-        let packaged = temp.path().join("artifact.zip");
-        let result = transport::exchange(
-            Command::new("/usr/bin/ditto")
-                .args(["-c", "-k", "--sequesterRsrc", "--keepParent"])
-                .arg(artifact)
-                .arg(&packaged),
-            None,
-            None,
-        )?;
-        if !result.status.success() {
-            return Err(Error::blocked("failed to package app bundle for transfer"));
-        }
-        (
-            ZIP,
-            if app_name.is_empty() {
-                bundle
-            } else {
-                app_name
-            },
-            stage(run, &packaged, ZIP)?,
-        )
+            .ok_or_else(|| Error::blocked("invalid macOS artifact filename"))?
     } else {
-        let remote = match extension.to_ascii_lowercase().to_str() {
-            Some("zip") if artifact.is_file() => ZIP,
-            Some("dmg") if artifact.is_file() => DMG,
-            _ => {
-                return Err(Error::blocked(
-                    "expected a macOS application bundle, ZIP or DMG",
-                ));
-            }
-        };
-        (remote, app_name, stage(run, artifact, remote)?)
+        app_name
     };
-
     let helper = "/tmp/maclab-install-artifact.zsh";
     transport::push(
         run,
@@ -142,7 +121,7 @@ fn macos(run: &Run, artifact: &Path, app_name: &str) -> Result<String> {
             "macOS installer did not identify one installed application",
         ));
     }
-    record_install(run, artifact, staged, token, mach_architecture(&output))?;
+    record_install(run, staged, token, mach_architecture(&output))?;
     Ok(output)
 }
 
@@ -211,13 +190,8 @@ impl LinuxPackage {
     }
 }
 
-fn linux(run: &Run, artifact: &Path, app_name: &str) -> Result<String> {
-    if !artifact.symlink_metadata()?.is_file() {
-        return Err(Error::blocked(
-            "Linux artifacts must be regular non-symlink files",
-        ));
-    }
-    let package = LinuxPackage::from_path(artifact)?;
+fn linux(run: &Run, mut staged: StagedArtifact, app_name: &str) -> Result<String> {
+    let package = LinuxPackage::from_path(&staged.payload)?;
     let remote = match package {
         LinuxPackage::Deb => "/tmp/maclab-artifacts/artifact.deb",
         LinuxPackage::AppImage => "/tmp/maclab-artifacts/artifact.AppImage",
@@ -228,11 +202,11 @@ fn linux(run: &Run, artifact: &Path, app_name: &str) -> Result<String> {
     );
     let mut args = vec![installer.as_str(), remote, app_name];
     if run.linux_x64 {
-        workflow::check_start_artifact(run, artifact, app_name)?;
+        workflow::check_start_artifact(run, &staged.payload, app_name)?;
         args.push("--linux-x64");
     }
 
-    let staged = stage(run, artifact, remote)?;
+    stage(run, &mut staged, remote)?;
     let output = execute(run, &args)?;
     let token = workflow::installed_field(&output, "INSTALLED_APP=")?;
     if !package.accepts_token(token) {
@@ -246,7 +220,7 @@ fn linux(run: &Run, artifact: &Path, app_name: &str) -> Result<String> {
             "Linux installer returned an incompatible artifact architecture",
         ));
     }
-    record_install(run, artifact, staged, token, architecture)?;
+    record_install(run, staged, token, architecture)?;
     Ok(output)
 }
 

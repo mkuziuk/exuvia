@@ -9,8 +9,8 @@ pub use artifact::check_start_artifact;
 pub use checkpoint::{checkpoint_name, observe, pull_png};
 
 use crate::{
-    Error, Outcome, Platform, Result, Run, Status, atomic_write, check_interrupted, install,
-    lifecycle, now, safe_relative, tart, transport, windows,
+    Error, Outcome, Platform, Result, Run, StagedArtifact, Status, atomic_write, check_interrupted,
+    install, lifecycle, now, safe_relative, tart, transport, windows,
 };
 use serde::{
     Deserialize,
@@ -22,18 +22,13 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 pub fn start(run: &Run, artifact: &Path, app_name: &str) -> Result<()> {
-    if !artifact.try_exists()? {
-        return Err(Error::usage(format!(
-            "artifact does not exist: {}",
-            artifact.display()
-        )));
-    }
-    check_start_artifact(run, artifact, app_name)?;
+    run.identity(false)?;
+    let artifact = StagedArtifact::new(run, artifact)?;
+    check_start_artifact(run, &artifact.payload, app_name)?;
     check_interrupted()?;
     // A hard crash can leave a ready VM with no application evidence.
     // Record the intent before boot so recovery can distinguish an
     // incomplete `start` from a successful standalone `up`.
-    run.identity(false)?;
     run.update(json!({"app_start_requested_at":now()}))?;
     lifecycle::up(run)?;
 
@@ -67,7 +62,7 @@ fn confirm_start(run: &Run, app: &str) -> Result<()> {
     check_interrupted()
 }
 
-fn install_and_launch(run: &Run, artifact: &Path, app_name: &str) -> Result<String> {
+fn install_and_launch(run: &Run, artifact: StagedArtifact, app_name: &str) -> Result<String> {
     if run.platform == Platform::Macos {
         macos::setup(run, macos::Stage::Desktop)?;
     }
@@ -158,7 +153,7 @@ fn send_ui(run: &Run, timeout: u64, args: &[&str], save: Option<&Path>) -> Resul
             };
             // Publish the identity and timestamp together after saving the reply.
             check_interrupted()?;
-            run.update(json!({"app_launched":true, "app_launched_at":now(), "launched_app":app}))?;
+            run.update(json!({"app_launched":true, "app_launched_at":now(), "launched_app":app, "launch_token":args.get(2)}))?;
             Some(app)
         } else {
             None

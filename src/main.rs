@@ -36,24 +36,14 @@ use support::*;
 
 use std::{
     io::{self, Write},
-    path::Path,
     process::ExitCode,
 };
 
-fn install(run: &Run, artifact: &Path, app: &str) -> Result<String> {
-    if run.status()? != Status::Running {
-        return Err(Error::blocked("install requires a running guest"));
-    }
-    if run.platform != Platform::Macos && (artifact.is_symlink() || !artifact.is_file()) {
-        return Err(Error::blocked("expected a regular, non-symlink artifact"));
-    }
-    let path = artifact
-        .canonicalize()
-        .map_err(|_| Error::usage("artifact does not exist"))?;
-    checked_path(&path)?;
+fn install(run: &Run, artifact: StagedArtifact, app: &str) -> Result<String> {
+    run.check_guest()?;
     match run.platform {
-        Platform::Windows => windows::install(run, &path, app),
-        Platform::Macos | Platform::Linux => tart::install(run, &path, app),
+        Platform::Windows => windows::install(run, artifact, app),
+        Platform::Macos | Platform::Linux => tart::install(run, artifact, app),
     }
 }
 

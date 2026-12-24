@@ -13,10 +13,8 @@ pub fn check_start_artifact(run: &Run, artifact: &Path, app_name: &str) -> Resul
     match target.platform {
         Platform::Macos => {
             let ext = artifact.extension().unwrap_or_default();
-            // The guest picks *.app inside the ZIP. Unlike ordinary files the
-            // bundle's name survives staging, including the case of its suffix.
+            // Staging has already packaged a .app directory as a ZIP.
             match ext.to_ascii_lowercase().to_str() {
-                Some("app") if kind.is_dir() && ext == "app" => (),
                 Some("dmg" | "zip") if kind.is_file() => (),
                 _ => return Err(Error::blocked("expected an app bundle, DMG or ZIP")),
             }

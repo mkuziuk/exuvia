@@ -165,8 +165,8 @@ pub fn check_artifact(artifact: &Path, app_name: &str, backend: Backend) -> Resu
     }
 }
 
-pub fn install(run: &Run, artifact: &Path, app_name: &str) -> Result<String> {
-    let package = check_artifact(artifact, app_name, run.backend)?;
+pub fn install(run: &Run, mut staged: StagedArtifact, app_name: &str) -> Result<String> {
+    let package = check_artifact(&staged.payload, app_name, run.backend)?;
     let extension = match package {
         Artifact::Msi => "msi",
         Artifact::Portable(_) => "exe",
@@ -176,10 +176,9 @@ pub fn install(run: &Run, artifact: &Path, app_name: &str) -> Result<String> {
     let root = format!(r"{GUEST_ROOT}\runs\{}", run.id);
     let staging = format!(r"{root}\staging");
     let remote = format!(r"{staging}\artifact.{extension}");
-    let mut staged = StagedArtifact::new(artifact)?;
     powershell(run, PREPARE, &[&staging])
         .map_err(|_| Error::blocked("could not prepare Windows artifact staging"))?;
-    transport::push(run, artifact, &remote)
+    transport::push(run, &staged.payload, &remote)
         .map_err(|_| Error::blocked("could not transfer Windows artifact"))?;
     if run.backend == Backend::Kvm {
         let actual = powershell(run, HASH, &[&remote])
@@ -241,10 +240,13 @@ pub fn install(run: &Run, artifact: &Path, app_name: &str) -> Result<String> {
         ));
     }
     let emulated = arch == "x64" && run.backend == Backend::Fusion;
-    staged.publish(run, json!({
-        "artifact":artifact, "installed_app":path, "artifact_type":kind, "artifact_architecture":arch,
-        "x64_emulated_smoke":emulated, "installed_at":now(),
-    }))?;
+    staged.publish(
+        run,
+        json!({
+            "installed_app":path, "artifact_type":kind, "artifact_architecture":arch,
+            "x64_emulated_smoke":emulated, "installed_at":now(),
+        }),
+    )?;
     run.event("Artifact installed",
         "Installed the supplied Windows artifact with a deterministic launch path and validated ARM64/x64 architecture.",
         Outcome::Pass)?;

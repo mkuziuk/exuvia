@@ -211,6 +211,29 @@ exuvia down --run-id "$id" --keep-on-failure >/dev/null
 assert_file_contains "$mock_root/tart-commands" "stop maclab2-run-linux-$id --timeout 30"
 exuvia cleanup --run-id "$id" >/dev/null
 
+# Replacing a build output between hashing and upload must not change the
+# installed bytes. Replacing the install itself invalidates old launch proof.
+id=$(new_run_for linux replaced-artifact)
+cp "$temp/all.deb" "$temp/build.deb"
+cat > "$temp/replace-build" <<'MOCK'
+#!/bin/zsh
+set -eu
+if [[ "$*" == *'/bin/mkdir -p /tmp/maclab-artifacts'* ]]; then
+  cp "$work/amd64.deb" "$work/replacement"
+  mv "$work/replacement" "$work/build.deb"
+fi
+exec "$MACLAB_HOME/tests/mocks/ssh-linux" "$@"
+MOCK
+chmod +x "$temp/replace-build"
+work="$temp" MACLAB_SSH_BIN="$temp/replace-build" exuvia start --run-id "$id" --artifact "$temp/build.deb" >/dev/null
+cmp "$temp/amd64.deb" "$temp/build.deb"
+cmp "$temp/all.deb" "$mock_root/linux-upload"
+hash=$(shasum -a 256 "$mock_root/linux-upload" | cut -d' ' -f1)
+jq -e --arg hash "$hash" '.artifact_sha256 == $hash and .app_launched' "$(state_path "$id")" >/dev/null
+exuvia install --run-id "$id" --artifact "$temp/all.deb" >/dev/null
+jq -e '(.app_launched or .launched_app or .app_launched_at or .launch_token) | not' "$(state_path "$id")" >/dev/null
+expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Stale
+
 # A refused destination is not owned, even when it matches the run identity.
 id=$(new_run_for linux collision)
 print -r -- maclab2-run-linux-collision >> "$mock_root/vms"

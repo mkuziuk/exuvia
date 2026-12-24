@@ -243,6 +243,8 @@ fn pass_blocker(s: &Value, video_valid: bool) -> Option<&'static str> {
             || !timestamp("app_launched_at")
             || !token("installed_app")
             || !token("launched_app")
+            || s.get("launch_token")
+                .is_some_and(|value| value != &s["installed_app"])
         {
             return Some("Application setup did not complete.");
         }
