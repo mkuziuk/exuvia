@@ -215,14 +215,16 @@ elif [[ "$semantic" == *'New-Item -ItemType Directory'* && ${remote_argv[-1]} ==
   [[ "$semantic" == *'Test-Path -LiteralPath $args[0] -PathType Container'* ]]
   [[ ${MOCK_WINDOWS_FAIL_STAGING:-0} != 1 ]] || exit 1
 elif [[ "$semantic" == *'install-artifact.ps1'* ]]; then
-  artifact=unsupported
-  if [[ "$semantic" == *'artifact.msi'* ]]; then
-    artifact='C:\Temp\fixture.msi'
-  elif [[ "$semantic" == *'artifact.exe'* ]]; then
-    artifact='C:\Temp\Fixture.exe'
-  fi
+  artifact=unsupported app_name=MaclabFixture run_id=''
+  for (( i = 1; i < ${#remote_argv}; i++ )); do
+    case "${remote_argv[$i]}" in
+      -RunId) run_id=${remote_argv[$(( i + 1 ))]} ;;
+      -Artifact) artifact=${remote_argv[$(( i + 1 ))]} ;;
+      -AppName) app_name=${remote_argv[$(( i + 1 ))]} ;;
+    esac
+  done
   MOCK_WINDOWS_PE_ARCH=${MOCK_WINDOWS_PE_ARCH:-arm64} \
-    "$MACLAB_HOME/tests/mocks/windows-installer" "$artifact" 'MaclabFixture'
+    "$MACLAB_HOME/tests/mocks/windows-installer" "$artifact" "$app_name" "$run_id"
 elif [[ "$semantic" == *'PROCESSOR_ARCHITECTURE'* ]]; then
   print -r -- "${MOCK_WINDOWS_CPU:-ARM64}"
 elif [[ "$semantic" == *'SoftwareLicensingProduct'* ]]; then

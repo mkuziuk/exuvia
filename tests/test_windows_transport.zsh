@@ -72,6 +72,12 @@ expect_exit 2 exuvia "$install_args[@]" "$temp/truncated.exe"
 
 # A later failure before or after transfer must not pair the previous path
 # with a new checksum, installation time or architecture in the report.
+for bad in 'C:\ProgramData\maclab\runs\template\apps\MaclabFixture.exe' \
+           'C:\ProgramData\maclab\runs\windows-transport\apps\Other.exe'; do
+  MOCK_PORTABLE_PATH="$bad" expect_exit 2 exuvia "$install_args[@]" "$first"
+  jq -e '.installed_app == null' "$state_file" >/dev/null
+done
+exuvia install --run-id windows-transport --artifact "$first" --app-name MaclabFixture.EXE >/dev/null
 exuvia "$install_args[@]" "$first" >/dev/null
 first_hash=$(shasum -a 256 "$first" | awk '{print $1}')
 second_hash=$(shasum -a 256 "$second" | awk '{print $1}')

@@ -229,10 +229,24 @@ pub fn install(run: &Run, mut staged: StagedArtifact, app_name: &str) -> Result<
     let text = std::str::from_utf8(&output.stdout)
         .map_err(|_| Error::blocked("Windows installer output was not UTF-8"))?;
     let Installed { path, kind, arch } = parse_install(text, extension)?;
-    if matches!(package, Artifact::Portable(machine) if machine != arch) {
-        return Err(Error::blocked(
-            "guest EXE architecture differs from the host PE header",
-        ));
+    if let Artifact::Portable(machine) = package {
+        if machine != arch {
+            return Err(Error::blocked(
+                "guest EXE architecture differs from the host PE header",
+            ));
+        }
+        // The helper strips one optional .exe suffix, then appends .exe
+        // under this run's apps directory. No other path can be its output.
+        let name = if app_name.to_ascii_lowercase().ends_with(".exe") {
+            &app_name[..app_name.len() - 4]
+        } else {
+            app_name
+        };
+        if !path.eq_ignore_ascii_case(&format!(r"{root}\apps\{name}.exe")) {
+            return Err(Error::blocked(
+                "unexpected portable Windows application path",
+            ));
+        }
     }
     if run.backend == Backend::Kvm && arch != "x64" {
         return Err(Error::blocked(

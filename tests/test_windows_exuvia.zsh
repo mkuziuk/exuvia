@@ -549,7 +549,7 @@ MOCK_WINDOWS_FAIL_STAGING=1 expect_exit 2 exuvia install --run-id "$install_id" 
 exe_output=$(exuvia install --run-id "$install_id" --artifact "$exe" --app-name MaclabFixture)
 (( $(wc -l < "$mock_root/ssh-windows-commands") == 2 )) # staging and install
 [[ $(grep -c '^INSTALLED_APP=' <<< "$exe_output") == 1 && "$exe_output" != *$'\r'* ]]
-[[ "$exe_output" == *'INSTALLED_APP=C:\ProgramData\maclab\apps\MaclabFixture.exe'* ]]
+[[ "$exe_output" == *'INSTALLED_APP=C:\ProgramData\maclab\runs\windows-install\apps\MaclabFixture.exe'* ]]
 /usr/bin/jq -e '.artifact_type == "portable-exe" and .artifact_architecture == "arm64" and .x64_emulated_smoke == false' \
   "$(state_path "$install_id")" >/dev/null
 # A portable EXE runs no Windows Installer transaction and therefore has no log.
