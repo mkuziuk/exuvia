@@ -105,7 +105,31 @@ fn verified(metadata: &Value, omitted: bool) -> bool {
         && metadata["sha256"].as_str().is_some_and(crate::sha256_hex)
 }
 
-pub fn stop(run: &Run, discard: bool) -> Result<()> {
+/// A lost or malformed record can hide a live stream. Preserve the failure
+/// and use the worker's lifetime lock to stop it without publishing a movie.
+pub fn shutdown(run: &Run, state: &Value) -> Result<()> {
+    if !run.has_results() {
+        if state.get("video").is_some() {
+            run.update(json!({"video": {"status": "failed"}}))?;
+        }
+        return Ok(());
+    }
+    if state.get("video").is_none() && check_absent(run).is_ok() {
+        return Ok(());
+    }
+    match state["video"]["status"].as_str() {
+        Some("requested" | "recording" | "saved" | "omitted" | "failed") => stop(run, false),
+        _ => {
+            run.update(json!({"video": {"status": "failed"}}))?;
+            let _ = worker(run, "discard", &[]);
+            Err(Error::blocked(
+                "guest recording metadata is missing or invalid",
+            ))
+        }
+    }
+}
+
+fn stop(run: &Run, discard: bool) -> Result<()> {
     let action = if discard { "discard" } else { "stop" };
     let metadata = worker(run, action, &[]);
     let omitted = discard || run.secret_bearing()?;
@@ -135,11 +159,15 @@ pub fn before_credential(run: &Run) -> Result<()> {
             return Err(Error::blocked("guest video removal could not be proved"));
         }
     } else {
-        // Missing metadata must not mask an interrupted recording.
-        for path in [".video", "evidence/recording.mp4"] {
-            if safe_relative(run.results()?, path)?.try_exists()? {
-                return Err(Error::blocked("unexpected recording data in this run"));
-            }
+        check_absent(run)?;
+    }
+    Ok(())
+}
+
+pub fn check_absent(run: &Run) -> Result<()> {
+    for path in [".video", "evidence/recording.mp4"] {
+        if safe_relative(run.results()?, path)?.try_exists()? {
+            return Err(Error::blocked("unexpected recording data in this run"));
         }
     }
     Ok(())

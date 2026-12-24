@@ -115,6 +115,22 @@ for color in red blue; do
     -frames:v 1 -update 1 "$mock_root/$color.jpg" -frames:v 1 -update 1 "$mock_root/$color.png"
 done
 
+# An interrupted state migration must not turn a live recording into an
+# opt-out. Cleanup stops the stream and reports the missing proof even if
+# the video field disappears again before a report is regenerated.
+new_case linux lost-video --record-video
+start_capture
+jq 'del(.video)' "$MOCK_VIDEO_RECORD" > "$temp/lost.json"
+mv "$temp/lost.json" "$MOCK_VIDEO_RECORD"
+expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Mock
+assert_deleted
+assert_no_media
+[[ -f "$result/.video/stopped" ]]
+jq -e '.outcome == "BLOCKED" and .video.status == "failed"' "$MOCK_VIDEO_RECORD" >/dev/null
+jq 'del(.video)' "$MOCK_VIDEO_RECORD" > "$temp/lost.json"
+mv "$temp/lost.json" "$MOCK_VIDEO_RECORD"
+assert_report_blocked PASS_WITH_RETRY
+
 for platform in macos linux linux-x64 windows; do
   if [[ "$platform" == linux-x64 ]]; then
     print -r -- "$MACLAB_LINUX_X64_TEMPLATE_NAME" >> "$mock_root/vms"

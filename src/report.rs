@@ -261,7 +261,7 @@ fn pass_blocker(s: &Value, video_valid: bool) -> Option<&'static str> {
     if s.get("collect_start_at").is_some() && !timestamp("collected_at") {
         return Some("Diagnostic collection did not complete.");
     }
-    if s.get("video").is_some() && !video_valid {
+    if !video_valid {
         return Some("Requested guest video is missing or invalid.");
     }
     None
@@ -314,7 +314,11 @@ pub fn report(
         }
     }
     let s = run.state()?;
-    let video_valid = s.get("video").is_some() && video::check(run);
+    let video_valid = if s.get("video").is_some() {
+        video::check(run)
+    } else {
+        video::check_absent(run).is_ok()
+    };
     let blocked = pass_blocker(&s, video_valid)
         .or_else(|| {
             (!matches!(
@@ -378,10 +382,11 @@ mod tests {
     #[test]
     fn only_a_proved_safe_run_can_pass() {
         let mut s = json!({"status":"deleted","ready_at":"2025-01-01T00:00:00Z"});
-        assert_eq!(pass_blocker(&s, false), None);
+        assert_eq!(pass_blocker(&s, true), None);
+        assert!(pass_blocker(&s, false).is_some());
         for state in ["created", "running", "kept", "cleanup_failed"] {
             s["status"] = json!(state);
-            assert!(pass_blocker(&s, false).is_some());
+            assert!(pass_blocker(&s, true).is_some());
         }
         for invalid in [
             json!({"ready_at":null}),

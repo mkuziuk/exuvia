@@ -159,12 +159,8 @@ fn teardown(run: &Run, keep: bool) -> Result<()> {
         if !owned {
             lock::acquire(run)?;
         }
-        if state.get("video").is_some() {
-            if !run.has_results() {
-                let _ = run.update(json!({"video": {"status": "failed"}}));
-            } else if let Err(e) = video::stop(run, false) {
-                let _ = writeln!(io::stderr(), "BLOCKED: {e}. Continuing VM cleanup.");
-            }
+        if let Err(e) = video::shutdown(run, &state) {
+            let _ = writeln!(io::stderr(), "BLOCKED: {e}. Continuing VM cleanup.");
         }
         if let Err(e) = stop_guest(run, keep) {
             run.update(json!({"status": Status::CleanupFailed, "finished_at": now()}))?;
