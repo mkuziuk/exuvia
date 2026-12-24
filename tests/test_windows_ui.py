@@ -445,6 +445,7 @@ exit "$MOCK_BRIDGE_STATUS"
         self.assertIn("$window.processId -ne $process.Id", launch)
         self.assertNotIn(".Kill(", launch)
         token = r"C:\ProgramData\maclab\runs\fixture-run\apps\Fixture.exe"
+        self.state.write_text(json.dumps(dict(json.loads(self.state.read_text()), installed_app=token)))
         probes = [
             {"timeout_seconds": 30, "bridge_status": 0, "window_count": count}
             for count in (0, 1)
@@ -471,10 +472,12 @@ exit "$MOCK_BRIDGE_STATUS"
 
     def test_failed_launch_records_only_numeric_probes_and_no_window(self) -> None:
         probe = {"timeout_seconds": 10, "bridge_status": 1, "window_count": 0}
+        token = r"C:\Program Files\Fixture.exe"
+        self.state.write_text(json.dumps(dict(json.loads(self.state.read_text()), installed_app=token)))
         output = {"processId": 5150, "probes": [dict(probe, title="omit me"),
                                                 dict(probe, window_count="omit me")]}
         result = self.cli(
-            "ui", "--", "app", "launch", r"C:\Program Files\Fixture.exe",
+            "ui", "--", "app", "launch", token,
             "--wait-until-ready", "--json",
             reply=json.dumps(self.bridge_reply(output, success=False)), status=1,
         )

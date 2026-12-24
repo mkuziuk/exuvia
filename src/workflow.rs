@@ -134,6 +134,12 @@ fn send_ui(run: &Run, timeout: u64, args: &[&str], save: Option<&Path>) -> Resul
             "the last guest installation was never confirmed",
         ));
     }
+    // Plain Peekaboo output is diagnostic. JSON launches must retire the
+    // old receipt even if SSH never returns the new process identity.
+    let confirm_launch = launch && (run.platform != Platform::Macos || args.contains(&"--json"));
+    if confirm_launch && run.platform != Platform::Windows {
+        run.modify(|state| run.retire_launch(state, true))?;
+    }
     let response = match run.platform {
         Platform::Macos => macos::ui(run, timeout, args),
         Platform::Linux => linux_ui(run, timeout, args),
@@ -147,11 +153,7 @@ fn send_ui(run: &Run, timeout: u64, args: &[&str], save: Option<&Path>) -> Resul
     }
     check_interrupted()?;
     let response = response.and_then(|bytes| {
-        // Linux and Windows always emit JSON. Peekaboo's plain output
-        // passes through to the caller without certifying a launch.
-        let launched_app = if launch
-            && (run.platform != Platform::Macos || args.contains(&"--json"))
-        {
+        let launched_app = if confirm_launch {
             let app = match launch_identity(&bytes) {
                 Ok(app) => app,
                 Err(error) => return Err(error.with_stdout(bytes)),

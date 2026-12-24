@@ -240,6 +240,9 @@ fn pass_blocker(s: &Value, video_valid: bool) -> Option<&'static str> {
     }
     let start =
         s.get("app_start_requested_at").is_some() || s.get("app_start_completed_at").is_some();
+    if s.get("launch_token") == Some(&Value::Null) {
+        return Some("Application setup did not complete.");
+    }
     if start || (s.get("launch_token").is_some() && s.get("installed_app").is_some()) {
         let token = |key: &str| s[key].as_str().is_some_and(|v| !v.trim().is_empty());
         if (start && (!timestamp("app_start_requested_at") || !timestamp("app_start_completed_at")))

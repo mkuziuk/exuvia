@@ -89,11 +89,11 @@ fn see(run: &Run, timeout: u64, args: &[&str]) -> Result<Value> {
     let state = run.state()?;
     // A no-wait launch has no proven window. A name match alone could
     // resolve to the old process when both instances are still running.
-    if state.get("windows_hwnd") == Some(&Value::Null)
-        && let Some(launched) = state["launched_app"].as_str()
-        && pid.map(|n| n.to_string()).as_deref() != Some(launched)
-    {
-        return Err(invalid());
+    if state.get("windows_hwnd") == Some(&Value::Null) {
+        let launched = state["launched_app"].as_str().ok_or_else(invalid)?;
+        if pid.map(|n| n.to_string()).as_deref() != Some(launched) {
+            return Err(invalid());
+        }
     }
     if (!title.is_empty() && title != window.title)
         || (app.bytes().all(|c| c.is_ascii_digit())
@@ -216,12 +216,14 @@ fn launch(run: &Run, timeout: u64, args: &[&str]) -> Result<Value> {
         "exec"
     };
     let deadline = Instant::now() + Duration::from_secs(timeout);
-    // Retire the old HWND before dispatch. A failed or no-wait launch
-    // must not silently send input to the previous instance.
-    run.update(
-        json!({"windows_hwnd":null, "windows_window_title":null, "windows_app":null,
-        "app_launched":false, "app_launched_at":null, "launched_app":null, "launch_token":null}),
-    )?;
+    run.modify(|state| {
+        if state["installed_app"] != executable {
+            return Err(Error::blocked(
+                "Windows launch requires the current installer token",
+            ));
+        }
+        run.retire_launch(state, true)
+    })?;
     let response = bridge(run, timeout, action, &[executable], None);
     if action == "launch" {
         let failed;

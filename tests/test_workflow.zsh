@@ -251,6 +251,35 @@ exuvia install --run-id "$id" --artifact "$temp/all.deb" >/dev/null
 expect_exit 2 exuvia finish --run-id "$id" --status PASS_WITH_RETRY --summary Stale
 jq -e '.outcome == "BLOCKED" and .status == "deleted"' "$(state_path "$id")" >/dev/null
 
+# A launch that loses its reply cannot inherit an old launch receipt or
+# turn a manual installation into an install-only pass.
+cat > "$temp/lost-launch" <<'MOCK'
+#!/bin/zsh
+set -eu
+if [[ "$*" == *" app launch "* ]]; then
+  "$MACLAB_HOME/tests/mocks/ssh-linux" "$@" > "$MOCK_MACLAB_ROOT/launch-reply"
+  exit 255
+fi
+exec "$MACLAB_HOME/tests/mocks/ssh-linux" "$@"
+MOCK
+chmod +x "$temp/lost-launch"
+for kind in first again; do
+  id=$(new_run_for linux "launch-lost-$kind")
+  if [[ $kind == first ]]; then
+    exuvia up --run-id "$id" >/dev/null
+    exuvia install --run-id "$id" --artifact "$temp/all.deb" >/dev/null
+  else
+    exuvia start --run-id "$id" --artifact "$temp/all.deb" >/dev/null
+  fi
+  token=$(jq -er .installed_app "$(state_path "$id")")
+  MACLAB_SSH_BIN="$temp/lost-launch" expect_exit 255 exuvia ui --run-id "$id" -- app launch "$token" --json
+  jq -e '.success' "$mock_root/launch-reply" >/dev/null
+  jq -e 'has("launch_token") and .launch_token == null and (.app_launched or .launched_app | not)' \
+    "$(state_path "$id")" >/dev/null
+  expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Unconfirmed
+  jq -e '.status == "deleted" and .outcome == "BLOCKED"' "$(state_path "$id")" >/dev/null
+done
+
 # A dropped reply is different from a transfer failure. The installer
 # already ran, so even a new launch of the old token proves no checksum.
 id=$(new_run_for linux dropped-receipt)
@@ -438,4 +467,24 @@ MOCK_INVALID_PNG_DATA=1 expect_exit 2 exuvia observe --run-id "$id" --name broke
 [[ ! -e "$(result_for "$id")/evidence/broken-stream.png" ]]
 exuvia finish --run-id "$id" --status PASS --summary Done >/dev/null
 jq -e '.status == "deleted" and .outcome == "PASS"' "$(state_path "$id")" >/dev/null
+
+# After a Windows reinstall, neither an implicit HWND nor a stale installer
+# token can route input to the previous instance.
+id=$(new_run_for windows windows-reinstall)
+exuvia start --run-id "$id" --artifact "$temp/fixture.msi" >/dev/null
+old=$(jq -er .installed_app "$(state_path "$id")")
+mock_pe "$temp/Other.exe" arm64
+exuvia install --run-id "$id" --artifact "$temp/Other.exe" --app-name Other >/dev/null
+expect_exit 2 exuvia ui --run-id "$id" -- invoke SubmitButton --json
+exuvia ui --run-id "$id" -- list-windows --json >/dev/null
+expect_exit 2 exuvia ui --run-id "$id" -- see --app 5150 --path 'C:\Temp\old.png' --json
+jq -e 'has("windows_hwnd") and .windows_hwnd == null' "$(state_path "$id")" >/dev/null
+: > "$mock_root/windows-bridge-requests"
+expect_exit 2 exuvia ui --run-id "$id" -- invoke SubmitButton --json
+expect_exit 2 exuvia ui --run-id "$id" -- app launch "$old" --wait-until-ready --json
+[[ ! -s "$mock_root/windows-bridge-requests" ]]
+token=$(jq -er .installed_app "$(state_path "$id")")
+exuvia ui --run-id "$id" -- app launch "$token" --wait-until-ready --json >/dev/null
+exuvia ui --run-id "$id" -- invoke SubmitButton --json >/dev/null
+exuvia finish --run-id "$id" --status PASS --summary Relaunched >/dev/null
 print -r -- 'workflow tests passed'

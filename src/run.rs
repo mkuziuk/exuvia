@@ -303,6 +303,29 @@ impl Run {
         })
     }
 
+    /// Once the guest can start another process or replace an application,
+    /// earlier launch evidence no longer describes the active build. Missing
+    /// means an install-only workflow. Null requires a new launch receipt.
+    pub fn retire_launch(&self, state: &mut Value, launching: bool) -> Result<()> {
+        let record = state
+            .as_object_mut()
+            .ok_or_else(|| Error::blocked("invalid run state"))?;
+        if launching || record.get("app_launched") == Some(&Value::Bool(true)) {
+            record.insert("launch_token".into(), Value::Null);
+        }
+        for key in ["app_launched", "app_launched_at", "launched_app"] {
+            record.remove(key);
+        }
+        if self.platform == Platform::Windows {
+            // An unscoped window list may initialize a fresh session. It
+            // must never rebind a retired window after install or relaunch.
+            for key in ["windows_hwnd", "windows_window_title", "windows_app"] {
+                record.insert(key.into(), Value::Null);
+            }
+        }
+        Ok(())
+    }
+
     pub fn target(&self) -> Result<Target> {
         let target = Target::validated(self.platform, self.backend, self.host.clone())?;
         let state = self.state()?;

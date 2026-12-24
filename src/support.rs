@@ -131,28 +131,8 @@ impl StagedArtifact {
     /// checksum as history, but retire its launch and window before sending.
     pub fn invoke(&self, run: &Run, args: &[&str]) -> Result<std::process::Output> {
         run.modify(|state| {
-            let record = state
-                .as_object_mut()
-                .ok_or_else(|| Error::blocked("invalid run state"))?;
-            record.insert(
-                "install_pending".into(),
-                json!({"started_at":self.started_at}),
-            );
-            // A missing token is compatible with a manual install-only run.
-            // A null token means an earlier launch now needs to be repeated.
-            if record.get("app_launched") == Some(&Value::Bool(true)) {
-                record.insert("launch_token".into(), Value::Null);
-            }
-            for key in [
-                "app_launched",
-                "app_launched_at",
-                "launched_app",
-                "windows_hwnd",
-                "windows_window_title",
-                "windows_app",
-            ] {
-                record.remove(key);
-            }
+            run.retire_launch(state, false)?;
+            state["install_pending"] = json!({"started_at":self.started_at});
             Ok(())
         })?;
         let output = crate::transport::output(run, args, None)?;
