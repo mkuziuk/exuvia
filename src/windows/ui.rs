@@ -83,8 +83,17 @@ fn see(run: &Run, timeout: u64, args: &[&str]) -> Result<Value> {
     let mut tree = decode("inspect")?;
     let image = decode("screenshot")?;
     let window = Window::parse(output)?;
-    let inspected = Window::parse(one_window(&tree["windows"])?)?;
+    let node = one_window(&tree["windows"])?;
+    let inspected = Window::parse(node)?;
+    let pid = image["processId"].as_u64().filter(|n| *n > 0);
     if (!title.is_empty() && title != window.title)
+        || (app.bytes().all(|c| c.is_ascii_digit())
+            && !pid.is_some_and(|n| app.parse::<u64>() == Ok(n)))
+        || [node, output].iter().any(|source| {
+            source
+                .get("processId")
+                .is_some_and(|id| Some(id) != image.get("processId"))
+        })
         || window.handle != inspected.handle
         || window.title != inspected.title
         || hwnd(&image["hwnd"])? != window.handle
@@ -95,7 +104,7 @@ fn see(run: &Run, timeout: u64, args: &[&str]) -> Result<Value> {
             != Some(path)
         || !["width", "height"]
             .iter()
-            .all(|&key| image[key].as_f64().is_some_and(|v| v > 0.0))
+            .all(|&key| image[key].as_u64().is_some_and(|v| v > 0))
     {
         return Err(invalid());
     }

@@ -143,14 +143,20 @@ impl<'a> Checkpoint<'a> {
                     png.with_extension("json").display()
                 ))
             })?;
-        pull_png(run, &remote, png)?;
+        let expected = (run.platform == Platform::Windows).then(|| {
+            (
+                data.screenshot["width"].as_u64().unwrap_or_default(),
+                data.screenshot["height"].as_u64().unwrap_or_default(),
+            )
+        });
+        pull_png(run, &remote, png, expected)?;
         Ok(data)
     }
 }
 
 // Validate before publishing. A second writer cannot cause this pull to
 // overwrite a checkpoint that appeared after the initial existence test.
-pub fn pull_png(run: &Run, remote: &str, png: &Path) -> Result<()> {
+pub fn pull_png(run: &Run, remote: &str, png: &Path, expected: Option<(u64, u64)>) -> Result<()> {
     check_interrupted()?;
     let name = png
         .file_name()
@@ -167,25 +173,29 @@ pub fn pull_png(run: &Run, remote: &str, png: &Path) -> Result<()> {
     transport::pull(run, remote, staging.path())
         .map_err(|_| Error::blocked(format!("could not pull {name}")))?;
     check_interrupted()?;
-    if !valid_png(staging.path()).unwrap_or(false) {
+    if !valid_png(staging.path(), expected).unwrap_or(false) {
         return Err(Error::blocked(format!("invalid PNG at {}", png.display())));
     }
+    run.results()?;
     staging.persist_noclobber(png).map_err(|e| e.error)?;
     Ok(())
 }
 
 // Require the PNG signature, nonzero dimensions, image data and the end
 // chunk. A truncated transfer with a correct file prefix is not evidence.
-fn valid_png(path: &Path) -> io::Result<bool> {
+fn valid_png(path: &Path, expected: Option<(u64, u64)>) -> io::Result<bool> {
     if !path.symlink_metadata()?.is_file() {
         return Ok(false);
     }
     let mut file = File::open(path)?;
     let mut header = [0; 33];
     file.read_exact(&mut header)?;
+    let width = u32::from_be_bytes(header[16..20].try_into().unwrap());
+    let height = u32::from_be_bytes(header[20..24].try_into().unwrap());
     if &header[..16] != b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"
-        || header[16..20] == [0; 4]
-        || header[20..24] == [0; 4]
+        || width == 0
+        || height == 0
+        || expected.is_some_and(|size| size != (u64::from(width), u64::from(height)))
     {
         return Ok(false);
     }

@@ -32,6 +32,23 @@ if [[ "$destination" != *:* && "$destination" != /dev/null ]]; then
       | /usr/bin/base64 -D > "$destination"
   elif [[ "$destination" == *.png ]]; then
     [[ ${MOCK_FAIL_PULL:-0} != 1 ]] || exit 1
+    if [[ "${@[-2]}" == *':C:/'* && ${MOCK_WRONG_PNG_SIZE:-0} != 1 ]]; then
+      # Match the WinApp capture and variance proofs with a real grayscale PNG.
+      python3 - "$destination" <<'PY'
+import struct, sys, zlib
+from pathlib import Path
+
+def chunk(name, data):
+    return struct.pack('>I', len(data)) + name + data + struct.pack('>I', zlib.crc32(name + data))
+
+width, height = 1426, 893
+header = struct.pack('>IIBBBBB', width, height, 8, 0, 0, 0, 0)
+row = b'\0' + bytes(x % 256 for x in range(width))
+Path(sys.argv[1]).write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header)
+                             + chunk(b'IDAT', zlib.compress(row * height)) + chunk(b'IEND', b''))
+PY
+      exit 0
+    fi
     print -rn -- 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' \
       | /usr/bin/base64 -D > "$destination"
     /bin/dd if=/dev/zero bs=1024 count=2 >> "$destination" 2>/dev/null

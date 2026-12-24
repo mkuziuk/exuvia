@@ -30,7 +30,7 @@ case "$command" in
     print -r -- '{"depth":8,"interactive":true,"windows":[{"hwnd":"0x00123456","title":"Maclab Fixture","className":"MaclabFixtureWindow","elementCount":3,"elements":[{"selector":"PasswordInput","automationId":"PasswordInput","name":"Password","controlType":"Edit","isPassword":true,"isEnabled":true,"supportsValuePattern":true,"bounds":{"x":100,"y":200,"width":300,"height":32},"children":[]},{"selector":"SubmitButton","automationId":"SubmitButton","name":"Submit","controlType":"Button","isPassword":false,"isEnabled":true,"supportsValuePattern":false,"bounds":{"x":100,"y":250,"width":120,"height":32},"children":[{"selector":"window:0/control:1/text:0","automationId":"","name":"Submit","controlType":"Text","isPassword":false,"isEnabled":true,"supportsValuePattern":false,"bounds":{"x":110,"y":255,"width":80,"height":20},"children":[]}]}]}]}'
     ;;
   screenshot)
-    print -r -- '{"filePath":"C:\\Temp\\maclab.png","width":1426,"height":893,"processId":4242,"windowTitle":"Maclab Fixture","hwnd":"0x00123456"}'
+    print -r -- '{"filePath":"C:\\Temp\\maclab.png","width":1426,"height":893,"processId":5150,"windowTitle":"Maclab Fixture","hwnd":"0x00123456"}'
     ;;
   search)
     print -r -- '{"matchCount":1,"hasMore":false,"matches":[{"selector":"window:0/control:1","name":"Submit","controlType":"Button","hwnd":"0x00123456"}]}'

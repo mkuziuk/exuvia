@@ -39,6 +39,7 @@ cmp "$temp/after-start" "$(state_path "$id")"
 summary=$(exuvia observe --run-id "$id" --name ready --window-title 'Maclab Fixture')
 jq -e '.window_id == "atspi:0/1" and .controls[0].id == "atspi:0/1/4" and .remaining == 0' <<< "$summary" >/dev/null
 [[ -s "$result/evidence/ready.png" && -s "$result/evidence/ready.json" ]]
+expect_exit 2 exuvia observe --run-id "$id" --name other-app --app Unrelated
 [[ $(grep -c '/usr/bin/id -u admin' "$mock_root/ssh-commands") == 1 ]]
 
 # A nested UIA group uses two JSON containers per level. Keep the whole
@@ -386,6 +387,9 @@ jq -e '.app_start_completed_at and .launched_app == "5150" and (.installed_app |
 summary=$(exuvia observe --run-id "$id" --name ready --window-title 'Maclab Fixture')
 jq -e '.window_id == "0x00123456" and .controls[0].selector == "PasswordInput"' <<< "$summary" >/dev/null
 jq -e '.arguments[0] == "5150" and .arguments[1] == "title=Maclab Fixture"' "$mock_root/see-requests" >/dev/null
+expect_exit 2 exuvia observe --run-id "$id" --name wrong-process --app 4242
+MOCK_WRONG_PNG_SIZE=1 expect_exit 2 exuvia observe --run-id "$id" --name wrong-size
+[[ ! -e "$(result_for "$id")/evidence/wrong-size.png" ]]
 exuvia finish --run-id "$id" --status PASS --summary Done >/dev/null
 jq -e '.status == "deleted" and .outcome == "PASS"' "$(state_path "$id")" >/dev/null
 print -r -- 'workflow tests passed'

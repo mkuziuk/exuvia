@@ -302,7 +302,7 @@ impl Proof {
             &variance,
         )?;
         let destination = safe_relative(run.results()?, "evidence/windows-readiness.png")?;
-        workflow::pull_png(run, image, &destination)
+        workflow::pull_png(run, image, &destination, Some((self.width, self.height)))
             .map_err(|_| Error::blocked("pull-screenshot"))?;
         if destination.symlink_metadata()?.len() < 1024 {
             return Err(Error::blocked("local-screenshot"));

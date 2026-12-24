@@ -366,7 +366,7 @@ pub fn blocked_evidence(run: &Run, index: u64) -> Result<()> {
     };
     let shot_ok = !png.try_exists()?
         && inspect(&["/usr/bin/scrot", "--overwrite", &remote]).is_some()
-        && workflow::pull_png(run, &remote, &png).is_ok();
+        && workflow::pull_png(run, &remote, &png, None).is_ok();
     let list_ok = !list.try_exists()?
         && inspect(&[&linux_ui(), "windows", "--json"])
             .and_then(|output| serde_json::from_slice::<Value>(&output.stdout).ok())

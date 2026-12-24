@@ -130,7 +130,7 @@ exit "$MOCK_BRIDGE_STATUS"
     def observation(tree: dict, path: str) -> dict:
         window = tree["windows"][0]
         shot = dict(hwnd=window["hwnd"], windowTitle=window["title"],
-                    filePath=path, width=800, height=600)
+                    filePath=path, width=1426, height=893, processId=5150)
         return dict(hwnd=window["hwnd"], title=window["title"],
                     inspect=json.dumps(tree), screenshot=json.dumps(shot))
 

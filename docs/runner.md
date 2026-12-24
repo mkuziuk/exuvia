@@ -149,7 +149,7 @@ Aliases match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`. Values must be single-line UTF-
 Use this sequence exactly on every supported guest, including Windows:
 
 1. Capture and persist the empty form as the normal screenshot and accessibility JSON. Inspect the PNG with `view_image`.
-2. Select one actionable element whose `role_description` is exactly `secure text field`.
+2. Select one actionable element whose `role_description` is exactly `secure text field`. Use the same `--app` as the observation. The controller checks `data.application_name` on macOS and `data.app` on Linux and Windows before lookup. Capture a fresh empty form if an older snapshot lacks the application identity.
 3. Enter the explicitly authorized alias without exposing its value:
 
    ```bash
