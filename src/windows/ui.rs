@@ -86,6 +86,15 @@ fn see(run: &Run, timeout: u64, args: &[&str]) -> Result<Value> {
     let node = one_window(&tree["windows"])?;
     let inspected = Window::parse(node)?;
     let pid = image["processId"].as_u64().filter(|n| *n > 0);
+    let state = run.state()?;
+    // A no-wait launch has no proven window. A name match alone could
+    // resolve to the old process when both instances are still running.
+    if state.get("windows_hwnd") == Some(&Value::Null)
+        && let Some(launched) = state["launched_app"].as_str()
+        && pid.map(|n| n.to_string()).as_deref() != Some(launched)
+    {
+        return Err(invalid());
+    }
     if (!title.is_empty() && title != window.title)
         || (app.bytes().all(|c| c.is_ascii_digit())
             && !pid.is_some_and(|n| app.parse::<u64>() == Ok(n)))
@@ -207,6 +216,12 @@ fn launch(run: &Run, timeout: u64, args: &[&str]) -> Result<Value> {
         "exec"
     };
     let deadline = Instant::now() + Duration::from_secs(timeout);
+    // Retire the old HWND before dispatch. A failed or no-wait launch
+    // must not silently send input to the previous instance.
+    run.update(
+        json!({"windows_hwnd":null, "windows_window_title":null, "windows_app":null,
+        "app_launched":false, "app_launched_at":null, "launched_app":null, "launch_token":null}),
+    )?;
     let response = bridge(run, timeout, action, &[executable], None);
     if action == "launch" {
         let failed;
@@ -319,10 +334,14 @@ fn winapp(run: &Run, timeout: u64, command: &str, options: &[&str]) -> Result<Va
         .filter(|h| !h.is_null())
         .map(hwnd)
         .transpose()?;
-    if let Some(handle) = &target
-        && !matches!(command, "status" | "list-windows")
-    {
-        bind_target(&mut args, handle)?;
+    if !matches!(command, "status" | "list-windows") {
+        if let Some(handle) = &target {
+            bind_target(&mut args, handle)?;
+        } else if state.get("windows_hwnd").is_some() {
+            return Err(Error::blocked(
+                "observe the newly launched Windows app before targeting its window",
+            ));
+        }
     }
     if !args.contains(&"--json") {
         args.push("--json");
@@ -356,6 +375,7 @@ fn winapp(run: &Run, timeout: u64, command: &str, options: &[&str]) -> Result<Va
         }
         selected.persist(run, "")?;
     } else if command == "list-windows"
+        && state.get("windows_hwnd").is_none()
         && let Ok(one) = one_window(windows)
         && let Ok(window) = Window::parse(one)
     {

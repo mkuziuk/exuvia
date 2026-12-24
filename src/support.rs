@@ -124,11 +124,15 @@ impl StagedArtifact {
                 .as_object_mut()
                 .ok_or_else(|| Error::blocked("invalid run state"))?;
             record.insert("install_pending".into(), json!(self.started_at));
+            // A missing token is compatible with a manual install-only run.
+            // A null token means an earlier launch now needs to be repeated.
+            if record.get("app_launched") == Some(&Value::Bool(true)) {
+                record.insert("launch_token".into(), Value::Null);
+            }
             for key in [
                 "app_launched",
                 "app_launched_at",
                 "launched_app",
-                "launch_token",
                 "windows_hwnd",
                 "windows_window_title",
                 "windows_app",

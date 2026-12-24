@@ -235,6 +235,18 @@ exuvia install --run-id "$id" --artifact "$temp/all.deb" >/dev/null
 jq -e '(.app_launched or .launched_app or .app_launched_at or .launch_token) | not' "$(state_path "$id")" >/dev/null
 expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Stale
 
+# The individual commands carry the same obligation once a launch has
+# occurred. A replacement can reuse the same token without being launched.
+id=$(new_run_for linux manual-replacement)
+exuvia up --run-id "$id" >/dev/null
+exuvia install --run-id "$id" --artifact "$temp/all.deb" >/dev/null
+token=$(jq -er .installed_app "$(state_path "$id")")
+exuvia ui --run-id "$id" -- app launch "$token" --json >/dev/null
+exuvia observe --run-id "$id" --name first >/dev/null
+exuvia install --run-id "$id" --artifact "$temp/all.deb" >/dev/null
+expect_exit 2 exuvia finish --run-id "$id" --status PASS_WITH_RETRY --summary Stale
+jq -e '.outcome == "BLOCKED" and .status == "deleted"' "$(state_path "$id")" >/dev/null
+
 # A dropped reply is different from a transfer failure. The installer
 # already ran, so even a new launch of the old token proves no checksum.
 id=$(new_run_for linux dropped-receipt)

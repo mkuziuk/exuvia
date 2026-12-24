@@ -611,6 +611,16 @@ jq -se --arg token "$token" 'length == 1 and .[0].action == "launch" and .[0].ar
   "$mock_root/windows-bridge-requests" >/dev/null
 jq -se 'length == 3 and .[1].window_count == 2 and all(.[][]; type == "number")' \
   "$(result_for "$install_id")/windows-launch-probes.jsonl" >/dev/null
+
+# A no-wait relaunch loses the first instance's HWND. Neither an unscoped
+# inventory nor a same-title observation of that process can restore it.
+MOCK_LAUNCH_PATCH='{"output":{"processId":7777}}' "${launch[@]}" >/dev/null
+jq -e '.launched_app == "7777" and .windows_hwnd == null and .windows_app == null' "$(state_path "$install_id")" >/dev/null
+exuvia ui --run-id "$install_id" -- list-windows --json >/dev/null
+expect_exit 2 exuvia ui --run-id "$install_id" -- see --app MaclabFixture --path 'C:\Temp\old.png' --json
+: > "$mock_root/windows-bridge-requests"
+expect_exit 2 exuvia ui --run-id "$install_id" -- invoke SubmitButton --json
+[[ ! -s "$mock_root/windows-bridge-requests" ]]
 : > "$mock_root/windows-bridge-requests"
 exuvia ui --run-id "$install_id" --timeout 90 -- app launch "$token" --wait-until-ready --json \
   | jq -e '.data.hwnd == "0x00123456" and .data.processId == 5150' >/dev/null

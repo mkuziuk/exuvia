@@ -235,10 +235,11 @@ fn pass_blocker(s: &Value, video_valid: bool) -> Option<&'static str> {
     if !timestamp("ready_at") {
         return Some("Guest readiness was never confirmed.");
     }
-    if s.get("app_start_requested_at").is_some() || s.get("app_start_completed_at").is_some() {
+    let start =
+        s.get("app_start_requested_at").is_some() || s.get("app_start_completed_at").is_some();
+    if start || (s.get("launch_token").is_some() && s.get("installed_app").is_some()) {
         let token = |key: &str| s[key].as_str().is_some_and(|v| !v.trim().is_empty());
-        if !timestamp("app_start_requested_at")
-            || !timestamp("app_start_completed_at")
+        if (start && (!timestamp("app_start_requested_at") || !timestamp("app_start_completed_at")))
             || s["app_launched"] != true
             || !timestamp("app_launched_at")
             || !token("installed_app")
