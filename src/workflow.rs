@@ -105,14 +105,25 @@ pub(crate) fn installed_field<'a>(output: &'a str, prefix: &str) -> Result<&'a s
 }
 
 pub fn ui(run: &Run, timeout: u64, args: &[&str]) -> Result<Vec<u8>> {
-    let response = send_ui(run, timeout, args, None)?;
-    if run.platform == Platform::Windows && args.starts_with(&["see"]) {
+    let see = args.starts_with(&["see"]);
+    let mut response = send_ui(run, timeout, args, None).map_err(|mut error| {
+        // A caller can redirect stdout to an evidence file even when SSH
+        // fails after returning a complete, successful-looking JSON reply.
+        if see && !error.stdout.is_empty() && args.contains(&"--json") {
+            error.stdout = checkpoint::rejected(&error.stdout).to_string().into_bytes();
+        }
+        error
+    })?;
+    if run.platform == Platform::Windows && see {
         let reply = crate::json::parse_ui(&response.bytes)?;
         let data = &reply["data"];
         let app = data["app"]
             .as_str()
             .ok_or_else(|| Error::blocked("missing Windows app"))?;
         windows::confirm_observation(run, app, &data["windows"])?;
+    }
+    if see && let Some(digest) = checkpoint::prepare_form(&mut response.bytes)? {
+        run.update(json!({"secure_snapshot_sha256":digest}))?;
     }
     Ok(response.bytes)
 }

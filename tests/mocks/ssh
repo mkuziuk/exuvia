@@ -26,7 +26,21 @@ elif [[ "$joined" == *'permissions status --json'* && "$joined" != *'--all-sourc
 elif [[ "$joined" == *'peekaboo see '* ]]; then
   image=${joined##*--path }
   image=${image%% *}
-  if [[ "$joined" == *'--mode screen'* ]]; then
+  if [[ "$image" == /tmp/login-form.png ]]; then
+    /usr/bin/jq -n --arg image "$image" '{
+      success:true,
+      data:{
+        screenshot_raw:$image, snapshot_id:"snapshot-login",
+        application_name:"Maclab Fixture",
+        window_title:"Maclab Fixture",
+        ui_elements:[
+          {id:"elem-secure",is_actionable:true,role_description:"secure text field",bounds:{x:100,y:200,width:300,height:30}},
+          {id:"elem-plain",is_actionable:true,role_description:"text field",bounds:{x:100,y:100,width:300,height:30}},
+          {id:"elem-disabled",is_actionable:false,role_description:"secure text field",bounds:{x:100,y:200,width:300,height:30}}
+        ]
+      }
+    }'
+  elif [[ "$joined" == *'--mode screen'* ]]; then
     app=Finder
     dialog=false
     elements='[]'

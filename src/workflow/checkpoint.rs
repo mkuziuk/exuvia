@@ -62,10 +62,6 @@ pub fn observe(run: &Run, name: &str, app: &str, title: &str, window: &str) -> R
         }
         Ok(())
     })?;
-    if run.platform == Platform::Windows {
-        crate::windows::confirm_observation(run, app, &data.windows)?;
-    }
-
     let mut controls = data.ui_elements.iter().filter_map(control);
     let shown: Vec<_> = controls.by_ref().take(32).collect();
     Ok(json!({
@@ -73,6 +69,42 @@ pub fn observe(run: &Run, name: &str, app: &str, title: &str, window: &str) -> R
         "snapshot_id":data.snapshot_id, "screenshot":checkpoint.png,
         "accessibility":checkpoint.png.with_extension("json"), "controls":shown, "remaining":controls.count()
     }))
+}
+
+/// Drivers can reuse snapshot IDs or even return identical trees across
+/// launches. Give each accepted form a fresh identity and keep only its
+/// digest in run state. The caller publishes that digest after verification.
+pub(super) fn prepare_form(bytes: &mut Vec<u8>) -> Result<Option<String>> {
+    let Ok(mut reply) = crate::json::parse_ui(bytes) else {
+        return Ok(None); // Plain driver output cannot authorize a field.
+    };
+    if reply["success"] != true
+        || reply.get("checkpoint_rejected").is_some()
+        || !reply["data"]["ui_elements"]
+            .as_array()
+            .is_some_and(|elements| {
+                elements.iter().any(|e| {
+                    e["role_description"] == "secure text field" && e["is_actionable"] == true
+                })
+            })
+    {
+        return Ok(None);
+    }
+    reply["exuvia_capture_id"] = json!(uuid::Uuid::new_v4().to_string());
+    *bytes = serde_json::to_vec(&reply)?;
+    let digest = crate::sha256(bytes);
+    bytes.push(b'\n');
+    Ok(Some(digest))
+}
+
+pub(super) fn rejected(bytes: &[u8]) -> Value {
+    let mut failed = crate::json::parse_ui(bytes)
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    failed["success"] = json!(false);
+    failed["checkpoint_rejected"] = json!(true);
+    failed
 }
 
 pub(super) fn same_id(value: &Value, id: &str) -> bool {
@@ -205,20 +237,26 @@ impl<'a> Checkpoint<'a> {
         directory.verify(&receipt, &file)?;
         match result {
             Ok(data) => {
-                file.write_all(bytes)?;
+                let mut bytes = response?.bytes;
+                let form = prepare_form(&mut bytes)?;
+                file.write_all(&bytes)?;
                 directory.verify(&receipt, &file)?;
+                if run.platform == Platform::Windows {
+                    let app = data
+                        .app
+                        .as_deref()
+                        .ok_or_else(|| Error::blocked("missing Windows app"))?;
+                    crate::windows::confirm_observation(run, app, &data.windows)?;
+                }
+                if let Some(digest) = form {
+                    run.update(json!({"secure_snapshot_sha256":digest}))?;
+                }
                 Ok(data)
             }
             Err(error) => {
                 // Retain the observation for diagnosis, explicitly marked as
                 // rejected even when the driver reported success.
-                let mut failed = crate::json::parse_ui(bytes)
-                    .ok()
-                    .filter(Value::is_object)
-                    .unwrap_or_else(|| json!({}));
-                failed["success"] = json!(false);
-                failed["checkpoint_rejected"] = json!(true);
-                serde_json::to_writer(file, &failed)?;
+                serde_json::to_writer(file, &rejected(bytes))?;
                 Err(error)
             }
         }

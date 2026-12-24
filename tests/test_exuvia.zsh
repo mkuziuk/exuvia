@@ -163,19 +163,7 @@ exuvia report --run-id "$run_id" --status PASS_WITH_RETRY --summary 'Mock functi
 secret_id=$(new_run)
 secret_result=$(/usr/bin/jq -r .result_dir "$state/runs/$secret_id/state.json")
 exuvia up --run-id "$secret_id" >/dev/null
-/usr/bin/jq -n '{
-  success:true,
-  data:{
-    snapshot_id:"snapshot-login",
-    application_name:"Maclab Fixture",
-    window_title:"Maclab Fixture",
-    ui_elements:[
-      {id:"elem-secure",is_actionable:true,role_description:"secure text field",bounds:{x:100,y:200,width:300,height:30}},
-      {id:"elem-plain",is_actionable:true,role_description:"text field",bounds:{x:100,y:100,width:300,height:30}},
-      {id:"elem-disabled",is_actionable:false,role_description:"secure text field",bounds:{x:100,y:200,width:300,height:30}}
-    ]
-  }
-}' > "$secret_result/evidence/login-form.json"
+exuvia ui --run-id "$secret_id" -- see --app 'Maclab Fixture' --json --path /tmp/login-form.png > "$secret_result/evidence/login-form.json"
 print -r -- '{malformed' > "$secret_result/evidence/malformed.json"
 
 type_base=(secret type --run-id "$secret_id" --name fixture.password --app 'Maclab Fixture')
@@ -256,11 +244,10 @@ wait "$controller" || rc=$?
 jq -e '.secret_cleanup == "unsafe" and .status == "deleted"' "$state/runs/$secret_id/state.json" >/dev/null
 
 next_secret_run() {
-  local form="$secret_result/evidence/login-form.json"
   secret_id=$(new_run)
   secret_result=$(jq -r .result_dir "$state/runs/$secret_id/state.json")
   exuvia up --run-id "$secret_id" >/dev/null
-  cp "$form" "$secret_result/evidence/login-form.json"
+  exuvia ui --run-id "$secret_id" -- see --app 'Maclab Fixture' --json --path /tmp/login-form.png > "$secret_result/evidence/login-form.json"
   type_args=(secret type --run-id "$secret_id" --name fixture.password --app 'Maclab Fixture'
     --snapshot evidence/login-form.json --element-id elem-secure)
 }
@@ -306,7 +293,7 @@ expect_exit 1 /usr/bin/grep -R -Fq -- "$sentinel" "$secret_result"
 unsafe_id=$(new_run)
 unsafe_result=$(/usr/bin/jq -r .result_dir "$state/runs/$unsafe_id/state.json")
 exuvia up --run-id "$unsafe_id" >/dev/null
-/bin/cp "$secret_result/evidence/login-form.json" "$unsafe_result/evidence/login-form.json"
+exuvia ui --run-id "$unsafe_id" -- see --app 'Maclab Fixture' --json --path /tmp/login-form.png > "$unsafe_result/evidence/login-form.json"
 expect_exit 2 env MOCK_SECRET_TYPE_FAIL=1 MOCK_SECRET_CLEAR_FAIL=1 "$MACLAB_HOME/bin/exuvia" secret type --run-id "$unsafe_id" --name fixture.password --app 'Maclab Fixture' --snapshot evidence/login-form.json --element-id elem-secure
 [[ "$(/usr/bin/jq -r .status "$state/runs/$unsafe_id/state.json")" == deleted ]]
 expect_exit 1 /usr/bin/grep -Fxq "$(/usr/bin/jq -r .vm_name "$state/runs/$unsafe_id/state.json")" "$mock_root/vms"

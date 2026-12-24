@@ -281,7 +281,7 @@ secret_id=linux-secret
 new_run_for linux "$secret_id" >/dev/null
 exuvia up --run-id "$secret_id" >/dev/null
 secret_result=$(result_for "$secret_id")
-"$MACLAB_HOME/tests/mocks/linux-ui" see > "$secret_result/evidence/login-form.json"
+exuvia ui --run-id "$secret_id" -- see --app 'Maclab Fixture' --json --path /tmp/login-form.png > "$secret_result/evidence/login-form.json"
 # Leave an unpublished journal stream behind by killing the collector.
 cat > "$temp/journal-crash" <<'MOCK'
 #!/bin/zsh
@@ -384,7 +384,7 @@ unsafe_id=linux-secret-unsafe
 new_run_for linux "$unsafe_id" >/dev/null
 exuvia up --run-id "$unsafe_id" >/dev/null
 unsafe_result=$(result_for "$unsafe_id")
-/bin/cp "$secret_result/evidence/login-form.json" "$unsafe_result/evidence/login-form.json"
+exuvia ui --run-id "$unsafe_id" -- see --app 'Maclab Fixture' --json --path /tmp/login-form.png > "$unsafe_result/evidence/login-form.json"
 unsafe_vm=$(/usr/bin/jq -r .vm_name "$(state_path "$unsafe_id")")
 expect_exit 2 env MOCK_SECRET_TYPE_FAIL=1 MOCK_SECRET_CLEAR_FAIL=1 \
   "$MACLAB_HOME/bin/exuvia" secret type --run-id "$unsafe_id" --name fixture.password \

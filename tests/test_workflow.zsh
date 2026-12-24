@@ -334,6 +334,7 @@ done
 # already ran, so even a new launch of the old token proves no checksum.
 id=$(new_run_for linux dropped-receipt)
 exuvia start --run-id "$id" --artifact "$temp/all.deb" >/dev/null
+exuvia observe --run-id "$id" --name before-install >/dev/null
 cat > "$temp/lost-receipt" <<'MOCK'
 #!/bin/zsh
 set -eu
@@ -350,6 +351,10 @@ work="$temp" MACLAB_SSH_BIN="$temp/lost-receipt" expect_exit 255 exuvia install 
 cmp "$mock_root/linux-upload" "$temp/second.deb"
 assert_file_contains "$temp/receipt" INSTALLED_APP=
 jq -e '.install_pending and (.app_launched | not) and (.artifact | endswith("/all.deb"))' "$(state_path "$id")" >/dev/null
+: > "$mock_root/security-args"
+expect_exit 2 exuvia secret type --run-id "$id" --name fixture.password --app 'Maclab Fixture' \
+  --snapshot evidence/before-install.json --element-id atspi:0/1/4
+[[ ! -s "$mock_root/security-args" ]]
 expect_exit 2 exuvia ui --run-id "$id" -- app launch "$(jq -r .installed_app "$(state_path "$id")")" --json
 : > "$mock_root/scp-commands"
 expect_exit 2 exuvia install --run-id "$id" --artifact "$temp/all.deb"
@@ -357,6 +362,41 @@ expect_exit 2 exuvia install --run-id "$id" --artifact "$temp/all.deb"
 cmp "$mock_root/linux-upload" "$temp/second.deb"
 expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Unconfirmed
 assert_file_contains "$(result_for "$id")/report.md" 'last guest installation was never confirmed'
+
+# A manual capture can return a complete JSON document before SSH fails.
+# The failed output must not authorize lookup. Reinstall and relaunch can
+# also return the very same driver snapshot ID for a different process.
+id=$(new_run_for linux retired-form)
+exuvia start --run-id "$id" --artifact "$temp/all.deb" >/dev/null
+result=$(result_for "$id")
+cat > "$temp/lost-form" <<'MOCK'
+#!/bin/zsh
+"$MACLAB_HOME/tests/mocks/ssh-linux" "$@"
+[[ "$*" != *' see '* ]] || exit 255
+MOCK
+chmod +x "$temp/lost-form"
+field=(--run-id "$id" --app 'Maclab Fixture' --element-id atspi:0/1/4)
+enter=(secret type --name fixture.password "${field[@]}")
+rc=0
+MACLAB_SSH_BIN="$temp/lost-form" exuvia ui --run-id "$id" -- see --app 'Maclab Fixture' --json --path /tmp/form.png \
+  > "$result/evidence/failed.json" 2>/dev/null || rc=$?
+[[ $rc == 255 ]]
+jq -e '.success == false and .checkpoint_rejected and .data.snapshot_id' "$result/evidence/failed.json" >/dev/null
+expect_exit 2 exuvia "${enter[@]}" --snapshot evidence/failed.json
+exuvia observe --run-id "$id" --name first-form >/dev/null
+exuvia install --run-id "$id" --artifact "$temp/second.deb" >/dev/null
+token=$(jq -er .installed_app "$(state_path "$id")")
+expect_exit 2 exuvia "${enter[@]}" --snapshot evidence/first-form.json
+exuvia ui --run-id "$id" -- app launch "$token" --json >/dev/null
+expect_exit 2 exuvia "${enter[@]}" --snapshot evidence/first-form.json
+exuvia observe --run-id "$id" --name fresh-form >/dev/null
+expect_exit 2 exuvia "${enter[@]}" --snapshot evidence/first-form.json
+[[ ! -s "$mock_root/security-args" && ! -s "$mock_root/secret-stdin" ]]
+exuvia "${enter[@]}" --snapshot evidence/fresh-form.json >/dev/null
+exuvia ui --run-id "$id" -- app launch "$token" --json >/dev/null
+expect_exit 2 exuvia secret clear "${field[@]}" --snapshot evidence/fresh-form.json
+[[ ! -s "$mock_root/secret-clear-argv" && ! -e "$state/active/linux" ]]
+jq -e '.status == "deleted" and .secret_cleanup == "unsafe"' "$(state_path "$id")" >/dev/null
 
 # A refused destination is not owned, even when it matches the run identity.
 id=$(new_run_for linux collision)

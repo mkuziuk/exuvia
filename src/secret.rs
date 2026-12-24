@@ -134,6 +134,7 @@ struct Field<'a> {
     id: &'a str,
     title: &'a str,
     snapshot: &'a str,
+    capture: &'a str,
     x: i32,
     y: i32,
     hwnd: Option<String>,
@@ -212,6 +213,9 @@ impl<'a> Field<'a> {
             id,
             title,
             snapshot: snapshot_id,
+            capture: snapshot["exuvia_capture_id"]
+                .as_str()
+                .ok_or_else(invalid_field)?,
             x: center(&bounds["x"], &bounds["width"])?,
             y: center(&bounds["y"], &bounds["height"])?,
             hwnd,
@@ -222,6 +226,7 @@ impl<'a> Field<'a> {
     // Never persist the form, UI labels, coordinates or the entered value.
     fn identity(&self) -> String {
         let target = json!([
+            self.capture,
             self.app,
             self.snapshot,
             self.title,
@@ -356,7 +361,13 @@ fn clear(run: &Run, target: Option<&Field<'_>>) -> Result<()> {
     Ok(())
 }
 
-fn read_snapshot(run: &Run, app: &str, snapshot: &str, element_id: &str) -> Result<Value> {
+fn read_snapshot(
+    run: &Run,
+    state: &Value,
+    app: &str,
+    snapshot: &str,
+    element_id: &str,
+) -> Result<Value> {
     if !run.has_results() {
         return Err(invalid_field());
     }
@@ -378,6 +389,14 @@ fn read_snapshot(run: &Run, app: &str, snapshot: &str, element_id: &str) -> Resu
         return Err(Error::usage("secret snapshot does not exist"));
     }
     let bytes = std::fs::read(path).map_err(|_| invalid_field())?;
+    if state.get("install_pending").is_some()
+        || state.get("launch_token") == Some(&Value::Null)
+        || state["secure_snapshot_sha256"] != crate::sha256(bytes.trim_ascii_end())
+    {
+        return Err(Error::blocked(
+            "capture a fresh secure form for the current application",
+        ));
+    }
     crate::json::parse_ui(&bytes).map_err(|_| invalid_field())
 }
 
@@ -389,7 +408,7 @@ pub fn action(
     name: Option<&str>,
 ) -> Result<()> {
     let state = run.state()?;
-    let snapshot = read_snapshot(run, app, snapshot, element_id);
+    let snapshot = read_snapshot(run, &state, app, snapshot, element_id);
     let Some(name) = name else {
         // A stale target is just as uncertain as a failed clear request.
         // Never type into a different window in an attempt to recover.
@@ -517,7 +536,7 @@ mod tests {
     fn windows_field_must_still_belong_to_the_observed_window() {
         let state =
             json!({"windows_app":"App","windows_hwnd":"42", "windows_window_title":"Title"});
-        let mut snapshot = json!({"success": true, "data": {
+        let mut snapshot = json!({"success": true, "exuvia_capture_id":"capture", "data": {
             "app":"App", "snapshot_id":"id", "window_title":"Title", "windows":[{"hwnd":42,"title":"Title"}],
             "ui_elements":[{
                 "id":"Login", "automation_id":"Login", "is_actionable":true,

@@ -32,12 +32,16 @@ new_form() {
     jq -r .vm_name "$record" >> "$mock_root/vms"
   fi
   snapshot="$result/evidence/form.json"
-  jq -n '
+  jq -cj -n '
     def field($name; $x):
       {id:$name, automation_id:$name, is_actionable:true, role_description:"secure text field",
        window_hwnd:42, bounds:{x:$x,y:200,width:60,height:30}};
-    {success:true, data:{snapshot_id:"form-id", app:"Fixture", application_name:"Fixture", window_title:"Fixture",
+    {success:true, exuvia_capture_id:"mock", data:{snapshot_id:"form-id", app:"Fixture", application_name:"Fixture", window_title:"Fixture",
       windows:[{hwnd:42,title:"Fixture"}], ui_elements:[field("ControlA";10),field("ControlB";110)]}}' > "$snapshot"
+  # These synthetic two-field forms bypass the UI mocks. Supply the same
+  # receipt that an accepted observation would have recorded.
+  jq --arg hash "$(shasum -a 256 "$snapshot" | cut -d' ' -f1)" '.secure_snapshot_sha256=$hash' "$record" > "$record.tmp"
+  mv "$record.tmp" "$record"
   field_args=(--run-id "$id" --app Fixture --snapshot evidence/form.json)
   : > "$mock_root/secret-clear-argv"
 }

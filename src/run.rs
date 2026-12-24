@@ -318,7 +318,12 @@ impl Run {
         if launching || record.get("app_launched") == Some(&Value::Bool(true)) {
             record.insert("launch_token".into(), Value::Null);
         }
-        for key in ["app_launched", "app_launched_at", "launched_app"] {
+        for key in [
+            "app_launched",
+            "app_launched_at",
+            "launched_app",
+            "secure_snapshot_sha256",
+        ] {
             record.remove(key);
         }
         if self.platform == Platform::Windows {

@@ -773,8 +773,8 @@ for fault in MOCK_WINDOWS_SECRET_TYPE_FAIL MOCK_WINDOWS_WRONG_SECRET_ACK; do
   update_state "$unsafe_id" '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at |
     .windows_app = "MaclabFixture" | .windows_hwnd = "0x00123456" | .windows_window_title = "Maclab Fixture"'
   unsafe_result=$(result_for "$unsafe_id")
-  /bin/cp "$secret_result/evidence/login-form.json" "$unsafe_result/evidence/login-form.json"
   prepare_mock_windows_vm "$unsafe_id"
+  exuvia ui --run-id "$unsafe_id" -- see --app MaclabFixture --window-title 'Maclab Fixture' --path 'C:\Temp\fixture.png' --json > "$unsafe_result/evidence/login-form.json"
   expect_exit 2 env "$fault=1" \
     "$MACLAB_HOME/bin/exuvia" secret type --run-id "$unsafe_id" --name fixture.password \
     --app MaclabFixture --snapshot evidence/login-form.json --element-id PasswordInput
@@ -790,8 +790,8 @@ stale_id=windows-stale-secret
 new_run_for windows "$stale_id" >/dev/null
 update_state "$stale_id" '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at |
   .windows_app = "MaclabFixture" | .windows_hwnd = "0x00123456" | .windows_window_title = "Maclab Fixture"'
-cp "$secret_result/evidence/login-form.json" "$(result_for "$stale_id")/evidence/login-form.json"
 prepare_mock_windows_vm "$stale_id"
+exuvia ui --run-id "$stale_id" -- see --app MaclabFixture --window-title 'Maclab Fixture' --path 'C:\Temp\fixture.png' --json > "$(result_for "$stale_id")/evidence/login-form.json"
 field=(--run-id "$stale_id" --app MaclabFixture --snapshot evidence/login-form.json --element-id PasswordInput)
 exuvia secret type --name fixture.password "${field[@]}" >/dev/null
 update_state "$stale_id" '.windows_window_title = "Changed"'

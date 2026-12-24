@@ -248,9 +248,7 @@ for platform in macos windows; do
     : > "$mock_root/windows-argv-lines"
   else
     app='Maclab Fixture' element=elem-secure
-    jq -n '{success:true, data:{snapshot_id:"snapshot-login",application_name:"Maclab Fixture",window_title:"Maclab Fixture",
-      ui_elements:[{id:"elem-secure",is_actionable:true,role_description:"secure text field",
-      bounds:{x:100,y:200,width:300,height:30}}]}}' > "$result/evidence/login-form.json"
+    exuvia ui --run-id "$id" -- see --app 'Maclab Fixture' --json --path /tmp/login-form.png > "$result/evidence/login-form.json"
   fi
   exuvia secret type --run-id "$id" --name fixture.password --app "$app" \
     --snapshot evidence/login-form.json --element-id "$element" >/dev/null
@@ -267,7 +265,7 @@ done
 
 new_case linux credential --record-video
 start_capture
-"$MACLAB_HOME/tests/mocks/linux-ui" see > "$result/evidence/login-form.json"
+exuvia ui --run-id "$id" -- see --app 'Maclab Fixture' --json --path /tmp/login-form.png > "$result/evidence/login-form.json"
 type_args=(secret type --run-id "$id" --name fixture.password --app 'Maclab Fixture'
   --snapshot evidence/login-form.json --element-id atspi:0/1/4)
 # A failed lookup cannot undo omission or restart recording. Allow a retry
@@ -305,7 +303,7 @@ new_case linux lost-ack --record-video
 start_capture
 touch "$MOCK_VIDEO_DIR/no-ack"
 /bin/rm -f "$mock_root/security-args" "$mock_root/secret-stdin"
-"$MACLAB_HOME/tests/mocks/linux-ui" see > "$result/evidence/login-form.json"
+exuvia ui --run-id "$id" -- see --app 'Maclab Fixture' --json --path /tmp/login-form.png > "$result/evidence/login-form.json"
 expect_exit 2 exuvia secret type --run-id "$id" --name fixture.password --app 'Maclab Fixture' \
   --snapshot evidence/login-form.json --element-id atspi:0/1/4
 [[ ! -e "$mock_root/security-args" && ! -e "$mock_root/secret-stdin" ]]
