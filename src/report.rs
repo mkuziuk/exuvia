@@ -325,7 +325,7 @@ pub fn report(
     } else {
         summary.to_owned()
     };
-    let checksum = artifact_checksum(&s, &run.result)?;
+    let checksum = artifact_checksum(&s, run.results()?)?;
     let mut sections = vec![
         format!("# Exuvia report: {outcome}"),
         summary,
@@ -341,8 +341,8 @@ pub fn report(
         ),
         None => "## Evidence".into(),
     });
-    timeline::render(&run.id, &run.result)?;
-    let saved = safe_relative(&run.result, "executed-request.md")?;
+    timeline::render(&run.id, run.results()?)?;
+    let saved = safe_relative(run.results()?, "executed-request.md")?;
     if let Some(path) = request
         && path.canonicalize()? != saved
     {
@@ -356,7 +356,7 @@ pub fn report(
     sections.push(links.join("\n"));
     sections.push("See `evidence/`, `install/`, `logs/`, and the platform readiness JSON files beside this report.\n".into());
 
-    let output = run.result.join("report.md");
+    let output = run.results()?.join("report.md");
     atomic_write(&output, sections.join("\n\n").as_bytes())?;
     run.update(json!({"outcome": outcome, "reported_at": now()}))?;
     writeln!(io::stdout(), "{}", output.display())?;

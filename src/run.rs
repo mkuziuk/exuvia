@@ -3,7 +3,7 @@
 use std::{
     fs::{self, File, OpenOptions},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Mutex,
 };
 
@@ -36,13 +36,12 @@ pub struct Run {
     pub id: String,
     pub config: Config,
     pub file: PathBuf,
-    pub result: PathBuf,
+    result: PathBuf,
     pub platform: Platform,
     pub backend: Backend,
     pub host: String,
     pub linux_x64: bool,
-    unavailable_result: Option<PathBuf>,
-    result_identity: Option<Value>,
+    result_identity: Option<(File, Value)>,
     directory: File,
     writer: Mutex<()>,
 }
@@ -179,40 +178,34 @@ impl Run {
             .try_lock()
             .map_err(|e| Error::blocked(format!("cannot claim run {id} for this command: {e}")))?;
         let record = read_json(&file)?;
-        let (target, linux_x64, mut result) = Header::parse(&record, id)?;
+        let (target, linux_x64, result) = Header::parse(&record, id)?;
         if target.backend == Backend::Fusion {
             cfg.validate_state_root()?;
         }
-        let result_identity = result
-            .symlink_metadata()
+        // Keep the original directory open so its inode cannot be recycled
+        // while a slow hypervisor command or transfer is running.
+        let result_identity = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&result)
             .ok()
-            .filter(|m| m.is_dir())
             .filter(|_| {
                 result
                     .canonicalize()
                     .is_ok_and(|p| p.as_os_str() == result.as_os_str())
             })
-            .map(|m| directory_id(&m))
-            .filter(|id| {
+            .and_then(|dir| dir.metadata().ok().map(|m| (dir, directory_id(&m))))
+            .filter(|(_, id)| {
                 record
                     .get("result_directory")
                     .is_none_or(|saved| id == saved)
             });
-        let unavailable_result = if result_identity.is_some() {
-            None
-        } else {
-            Some(std::mem::replace(
-                &mut result,
-                file.parent().unwrap().to_owned(),
-            ))
-        };
         Ok(Self {
             id: id.into(),
             file,
             config: cfg.clone(),
             directory,
             result,
-            unavailable_result,
             result_identity,
             platform: target.platform,
             backend: target.backend,
@@ -223,11 +216,24 @@ impl Run {
     }
 
     pub fn has_results(&self) -> bool {
-        self.result_identity.as_ref().is_some_and(|id| {
+        self.result_identity.as_ref().is_some_and(|(_, id)| {
             self.result
                 .symlink_metadata()
                 .is_ok_and(|m| m.is_dir() && *id == directory_id(&m))
         })
+    }
+
+    /// Recheck the directory at the point of use, including after child
+    /// processes return. A replaced path conveys no authority to write.
+    pub fn results(&self) -> Result<&Path> {
+        self.has_results()
+            .then_some(self.result.as_path())
+            .ok_or_else(|| Error::blocked("original evidence directory is unavailable"))
+    }
+
+    pub fn recovery_dir(&self) -> &Path {
+        self.results()
+            .unwrap_or_else(|_| self.file.parent().unwrap())
     }
 
     /// Noninteractive hypervisor tools never read stdin. Give them a duplicate
@@ -243,7 +249,7 @@ impl Run {
             || target.backend != self.backend
             || target.host != self.host
             || linux_x64 != self.linux_x64
-            || &result != self.unavailable_result.as_ref().unwrap_or(&self.result)
+            || result != self.result
         {
             return Err(Error::blocked(
                 "recorded execution mode changed during command",
@@ -273,7 +279,7 @@ impl Run {
         // A shell-created record lacks this field. Pin its original evidence
         // on the first update, without ever adopting a replacement on recovery.
         if record.get("result_directory").is_none()
-            && let Some(id) = &self.result_identity
+            && let Some((_, id)) = &self.result_identity
         {
             record["result_directory"] = id.clone();
         }
@@ -400,13 +406,19 @@ impl Run {
         if self.status()? != Status::Starting || !extra.is_object() {
             return Err(Error::blocked("cannot mark a guest ready before startup"));
         }
+        self.results()?;
         extra["status"] = json!(Status::Running);
         extra["ready_at"] = json!(now());
         self.update(extra)
     }
 
     pub fn event(&self, title: &str, description: &str, outcome: Outcome) -> Result<()> {
-        timeline::add(&self.id, &self.result, title, description, outcome, "", "")
+        let dir = if crate::signals::cleaning() {
+            self.recovery_dir()
+        } else {
+            self.results()?
+        };
+        timeline::add(&self.id, dir, title, description, outcome, "", "")
     }
 }
 

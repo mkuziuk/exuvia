@@ -74,7 +74,7 @@ pub fn up(run: &Run) -> Result<()> {
             "RUN_ID={}\nVM_NAME={}\nIP={ip}\nRESULT_DIR={}",
             run.id,
             identity.vm,
-            run.result.display()
+            run.results()?.display()
         )?;
         Ok(())
     };
@@ -85,7 +85,7 @@ pub fn up(run: &Run) -> Result<()> {
             // Optional diagnostics must never prevent an attempted teardown.
             let reason = &failure.message;
             let _ = atomic_write(
-                &run.result.join("blocked.txt"),
+                &run.recovery_dir().join("blocked.txt"),
                 format!("{reason}\n").as_bytes(),
             );
             let _ = run.update(json!({"status":Status::Blocked, "blocked_reason":reason}));

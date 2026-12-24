@@ -256,7 +256,7 @@ pub fn doctor(
             .filter(|s| crate::lowercase_sha256(s))
             .ok_or_else(|| Error::blocked("invalid runner template hash"))?;
         if let Some(run) = run {
-            write_json(&run.result.join("runner-doctor.json"), &response)?;
+            write_json(&run.results()?.join("runner-doctor.json"), &response)?;
             run.update(json!({"runner_template_sha256":hash}))?;
         }
     }
@@ -330,7 +330,7 @@ pub fn up(run: &Run) -> Result<()> {
         },
         None,
     )?;
-    write_json(&run.result.join("runner-created.json"), &created)?;
+    write_json(&run.results()?.join("runner-created.json"), &created)?;
     if created["status"] != "starting"
         || created["vm_name"] != identity.vm
         || created["template_sha256"] != template_sha256
@@ -390,7 +390,7 @@ fn windows_ready(run: &Run) -> Result<String> {
         if let Ok(health) = windows::health(run, left.as_secs().clamp(1, 15))
             && start.elapsed() < budget
         {
-            write_json(&run.result.join("windows-bridge-ready.json"), &health)?;
+            write_json(&run.results()?.join("windows-bridge-ready.json"), &health)?;
             break;
         }
         check_interrupted()?;
@@ -408,7 +408,7 @@ if ($items.Count -ne 1) { throw "Ambiguous Windows license" }
 $items[0] | Select-Object LicenseStatus,GracePeriodRemaining,EvaluationEndDate | ConvertTo-Json -Compress"#,
     )?;
     let license = crate::json::parse(response.as_bytes())?;
-    write_json(&run.result.join("windows-license.json"), &license)?;
+    write_json(&run.results()?.join("windows-license.json"), &license)?;
     match license["LicenseStatus"].as_u64() {
         Some(1) => Ok(version),
         Some(2 | 3 | 6)
@@ -439,7 +439,7 @@ fn cleanup_proven(result: &Value, keep: bool) -> bool {
 pub fn down(run: &Run, keep: bool) -> Result<()> {
     let state = run.state()?;
     let response = WorkerRun::new(run, &state)?.call(Action::Down { keep }, None)?;
-    write_json(&run.result.join("runner-cleanup.json"), &response)?;
+    write_json(&run.recovery_dir().join("runner-cleanup.json"), &response)?;
     // Protocol 1 workers predating cancellation records could only prove
     // absence at an instant. A real deleted run already reserves its ID.
     let proof = &response["cleanup_proof"];

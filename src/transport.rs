@@ -48,7 +48,7 @@ fn known_hosts(run: &Run, state: &Value) -> Result<String> {
         _ => return Err(Error::blocked("missing SSH known_hosts in run state")),
     };
     if state["identity_schema"] == 2 {
-        let expected = run.result.join("known_hosts");
+        let expected = run.results()?.join("known_hosts");
         let meta = fs::symlink_metadata(&expected)?;
         if path != checked_path(&expected)?
             || !meta.is_file()
@@ -291,7 +291,6 @@ pub fn remote(run: &Run, args: &[&str]) -> Result<String> {
 pub fn wait(run: &Run) -> Result<()> {
     let timeout = Duration::from_secs(run.config.ssh_timeout()?);
     let start = Instant::now();
-    let diagnostic = run.result.join("ssh-last-error.txt");
     while start.elapsed() < timeout {
         let guest = Connection::load(run, Some(start + timeout))?;
         let probe = if guest.windows_shell.is_some() {
@@ -306,6 +305,7 @@ pub fn wait(run: &Run) -> Result<()> {
             None,
             Some(timeout.saturating_sub(start.elapsed())),
         );
+        let diagnostic = run.results()?.join("ssh-last-error.txt");
         let result = match attempt {
             Err(error) if error.code == 124 => {
                 if !diagnostic.try_exists()? {
@@ -372,10 +372,7 @@ pub fn push(run: &Run, local: &Path, remote: &str) -> Result<()> {
 }
 
 fn pull_destination(run: &Run, relative: &Path) -> Result<PathBuf> {
-    if !run.has_results() {
-        return Err(Error::blocked("original evidence directory is unavailable"));
-    }
-    let destination = safe_relative(&run.result, checked_path(relative)?)?;
+    let destination = safe_relative(run.results()?, checked_path(relative)?)?;
     // Compare inodes so a different spelling on case-insensitive volumes
     // cannot turn the next SSH trust decision into guest-controlled input.
     match destination.symlink_metadata() {
@@ -383,7 +380,7 @@ fn pull_destination(run: &Run, relative: &Path) -> Result<PathBuf> {
         Err(e) => return Err(e.into()),
         Ok(meta) if meta.is_dir() => (),
         Ok(meta) if meta.is_file() && meta.nlink() == 1 => {
-            let trust = run.result.join("known_hosts").symlink_metadata()?;
+            let trust = run.results()?.join("known_hosts").symlink_metadata()?;
             if (meta.dev(), meta.ino()) == (trust.dev(), trust.ino()) {
                 return Err(Error::blocked("cannot replace the run's SSH trust file"));
             }
@@ -396,7 +393,7 @@ fn pull_destination(run: &Run, relative: &Path) -> Result<PathBuf> {
 // Checkpoints and diagnostic archives already own private staging files.
 pub fn pull(run: &Run, remote: &str, destination: &Path) -> Result<()> {
     let relative = destination
-        .strip_prefix(&run.result)
+        .strip_prefix(run.results()?)
         .map_err(|_| Error::usage("result destination must stay inside the run directory"))?;
     let destination = pull_destination(run, relative)?;
     if !destination.is_file() {
@@ -409,7 +406,7 @@ pub fn pull(run: &Run, remote: &str, destination: &Path) -> Result<()> {
 /// then check every actual destination before merging into existing evidence.
 pub fn pull_evidence(run: &Run, remote: &str, relative: &str) -> Result<PathBuf> {
     let destination = pull_destination(run, Path::new(relative))?;
-    let stage = tempfile::tempdir_in(&run.result)?;
+    let stage = tempfile::tempdir_in(run.results()?)?;
     let source = stage.path().join(destination.file_name().unwrap());
     if destination.is_dir() {
         fs::create_dir(&source)?;

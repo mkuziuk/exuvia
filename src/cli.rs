@@ -313,9 +313,9 @@ impl Report {
             if let Err(e) = collect::collect(&run, &logs.app, &logs.bundle_id) {
                 let _ = writeln!(io::stderr(), "BLOCKED: {e}");
                 problems.push("Collection failed.");
-            } else {
+            } else if let Ok(result) = run.results() {
                 // A disconnected console must not skip teardown.
-                let _ = writeln!(io::stdout(), "{}", run.result.display());
+                let _ = writeln!(io::stdout(), "{}", result.display());
             }
         }
         // Validate optional report paths only after teardown, even if a
@@ -574,7 +574,7 @@ impl Command {
             Self::Collect { run_id, logs } => {
                 let run = guest(&run_id)?;
                 collect::collect(&run, &logs.app, &logs.bundle_id)?;
-                writeln!(io::stdout(), "{}", run.result.display())?;
+                writeln!(io::stdout(), "{}", run.results()?.display())?;
             }
             Self::Timeline(Timeline::Add {
                 run_id,
@@ -593,14 +593,14 @@ impl Command {
                 }
                 timeline::add(
                     &run.id,
-                    &run.result,
+                    run.results()?,
                     &title,
                     &description,
                     status,
                     &screenshot,
                     &accessibility,
                 )?;
-                writeln!(io::stdout(), "{}/timeline.md", run.result.display())?;
+                writeln!(io::stdout(), "{}/timeline.md", run.results()?.display())?;
             }
             Self::Report(report) => {
                 let run = Run::open(&cfg, &report.run_id)

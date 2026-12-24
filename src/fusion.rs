@@ -218,7 +218,7 @@ pub fn up(run: &Run) -> Result<()> {
                 checked_path(&vmx)?,
                 &identity.vm,
             ],
-            Some(&run.result.join("fusion.clone.log")),
+            Some(&run.results()?.join("fusion.clone.log")),
         )
         .map_err(|_| Error::blocked("Fusion could not create the authorized full Windows clone"))?;
     if recorded_vmx(run, false)? != vmx || !vmx.is_file() {
@@ -234,7 +234,7 @@ pub fn up(run: &Run) -> Result<()> {
         .cli(
             &vmx,
             &["Power", "Start", "--soft"],
-            Some(&run.result.join("fusion.start.log")),
+            Some(&run.results()?.join("fusion.start.log")),
         )
         .map_err(|_| Error::blocked("Fusion could not start the Windows clone"))?;
     let ip = fusion.address(&vmx, &template.vmx, started, cfg.vm_timeout()?)?;

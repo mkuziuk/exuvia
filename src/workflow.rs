@@ -252,7 +252,7 @@ fn failed_ui(run: &Run, launch: bool) -> Result<()> {
 }
 
 fn evidence(run: &Run, file: &str) -> Result<PathBuf> {
-    safe_relative(&run.result, &format!("evidence/{file}"))
+    safe_relative(run.results()?, &format!("evidence/{file}"))
         .map_err(|_| Error::blocked(format!("unsafe evidence path: {file}")))
 }
 

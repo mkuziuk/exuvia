@@ -62,8 +62,8 @@ fn stage(run: &Run, artifact: &Path, remote: &str) -> Result<StagedArtifact> {
 }
 
 fn execute(run: &Run, args: &[&str]) -> Result<String> {
-    let log_file = safe_relative(&run.result, "install/install.txt")?;
     let output = transport::output(run, args, None)?;
+    let log_file = safe_relative(run.results()?, "install/install.txt")?;
     // Diagnostics are evidence, never a source of installation tokens.
     let mut log = output.stdout;
     let end = log.len();

@@ -126,7 +126,7 @@ fn session(run: &Run, uid: u64) -> Result<()> {
             }
         );
         atomic_write(
-            &run.result.join("linux-session-blocked.txt"),
+            &run.results()?.join("linux-session-blocked.txt"),
             note.as_bytes(),
         )?;
         return Err(Error::blocked(if gdm == "active" {
@@ -136,7 +136,7 @@ fn session(run: &Run, uid: u64) -> Result<()> {
         }));
     }
     write_json(
-        &run.result.join("linux-session-ready.json"),
+        &run.results()?.join("linux-session-ready.json"),
         &json!({
             "session_id":id, "user":"admin", "uid":uid, "seat":"seat0",
             "active":true, "remote":false, "state":"active", "type":"x11"
@@ -197,14 +197,20 @@ fn stack(run: &Run, env: &[String]) -> Result<()> {
         }
     })?;
     if !health.is_empty() {
-        atomic_write(&run.result.join("linux-ui-ready.json"), health.as_bytes())?;
+        atomic_write(
+            &run.results()?.join("linux-ui-ready.json"),
+            health.as_bytes(),
+        )?;
     }
     if !ready {
         let note = format!(
             "waited {seconds}s for the session bus, X display and AT-SPI stack\nlast failing stage: {stage} (13=D-Bus, 14=X11, 15=AT-SPI UI health)\nlast UI health answer:\n{}\n",
             or_none(&health)
         );
-        atomic_write(&run.result.join("linux-stack-blocked.txt"), note.as_bytes())?;
+        atomic_write(
+            &run.results()?.join("linux-stack-blocked.txt"),
+            note.as_bytes(),
+        )?;
         return Err(Error::blocked(match stage {
             13 => "the admin D-Bus session bus was unavailable",
             14 => "the X11 display could not be queried",
@@ -253,7 +259,7 @@ fn capture(run: &Run, env: &[String]) -> Result<()> {
         if code == 0
             && let Some(proof) = capture_proof(&stats)
         {
-            write_json(&run.result.join("linux-capture-ready.json"), &proof)?;
+            write_json(&run.results()?.join("linux-capture-ready.json"), &proof)?;
             return Ok(true);
         }
         Ok(false)
@@ -264,7 +270,7 @@ fn capture(run: &Run, env: &[String]) -> Result<()> {
             or_none(&stats)
         );
         atomic_write(
-            &run.result.join("linux-capture-blocked.txt"),
+            &run.results()?.join("linux-capture-blocked.txt"),
             note.as_bytes(),
         )?;
         return Err(Error::blocked(
@@ -292,8 +298,8 @@ pub fn linux_readiness(run: &Run) -> Result<String> {
     if run.linux_x64 {
         let probe = Deadline::new(run.config.session_timeout()?)
             .output(run, &["/usr/local/libexec/maclab/check-linux-x64"])?;
-        atomic_write(&run.result.join("linux-x64-ready.txt"), &probe.stdout)?;
-        atomic_write(&run.result.join("linux-x64.stderr.log"), &probe.stderr)?;
+        atomic_write(&run.results()?.join("linux-x64-ready.txt"), &probe.stdout)?;
+        atomic_write(&run.results()?.join("linux-x64.stderr.log"), &probe.stderr)?;
         let token = probe.stdout.strip_suffix(b"\n").unwrap_or(&probe.stdout);
         if !probe.status.success() || token != b"maclab-rosetta-x86_64" {
             return Err(Error::blocked(
@@ -319,7 +325,10 @@ pub fn linux_readiness(run: &Run) -> Result<String> {
     )?;
     let raw = String::from_utf8_lossy(&output.stdout);
     let (architecture, release) = raw.split_once('\n').unwrap_or_default();
-    atomic_write(&run.result.join("guest-os-release.txt"), release.as_bytes())?;
+    atomic_write(
+        &run.results()?.join("guest-os-release.txt"),
+        release.as_bytes(),
+    )?;
     if !output.status.success() {
         return Err(Error::blocked(if output.status.code() == Some(17) {
             "the X11 input gate did not pass"
@@ -346,8 +355,8 @@ pub fn blocked_evidence(run: &Run, index: u64) -> Result<()> {
     let remote = format!("/tmp/maclab-post-launch-blocked-{index}.png");
     let screenshot = format!("evidence/post-launch-blocked-{index}.png");
     let windows = format!("evidence/post-launch-blocked-{index}-windows.json");
-    let png = safe_relative(&run.result, &screenshot)?;
-    let list = safe_relative(&run.result, &windows)?;
+    let png = safe_relative(run.results()?, &screenshot)?;
+    let list = safe_relative(run.results()?, &windows)?;
     let timeout = run.config.ui_timeout()?;
     let inspect = |args: &[&str]| {
         Deadline::new(timeout)
@@ -380,7 +389,7 @@ pub fn blocked_evidence(run: &Run, index: u64) -> Result<()> {
     };
     timeline::add(
         &run.id,
-        &run.result,
+        run.results()?,
         "Post-launch UI blocked",
         description,
         Outcome::Blocked,

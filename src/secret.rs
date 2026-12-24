@@ -363,7 +363,7 @@ fn read_snapshot(run: &Run, app: &str, snapshot: &str, element_id: &str) -> Resu
             "secret snapshot must use a safe relative path",
         ));
     }
-    let path = safe_relative(&run.result, snapshot)?;
+    let path = safe_relative(run.results()?, snapshot)?;
     if !path.is_file() {
         return Err(Error::usage("secret snapshot does not exist"));
     }

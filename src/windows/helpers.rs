@@ -137,7 +137,10 @@ fn diagnose(run: &Run, path: &str) {
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({"error":"guest diagnostics unavailable", "guest_path":path}));
-    let _ = write_json(&run.result.join("windows-helpers-blocked.json"), &report);
+    let _ = write_json(
+        &run.recovery_dir().join("windows-helpers-blocked.json"),
+        &report,
+    );
 }
 
 pub fn ship_helpers(run: &Run) -> Result<()> {
@@ -202,7 +205,7 @@ pub fn ship_helpers(run: &Run) -> Result<()> {
         ));
     }
     write_json(
-        &run.result.join("windows-helpers-ready.json"),
+        &run.results()?.join("windows-helpers-ready.json"),
         &json!({"schema": 2, "verified":"guest-sha256-readback", "helpers":helpers}),
     )?;
     run.update(json!({"windows_runtime_helpers": helpers}))

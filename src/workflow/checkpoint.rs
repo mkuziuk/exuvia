@@ -162,7 +162,7 @@ pub fn pull_png(run: &Run, remote: &str, png: &Path) -> Result<()> {
     }
     let staging = tempfile::Builder::new()
         .suffix(".png")
-        .tempfile_in(run.result.join("evidence"))?;
+        .tempfile_in(run.results()?.join("evidence"))?;
     transport::pull(run, remote, staging.path())
         .map_err(|_| Error::blocked(format!("could not pull {name}")))?;
     check_interrupted()?;

@@ -51,8 +51,8 @@ if ((Get-Service sshd).Status -ne "Running" -or $null -eq $video) { exit 21 }
 } | ConvertTo-Json -Compress"#;
 
 fn diagnostics(run: &Run, fusion: &Fusion<'_>, vmx: &Path) -> Result<Value> {
-    let log = run.result.join("windows-bridge.log");
-    let image = safe_relative(&run.result, "evidence/windows-console.png")?;
+    let log = run.results()?.join("windows-bridge.log");
+    let image = safe_relative(run.results()?, "evidence/windows-console.png")?;
     if !image.try_exists()? {
         let _ = fusion.cli(
             vmx,
@@ -75,7 +75,7 @@ fn diagnostics(run: &Run, fusion: &Fusion<'_>, vmx: &Path) -> Result<Value> {
         Some(15),
     )?;
     append_log(&log, &output.stderr);
-    atomic_write(&run.result.join("windows-console.json"), &output.stdout)?;
+    atomic_write(&run.results()?.join("windows-console.json"), &output.stdout)?;
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
@@ -89,11 +89,11 @@ pub(super) fn wait_for_console(run: &Run, fusion: &Fusion<'_>, vmx: &Path) -> Re
         let timeout = (remaining.as_secs() + 1).min(15);
         match windows::health(run, timeout) {
             Ok(health) if start.elapsed() < budget => {
-                return write_json(&run.result.join("windows-bridge-ready.json"), &health);
+                return write_json(&run.results()?.join("windows-bridge-ready.json"), &health);
             }
             Ok(_) => break,
             Err(error) => append_log(
-                &run.result.join("windows-bridge.log"),
+                &run.results()?.join("windows-bridge.log"),
                 format!(
                     "InteractiveToken health exit {}: {}\n",
                     error.code, error.message
@@ -166,7 +166,7 @@ pub(super) fn system(run: &Run) -> Result<Value> {
         ));
     }
     atomic_write(
-        &run.result.join("windows-system-ready.json"),
+        &run.results()?.join("windows-system-ready.json"),
         raw.as_bytes(),
     )?;
     Ok(json!({
@@ -283,7 +283,7 @@ impl Proof {
             Some(30),
         )?;
         atomic_write(
-            &run.result.join("windows-pixel-variance.stderr.log"),
+            &run.results()?.join("windows-pixel-variance.stderr.log"),
             &response.stderr,
         )?;
         if !response.status.success() {
@@ -297,8 +297,11 @@ impl Proof {
         {
             return Err(Error::blocked("pixel-variance-schema"));
         }
-        write_json(&run.result.join("windows-capture-ready.json"), &variance)?;
-        let destination = safe_relative(&run.result, "evidence/windows-readiness.png")?;
+        write_json(
+            &run.results()?.join("windows-capture-ready.json"),
+            &variance,
+        )?;
+        let destination = safe_relative(run.results()?, "evidence/windows-readiness.png")?;
         workflow::pull_png(run, image, &destination)
             .map_err(|_| Error::blocked("pull-screenshot"))?;
         if destination.symlink_metadata()?.len() < 1024 {
@@ -324,11 +327,11 @@ fn fixture(run: &Run) -> Result<()> {
     let marker = format!("maclab windows per-run proof {}", run.id);
     let proof = Proof::parse(&response["output"], &marker, &image)?;
     write_json(
-        &run.result.join("windows-ui-readiness-list.json"),
+        &run.results()?.join("windows-ui-readiness-list.json"),
         &json!([proof.window]),
     )?;
     write_json(
-        &run.result.join("windows-ui-readiness-capture.json"),
+        &run.results()?.join("windows-ui-readiness-capture.json"),
         &proof.capture,
     )?;
     proof.verify_pixels(run, &image)?;
@@ -341,12 +344,12 @@ fn fixture(run: &Run) -> Result<()> {
         "click":true,"send_input":true,"unlocked_console":true,
         "marker_observed":true,"nonblank":true,"pixel_variance":true
     });
-    write_json(&run.result.join("windows-ui-ready.json"), &normalized)
+    write_json(&run.results()?.join("windows-ui-ready.json"), &normalized)
 }
 
 /// Also used by the remote Windows guest after its own (non-Fusion) boot.
 pub fn readiness(run: &Run) -> Result<()> {
-    let log = run.result.join("windows-ui-readiness.log");
+    let log = run.results()?.join("windows-ui-readiness.log");
     atomic_write(&log, b"")?;
     fixture(run)
         .inspect_err(|e| append_log(&log, format!("FAILED_STEP={}\n", e.message).as_bytes()))

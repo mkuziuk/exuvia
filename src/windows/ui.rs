@@ -114,7 +114,7 @@ fn record_probe(run: &Run, pid: &Value, probe: &Value) -> Result<()> {
         .as_object()
         .is_some_and(|m| m.values().all(Value::is_number))
     {
-        let path = safe_relative(&run.result, "windows-launch-probes.jsonl")?;
+        let path = safe_relative(run.results()?, "windows-launch-probes.jsonl")?;
         let mut log = OpenOptions::new().create(true).append(true).open(path)?;
         writeln!(log, "{entry}")?;
     }

@@ -92,7 +92,7 @@ impl StagedArtifact {
         }
         // Prepare the checksum before replacing the proof. A failed write of
         // either evidence file leaves the previous checksum in place.
-        let checksum = safe_relative(&run.result, "install/artifact.sha256")?;
+        let checksum = safe_relative(run.results()?, "install/artifact.sha256")?;
         if checksum.try_exists()? && !checksum.is_file() {
             return Err(Error::blocked("expected a regular artifact checksum file"));
         }
@@ -100,7 +100,7 @@ impl StagedArtifact {
             writeln!(file, "{}  {source}", self.digest)?;
             if let Some(remote) = self.guest_path {
                 write_json(
-                    &safe_relative(&run.result, "install/transfer-proof.json")?,
+                    &safe_relative(run.results()?, "install/transfer-proof.json")?,
                     &json!({
                         "verified": "guest-sha256-readback", "sha256": self.digest, "guest_path": remote,
                     }),

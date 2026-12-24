@@ -14,11 +14,6 @@ use std::time::Duration;
 /// The same policy runs before credential delivery and on later collection.
 /// Never follow a guest-provided link when removing previous diagnostics.
 pub fn purge(run: &Run) -> Result<()> {
-    if !run.has_results() {
-        return Err(Error::blocked(
-            "cannot verify original diagnostic destination",
-        ));
-    }
     let files: &[&str] = match run.platform {
         Platform::Macos => &[
             "logs/app-unified.log",
@@ -44,13 +39,13 @@ pub fn purge(run: &Run) -> Result<()> {
         ],
     };
     for file in files {
-        if let Err(e) = fs::remove_file(safe_relative(&run.result, file)?)
+        if let Err(e) = fs::remove_file(safe_relative(run.results()?, file)?)
             && e.kind() != io::ErrorKind::NotFound
         {
             return Err(e.into());
         }
     }
-    let crashes = safe_relative(&run.result, "crashes")?;
+    let crashes = safe_relative(run.results()?, "crashes")?;
     if crashes.try_exists()? {
         fs::remove_dir_all(crashes)?;
     }
@@ -63,17 +58,14 @@ pub fn collect(run: &Run, app: &str, bundle_id: &str) -> Result<()> {
     run.update(json!({"collect_start_at":now(), "collected_at":null}))?;
     check_interrupted()?;
     run.check_guest()?;
-    if !run.has_results() {
-        return Err(Error::blocked("original evidence directory is unavailable"));
-    }
     let state = run.state()?;
     let sensitive = crate::run::secret_bearing(&state)?;
-    let dir = safe_relative(&run.result, "logs")?;
+    let dir = safe_relative(run.results()?, "logs")?;
     fs::create_dir_all(&dir)?;
     if sensitive {
         purge(run)?;
     } else {
-        fs::create_dir_all(safe_relative(&run.result, "crashes")?)?;
+        fs::create_dir_all(safe_relative(run.results()?, "crashes")?)?;
     }
     let diagnostics = Diagnostics {
         run,
@@ -146,12 +138,15 @@ impl Diagnostics<'_> {
         let stage = if self.sensitive {
             self.dir.clone()
         } else {
-            safe_relative(&self.run.result, "crashes")?
+            safe_relative(self.run.results()?, "crashes")?
         };
         let status = atomic_file_in(&stage, &path, |out| {
             command.stdout(out.try_clone()?);
-            let mut capture =
-                |err: &mut File| transport::status(command.stderr(err.try_clone()?), None, timeout);
+            let mut capture = |err: &mut File| {
+                let status = transport::status(command.stderr(err.try_clone()?), None, timeout)?;
+                self.run.results()?;
+                Ok(status)
+            };
             if name.ends_with(".json") {
                 atomic_file_in(&stage, &path.with_extension("stderr.log"), capture)
             } else {
@@ -288,7 +283,7 @@ impl Diagnostics<'_> {
                 "Collected guest version, process, network, permission and log evidence. The guest had no diagnostic archive available.",
             );
         }
-        let target = safe_relative(&run.result, "crashes/diagnostic-reports.tar.gz")?;
+        let target = safe_relative(run.results()?, "crashes/diagnostic-reports.tar.gz")?;
         let pending = tempfile::NamedTempFile::new_in(target.parent().unwrap())?;
         transport::with_timeout(self.timeout()?, || {
             transport::pull(run, archive, pending.path())
@@ -342,7 +337,7 @@ impl Diagnostics<'_> {
                 &env.iter().map(String::as_str).collect::<Vec<_>>(),
             )?;
         }
-        let install = safe_relative(&run.result, "install/install.txt")?;
+        let install = safe_relative(run.results()?, "install/install.txt")?;
         if install.is_file() {
             atomic_file(&self.dir.join("installed-package.txt"), |out| {
                 io::copy(&mut File::open(install)?, out)?;

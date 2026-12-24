@@ -156,7 +156,7 @@ pub(super) fn setup(run: &Run, stage: Stage) -> Result<()> {
 fn attach(run: &Run, title: &str, description: &str, status: Outcome, name: &str) -> Result<()> {
     timeline::add(
         &run.id,
-        &run.result,
+        run.results()?,
         title,
         description,
         status,
@@ -386,7 +386,7 @@ fn verify_focus(run: &Run, app: &str, renewed: bool, mut original: Option<u64>) 
     confirmed(run, &focused)?;
     timeline::add(
         &run.id,
-        &run.result,
+        run.results()?,
         "App activation retry",
         "Confirmed that the original application window now has keyboard focus.",
         Outcome::PassWithRetry,

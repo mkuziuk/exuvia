@@ -29,7 +29,7 @@ pub fn preflight(cfg: &Config) -> Result<()> {
 fn worker(run: &Run, action: &str, args: &[String]) -> Result<Value> {
     // The worker touches these two control files even on interrupted retries.
     for marker in [".video/stop", ".video/discard"] {
-        safe_relative(&run.result, marker)?;
+        safe_relative(run.results()?, marker)?;
     }
     let output = Command::new("python3")
         .arg(run.config.home.join("libexec/video.py"))
@@ -137,7 +137,7 @@ pub fn before_credential(run: &Run) -> Result<()> {
     } else {
         // Missing metadata must not mask an interrupted recording.
         for path in [".video", "evidence/recording.mp4"] {
-            if safe_relative(&run.result, path)?.try_exists()? {
+            if safe_relative(run.results()?, path)?.try_exists()? {
                 return Err(Error::blocked("unexpected recording data in this run"));
             }
         }

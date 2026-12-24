@@ -226,7 +226,7 @@ impl Fusion<'_> {
         let output = Command::new(&self.vmrun)
             .args(["-T", "fusion", "list"])
             .output()?;
-        append_log(&run.result.join("cleanup.log"), &output.stderr);
+        append_log(&run.recovery_dir().join("cleanup.log"), &output.stderr);
         if !output.status.success() {
             return Err(Error::blocked(
                 "could not query the Fusion running-VM inventory",
@@ -261,7 +261,7 @@ pub fn down(run: &Run, keep: bool) -> Result<()> {
         .ok_or_else(|| Error::blocked("missing clone directory"))?;
     let fusion = Fusion::new(&run.config)?.for_run(run);
     fusion.require_service()?;
-    let log = run.result.join("cleanup.log");
+    let log = run.recovery_dir().join("cleanup.log");
     if vmx.try_exists()? {
         // Hold the original directory open throughout shutdown, including
         // for legacy records that did not persist its device/inode pair.

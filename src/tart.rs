@@ -103,9 +103,9 @@ pub fn up(run: &Run) -> Result<()> {
             id.vm
         )));
     }
-    let clone_log = run.result.join("tart.clone.log");
-    let stdout = safe_relative(&run.result, "tart.stdout.log")?;
-    let stderr = safe_relative(&run.result, "tart.stderr.log")?;
+    let clone_log = run.results()?.join("tart.clone.log");
+    let stdout = safe_relative(run.results()?, "tart.stdout.log")?;
+    let stderr = safe_relative(run.results()?, "tart.stderr.log")?;
     if stdout.try_exists()? || stderr.try_exists()? {
         return Err(Error::blocked("Tart launch log destination already exists"));
     }
@@ -121,6 +121,7 @@ pub fn up(run: &Run) -> Result<()> {
         return Err(Error::blocked(format!("Tart could not clone {source}")));
     }
     run.update(json!({"tart_clone_confirmed":true}))?;
+    run.results()?;
     check_interrupted()?;
     if !logged(
         run,
@@ -131,6 +132,7 @@ pub fn up(run: &Run) -> Result<()> {
     }
 
     check_interrupted()?;
+    run.results()?;
     let mut submit = Command::new(&cfg.launchctl);
     submit
         .args(["submit", "-l", &id.label, "-o"])
@@ -146,6 +148,7 @@ pub fn up(run: &Run) -> Result<()> {
     if !logged(run, submit.arg(&id.vm), &clone_log) {
         return Err(Error::blocked("launchctl could not start Tart"));
     }
+    run.results()?;
     logged(
         run,
         Command::new(&cfg.launchctl).args(["disable", &domain_label(&id.label)]),
@@ -165,6 +168,7 @@ pub fn up(run: &Run) -> Result<()> {
         Some(Duration::from_secs(vm_timeout)),
     )
     .map_err(|e| if e.code == 124 { no_address() } else { e })?;
+    run.results()?;
     if let Some(mut log) = diagnostic_log(&stderr) {
         let _ = log.write_all(&address.stderr);
     }
@@ -225,7 +229,7 @@ pub fn down(run: &Run, keep: bool) -> Result<()> {
         }
         return Err(Error::blocked("Tart clone ownership could not be proved"));
     }
-    let log_file = run.result.join("cleanup.log");
+    let log_file = run.recovery_dir().join("cleanup.log");
     let launchctl = &run.config.launchctl;
     if initial != Power::Absent {
         logged(
@@ -333,7 +337,6 @@ fn macos_ready(run: &Run) -> Result<()> {
         ("bridge", "Peekaboo did not select the app-owned Bridge"),
         ("permissions", "Peekaboo permissions were not all available"),
     ] {
-        let path = run.result.join(format!("peekaboo-{gate}-ready.json"));
         if !poll(bridge_timeout, |deadline| {
             let (code, response) = deadline.probe(
                 run,
@@ -346,6 +349,7 @@ fn macos_ready(run: &Run) -> Result<()> {
                     "--json",
                 ],
             )?;
+            let path = run.results()?.join(format!("peekaboo-{gate}-ready.json"));
             atomic_write(&path, response.as_bytes())?;
             let Ok(proof) = serde_json::from_str::<Value>(&response) else {
                 return Ok(false);
@@ -373,10 +377,16 @@ fn macos_ready(run: &Run) -> Result<()> {
         run,
         &["/bin/sh", "-c", "/usr/bin/uname -m && /usr/bin/sw_vers"],
     )?;
-    atomic_write(&run.result.join("guest-sw-vers.stderr.log"), &output.stderr)?;
+    atomic_write(
+        &run.results()?.join("guest-sw-vers.stderr.log"),
+        &output.stderr,
+    )?;
     let raw = String::from_utf8_lossy(&output.stdout);
     let (architecture, details) = raw.split_once('\n').unwrap_or_default();
-    atomic_write(&run.result.join("guest-sw-vers.txt"), details.as_bytes())?;
+    atomic_write(
+        &run.results()?.join("guest-sw-vers.txt"),
+        details.as_bytes(),
+    )?;
     if !output.status.success() || architecture != "arm64" {
         return Err(Error::blocked(
             "macOS guest did not report the expected ARM64 architecture",

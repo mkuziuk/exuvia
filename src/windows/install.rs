@@ -216,7 +216,7 @@ pub fn install(run: &Run, artifact: &Path, app_name: &str) -> Result<String> {
         );
     }
     let output = output?;
-    let transcript = safe_relative(&run.result, "install/install.txt")?;
+    let transcript = safe_relative(run.results()?, "install/install.txt")?;
     atomic_write(
         &transcript,
         &[output.stdout.as_slice(), output.stderr.as_slice()].concat(),

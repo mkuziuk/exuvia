@@ -251,6 +251,27 @@ expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Done
 jq -e '.status == "deleted" and .outcome == "BLOCKED"' "$record" >/dev/null
 [[ ! -e "$state/active/linux" ]]
 
+# Startup must recheck the directory after cloning, before using the trust
+# file or publishing anything at a path a different directory now occupies.
+id=$(new_run_for linux moved-during-clone)
+destination=$(result_for "$id")
+: > "$mock_root/ssh-commands"
+MOCK_TART_DELAY_CLONE=1 "$MACLAB_HOME/bin/exuvia" up --run-id "$id" >/dev/null 2>&1 &
+controller=$!
+for i in {1..500}; do [[ ! -e "$mock_root/clone-started" ]] || break; sleep .01; done
+[[ -e "$mock_root/clone-started" ]]
+mv "$destination" "$temp/owned-during-clone"
+mkdir "$destination"
+cp "$temp/owned-during-clone/known_hosts" "$destination/"
+print -r -- unrelated > "$destination/ssh-last-error.txt"
+touch "$mock_root/clone-continue"
+rc=0
+wait "$controller" || rc=$?
+[[ $rc == 2 && ! -s "$mock_root/ssh-commands" && ! -e "$state/active/linux" ]]
+jq -e '.status == "deleted"' "$(state_path "$id")" >/dev/null
+[[ $(<"$destination/ssh-last-error.txt") == unrelated && $(ls -A "$destination" | wc -l) -eq 2 ]]
+rm "$mock_root/clone-started" "$mock_root/clone-continue"
+
 # A dying controller must not release a lock still held by the clone tool.
 id=$(new_run_for linux orphan-clone)
 record=$(state_path "$id")
