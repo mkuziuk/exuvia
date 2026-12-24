@@ -17,6 +17,29 @@ import ci_guest as guest
 SHA = "a" * 40
 
 
+class HostSuiteRunnerTests(unittest.TestCase):
+    def test_isolates_homes_and_reports_each_failure(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            tests = root / "tests"
+            tests.mkdir()
+            (tests / "ok.py").write_text("import os\nprint(os.environ['HOME'])\n")
+            (tests / "fail.zsh").write_text('print -r -- "$HOME"\nexit 7\n')
+            result = subprocess.run(
+                [sys.executable, str(guest.ROOT / "tests/run-suites.py"), "ok.py", "fail.zsh"],
+                cwd=root, env={**os.environ, "HOME": name}, capture_output=True, text=True,
+                timeout=15,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("Failed host suites: fail.zsh", result.stderr)
+            self.assertIn("exit 7)", result.stdout)
+            homes = {Path(p) for p in result.stdout.splitlines() if p.startswith("/")}
+            self.assertEqual(len(homes), 2)
+            for home in homes:
+                self.assertEqual(home.parent, root)
+                self.assertFalse(home.exists())
+
+
 class GuestTests(unittest.TestCase):
     def setUp(self):
         self.commands = []

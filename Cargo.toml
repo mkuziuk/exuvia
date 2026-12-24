@@ -7,6 +7,10 @@ description = "Controller for disposable macOS, Linux and Windows desktops"
 license = "MIT"
 publish = false
 
+[features]
+# Only for the disposable checkout used by the VM-free CI suite.
+ci-fixtures = []
+
 [dependencies]
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

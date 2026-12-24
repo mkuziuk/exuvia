@@ -21,6 +21,7 @@ cleanup_video_test() {
 }
 trap cleanup_video_test EXIT
 trap 'exit 130' INT TERM
+trap 'if [[ -o errexit ]]; then print -ru2 -- "failed at $0:$LINENO for ${id:-init}"; fi' ZERR
 
 new_case() {
   id=$2

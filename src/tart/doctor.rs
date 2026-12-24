@@ -87,7 +87,7 @@ pub fn doctor(
     run: Option<&Run>,
 ) -> Result<String> {
     let (name, filename) = template(platform, linux_x64)?;
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    if !cfg.supports_local_host(crate::Backend::Tart) {
         return Err(Error::blocked("Exuvia requires Apple Silicon macOS"));
     }
     for command in [&cfg.ssh_bin, &cfg.scp_bin, &cfg.security, &cfg.launchctl] {

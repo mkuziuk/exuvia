@@ -176,7 +176,7 @@ fn append_log(path: &Path, bytes: &[u8]) {
 }
 
 fn host(cfg: &Config) -> Result<Fusion<'_>> {
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    if !cfg.supports_local_host(crate::Backend::Fusion) {
         return Err(Error::blocked(
             "Windows Exuvia requires Apple Silicon macOS",
         ));

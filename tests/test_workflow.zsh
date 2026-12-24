@@ -19,6 +19,17 @@ for platform in macos linux windows; do
   assert_file_contains "$temp/doctor" "$platform"
 done
 
+if [[ ${EXUVIA_TEST_MODE:-} == --ci-fixtures ]]; then
+  # The Intel fixture build must reject a missing sandbox or a real host tool.
+  for platform in macos windows; do
+    fixture=$(new_run_for "$platform" "guard-$platform")
+    check=("$MACLAB_HOME/bin/exuvia" doctor --run-id "$fixture" --host-only)
+    "${check[@]}" >/dev/null
+    expect_exit 2 env -u MOCK_MACLAB_ROOT "${check[@]}"
+    expect_exit 2 env MACLAB_SECURITY_BIN=/usr/bin/true "${check[@]}"
+  done
+fi
+
 id=$(new_run_for linux local-linux)
 [[ $(jq -r '.hypervisor' "$(state_path "$id")") == tart ]]
 expect_exit 2 exuvia ui --run-id "$id" -- windows --json

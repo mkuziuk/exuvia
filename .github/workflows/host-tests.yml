@@ -18,25 +18,40 @@ permissions:
   checks: read
   statuses: read
 
+concurrency:
+  group: host-tests-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   host:
     name: ${{ inputs.local_job && 'Verify local Mac result' || 'host' }}
     if: ${{ !inputs.local_job || (github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.ref == 'refs/heads/main') }}
-    runs-on: ${{ inputs.local_job && 'ubuntu-24.04' || 'macos-26' }}
-    timeout-minutes: 20
+    # Keep the owner-push job on the Apple silicon label checked by bin/check-host.
+    runs-on: ${{ inputs.local_job && 'ubuntu-24.04' || github.event_name == 'pull_request' && 'macos-26-intel' || 'macos-26' }}
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install video test dependencies
-        if: ${{ !inputs.local_job }}
+      - name: Check the Apple silicon target and prepare Intel video tools
+        if: github.event_name == 'pull_request'
+        run: |
+          zsh tests/ci-intel-media.zsh &
+          media_pid=$!
+          rustup target add aarch64-apple-darwin
+          cargo check --locked --all-targets --target aarch64-apple-darwin
+          wait "$media_pid"
+      - name: Install Apple silicon video test tools
+        if: ${{ !inputs.local_job && github.event_name != 'pull_request' }}
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
           if ! command -v ffmpeg || ! command -v ffprobe; then
             brew install ffmpeg
           fi
       - name: Run VM-free tests
         if: ${{ !inputs.local_job }}
-        run: zsh tests/run-host-tests.zsh
+        run: zsh tests/run-host-tests.zsh ${{ github.event_name == 'pull_request' && '--ci-fixtures' || '' }}
       - name: Test the handoff rules
         if: inputs.local_job
         run: python3 tests/test_host_checks.py

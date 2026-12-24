@@ -105,6 +105,47 @@ pub fn state_dir(home: &Path) -> Result<PathBuf> {
 }
 
 impl Config {
+    #[cfg(not(feature = "ci-fixtures"))]
+    pub fn supports_local_host(&self, _backend: Backend) -> bool {
+        cfg!(all(target_os = "macos", target_arch = "aarch64"))
+    }
+
+    // Intel CI exercises the same lifecycle with the suite's explicit fake
+    // programs. Reject the normal host configuration even on Apple silicon.
+    #[cfg(feature = "ci-fixtures")]
+    pub fn supports_local_host(&self, backend: Backend) -> bool {
+        let Some(root) = env::var_os("MOCK_MACLAB_ROOT").map(PathBuf::from) else {
+            return false;
+        };
+        let Some(sandbox) = root.parent() else {
+            return false;
+        };
+        if !cfg!(target_os = "macos")
+            || !root.is_dir()
+            || !root.ends_with("mock")
+            || self.state_input != sandbox.join("state")
+        {
+            return false;
+        }
+        let mocks = self.home.join("tests/mocks");
+        let tools = match backend {
+            Backend::Tart => ["MACLAB_TART_BIN", "MACLAB_LAUNCHCTL_BIN"],
+            Backend::Fusion => ["MACLAB_VMCLI_BIN", "MACLAB_VMRUN_BIN"],
+            Backend::Kvm => return false,
+        };
+        // The failure-injection wrappers live beside the mock state.
+        tools
+            .into_iter()
+            .chain(["MACLAB_SSH_BIN", "MACLAB_SCP_BIN", "MACLAB_SECURITY_BIN"])
+            .all(|key| {
+                let Some(path) = env::var_os(key).map(PathBuf::from) else {
+                    return false;
+                };
+                (path.parent() == Some(&mocks) || path.parent() == Some(sandbox))
+                    && path.symlink_metadata().is_ok_and(|meta| meta.is_file())
+            })
+    }
+
     // Resolve only the deadlines an operation needs. A bad UI or readiness
     // setting must never prevent status, recovery or a different adapter.
     pub fn vm_timeout(&self) -> Result<u64> {
