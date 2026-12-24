@@ -1,26 +1,48 @@
 name: Host tests
+run-name: ${{ inputs.local_job && 'Verify local Mac host tests' || 'Host tests' }}
 
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      local_job:
+        description: Unassigned job ID from bin/check-host. Leave blank for hosted Mac tests.
+        required: false
+        type: string
 
 permissions:
   contents: read
+  actions: read
+  checks: read
+  statuses: read
 
 jobs:
   host:
-    runs-on: macos-26
+    name: ${{ inputs.local_job && 'Verify local Mac result' || 'host' }}
+    if: ${{ !inputs.local_job || (github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.ref == 'refs/heads/main') }}
+    runs-on: ${{ inputs.local_job && 'ubuntu-24.04' || 'macos-26' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install video test dependencies
+        if: ${{ !inputs.local_job }}
         run: |
           if ! command -v ffmpeg || ! command -v ffprobe; then
             brew install ffmpeg
           fi
       - name: Run VM-free tests
+        if: ${{ !inputs.local_job }}
         run: zsh tests/run-host-tests.zsh
+      - name: Test the handoff rules
+        if: inputs.local_job
+        run: python3 tests/test_host_checks.py
+      - name: Verify the owner result and unassigned Mac job
+        if: inputs.local_job
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LOCAL_JOB: ${{ inputs.local_job }}
+        run: python3 libexec/host_checks.py --verify-result "$LOCAL_JOB"

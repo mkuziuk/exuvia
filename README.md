@@ -15,12 +15,35 @@
 </p>
 
 <p align="center">
+  <a href="#add-the-exuvia-skill">Add the skill</a> ·
   <a href="#replay-the-evidence">Replay the evidence</a> ·
   <a href="docs/example/report.md">Example report</a> ·
-  <a href="docs/install.md">Install</a> ·
+  <a href="docs/install.md">Set up a guest</a> ·
   <a href="#supported-apps">Supported apps</a> ·
   <a href="docs/runner.md">Runbook</a>
 </p>
+
+## Add the Exuvia skill
+
+To use [`$exuvia`](skills/exuvia/SKILL.md) from any project, paste this into your coding agent.
+
+```text
+Add the Exuvia skill to Codex. Reuse my trusted mkuziuk/exuvia checkout
+or clone https://github.com/mkuziuk/exuvia.git into ~/Projects/exuvia.
+Run bin/install-skill from that checkout and verify ~/.agents/skills/exuvia
+links to its skills/exuvia directory. Keep any existing skill intact.
+Stop before setting up or starting a VM.
+```
+
+Or run these commands in Terminal with Git and Python 3.9+. If you already have a checkout, run just `bin/install-skill` from its root.
+
+```sh
+git clone https://github.com/mkuziuk/exuvia.git ~/Projects/exuvia &&
+  cd ~/Projects/exuvia &&
+  bin/install-skill
+```
+
+Codex already discovers the skill inside the Exuvia checkout. Restart Codex if `$exuvia` is missing, then [prepare your first guest](docs/install.md).
 
 ## Does the plot survive closing the book?
 
@@ -62,7 +85,7 @@ The [script](docs/example/replay.py) compares the teal stroke with `sin(4*x)*exp
 
 **The Codex executor has full access to your Mac.** It runs with `danger-full-access` in the application checkout. Use only trusted repositories, protocols and builds. Read the [security guide](SECURITY.md) before running a live test.
 
-[Install Exuvia and prepare a guest](docs/install.md). Give [`$exuvia`](skills/exuvia/SKILL.md) a repository, a built artifact and a behavior to check. Exuvia boots a clean clone, installs the build, lets Codex inspect and interact with its windows, then verifies that the clone is gone.
+Once [a guest is ready](docs/install.md), give [`$exuvia`](skills/exuvia/SKILL.md) a repository, a built artifact and a behavior to check. Exuvia boots a clean clone, installs the build, lets Codex inspect and interact with its windows, then verifies that the clone is gone.
 
 ```text
 Use $exuvia on macOS for ~/Projects/reader with dist/Reader.zip.

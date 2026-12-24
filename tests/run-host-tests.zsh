@@ -24,6 +24,8 @@ mkdir "$scratch/home" "$scratch/bin"
 ln -s "$PWD/tests/mocks/codex" "$scratch/bin/codex"
 
 suites=(
+  test_host_checks.py
+  test_ci_guest.py
   test_kvm_runner.py
   test_kvm_controller.zsh
   test_workflow.zsh

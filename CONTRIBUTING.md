@@ -17,6 +17,20 @@ The suites use temporary state, simulated hypervisors and a version-only Codex s
 - For VM lifecycle changes, check startup failures, concurrent ownership, cleanup and evidence. Preserve recorded identities and the checks that prove a clone is gone.
 - For guest helpers, check [which files require a new template](docs/template-setup.md#replacing-a-verified-template). Coordinate any replacement with the machine owner.
 
+## When GitHub has no Mac runner
+
+After pushing reviewed changes to `mkuziuk/exuvia` main, the repository owner runs this from the clean checkout in a fresh session. Leave it running until it prints the result.
+
+```sh
+bin/check-host
+```
+
+Use the configured Apple silicon host with an authenticated `gh` owner session, Xcode command line tools, Homebrew FFmpeg under `/opt/homebrew` and a [verified macOS template](docs/template-setup.md). The command gives GitHub two minutes from job creation to assign a Mac. Set `--wait-seconds` to 0–840 to change that window. Use `--run-id` to select a specific push of the current commit.
+
+If GitHub assigns a runner, its result stands. Otherwise Exuvia prepares a disposable Mac and verifies the commit archive and media tools before requesting cancellation. A busy VM slot leaves the hosted job alone. The fallback runs the same suite only after GitHub confirms the job never started. It can also recover GitHub's explicit runner acquisition timeout. Failed tests and manual cancellations stop the check.
+
+GitHub credentials stay on the host. After the suite passes and the VM is gone, the owner posts **Exuvia / Local Mac** on the commit. A separate [Actions run](.github/workflows/host-tests.yml) verifies that result against the unassigned job and commit. The original job keeps its cancellation or capacity failure. Pull requests always use GitHub-hosted runners.
+
 ## Verify on a guest
 
 Read the [runbook](docs/runner.md) and [acceptance guide](docs/acceptance.md). Use one configured checkout for the entire run. Never give an unreviewed pull request access to a real VM host, a personal Keychain or the full-access Codex executor.

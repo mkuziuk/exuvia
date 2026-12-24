@@ -23,35 +23,38 @@ Expect `Darwin arm64`, a working system `/usr/bin/jq` and both Codex options. Th
 
 For the editor walkthrough, check that [Apple's Linux translation runtime](template-setup.md#linux-x64-apps-on-apple-silicon) is available. If your Mac requires a separate Rosetta installation, complete it first. Have `zstd` on your PATH if the system tar needs it to read the DEB. Video is optional and requires `ffmpeg` with `libx264` and `ffprobe`.
 
-## 2. Clone and check the skill
+## 2. Add the Exuvia skill
 
-Use a stable location where you can keep the checkout and its VM state. Run the remaining commands from the repository root.
+If you followed the [README](../README.md#add-the-exuvia-skill), open that checkout. Otherwise, choose a stable location where you can keep Exuvia and its VM state. Skip cloning if you already have a trusted checkout.
 
 ```zsh
-git clone https://github.com/mkuziuk/exuvia.git
-cd exuvia
+git clone https://github.com/mkuziuk/exuvia.git ~/Projects/exuvia &&
+  cd ~/Projects/exuvia
+```
+
+Run the remaining commands from the Exuvia repository root. Codex already discovers the [bundled skill](../skills/exuvia/SKILL.md) through `.agents/skills/exuvia` in this checkout. If you only use Exuvia here, you can skip the user-wide link.
+
+### Use the skill in other projects
+
+To make `$exuvia` available in your application repositories, run the installer once and check that the link points to this checkout.
+
+```zsh
+bin/install-skill &&
+  test "$HOME/.agents/skills/exuvia/SKILL.md" -ef skills/exuvia/SKILL.md
+```
+
+The installer creates an absolute symlink from `~/.agents/skills/exuvia` to this checkout’s `skills/exuvia` directory. It does not prepare a guest or start a VM. Running it again for the same checkout is safe. If a file, directory or different link already occupies that path, the installer stops and leaves it untouched. Inspect the existing installation before deciding which checkout to use.
+
+### Check the skill
+
+Open Codex and look for `$exuvia`. [Codex follows skill directory symlinks](https://developers.openai.com/codex/skills/), so the skill and launcher update with the checkout. Restart Codex if the skill is missing. If two entries appear, choose the one pointing to the configured checkout.
+
+```zsh
 test .agents/skills/exuvia/SKILL.md -ef skills/exuvia/SKILL.md
 python3 skills/exuvia/scripts/run.py --help
 ```
 
-The help should list `--linux-x64` and `--record-video`. Open Codex in this checkout and look for `$exuvia`. The repository's `.agents/skills/exuvia` link points to the [tracked skill](../skills/exuvia/SKILL.md). [Codex follows skill directory symlinks](https://developers.openai.com/codex/skills/). No user-wide installation is required.
-
-If the repo entry is missing, verify that Git preserved the link, then restart Codex in this directory. The Python launcher also works directly.
-
-### Use the skill in other projects
-
-To make `$exuvia` available from any app checkout, link this trusted checkout once. Skip this step if you only work from the Exuvia directory. The following commands refuse to overwrite an existing skill.
-
-```zsh
-mkdir -p "$HOME/.agents/skills"
-skill="$HOME/.agents/skills/exuvia"
-if [[ ! -e "$skill" && ! -L "$skill" ]]; then
-  ln -s "$PWD/skills/exuvia" "$skill"
-fi
-test "$skill/SKILL.md" -ef skills/exuvia/SKILL.md
-```
-
-Restart Codex to refresh skill discovery. A symlink keeps the launcher, runbook and schema together across updates. If two entries appear, choose the one pointing to the configured checkout.
+The help should list `--linux-x64` and `--record-video`. The Python launcher also works directly.
 
 ## 3. Prepare Ubuntu for x64 apps
 
@@ -138,7 +141,7 @@ Windows translates supported x64 applications automatically. Supply the executab
 
 ## Test another repository
 
-Keep Codex in the harness checkout. Give `$exuvia` the target repository, platform, existing artifact and expected behavior. For example, replace the paths below with your own.
+Open Codex in your application repository if you [linked the skill](#use-the-skill-in-other-projects), or in the Exuvia checkout for the bundled skill. Give `$exuvia` the target repository, platform, existing artifact and expected behavior. For example, replace the paths below with your own.
 
 ```text
 Use $exuvia on native Ubuntu for /path/to/app. Test its existing

@@ -128,6 +128,63 @@ class LauncherTests(unittest.TestCase):
                 self.assertFalse(Path(plan['output_dir']).exists())
         self.assertEqual(list(home.iterdir()), [])
 
+    def install_skill(self, home, *args):
+        return subprocess.run([ROOT / 'bin/install-skill', *args], cwd=self.repo,
+                              env=dict(os.environ, HOME=str(home)), capture_output=True,
+                              text=True, timeout=10)
+
+    def test_installer_links_this_checkout_once_from_another_directory(self):
+        home = self.root / 'user home'
+        home.mkdir()
+        link = home / '.agents/skills/exuvia'
+        self.assertEqual(self.install_skill(home, '--help').returncode, 0)
+        self.assertFalse((home / '.agents').exists())
+        first = self.install_skill(home)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(Path(os.readlink(link)), SCRIPTS.parent)
+        inode = link.lstat().st_ino
+        repeat = self.install_skill(home)
+        self.assertEqual(repeat.returncode, 0, repeat.stderr)
+        self.assertEqual(link.lstat().st_ino, inode)
+        preview = subprocess.run([
+            sys.executable, link / 'scripts/run.py', '--dry-run', '--repo', '.',
+            '--platform', 'linux', '--artifact', 'App.deb', '--codex-bin', self.codex,
+        ], cwd=self.repo, env=dict(os.environ, HOME=str(home)), capture_output=True,
+           text=True, timeout=10, check=True)
+        self.assertEqual(json.loads(preview.stdout)['harness'], str(ROOT))
+
+    def test_installer_preserves_unrelated_destinations_including_dangling_links(self):
+        for kind in ('directory', 'file', 'other link', 'dangling link'):
+            with self.subTest(kind=kind):
+                home = self.root / kind
+                target = home / 'unrelated'
+                link = home / '.agents/skills/exuvia'
+                link.parent.mkdir(parents=True)
+                if kind == 'directory':
+                    link.mkdir()
+                    (link / 'SKILL.md').write_text('keep')
+                elif kind == 'file':
+                    link.write_text('keep')
+                else:
+                    if kind == 'other link':
+                        target.mkdir()
+                        (target / 'SKILL.md').write_text('keep')
+                    link.symlink_to(target, target_is_directory=True)
+                inode = link.lstat().st_ino
+                result = self.install_skill(home)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(str(link), result.stderr)
+                self.assertEqual(link.lstat().st_ino, inode)
+                if kind.endswith('link'):
+                    self.assertEqual(Path(os.readlink(link)), target)
+                if kind == 'dangling link':
+                    self.assertFalse(target.exists())
+                elif kind == 'file':
+                    self.assertEqual(link.read_text(), 'keep')
+                else:
+                    self.assertEqual(list(link.iterdir()), [link / 'SKILL.md'])
+                    self.assertEqual((link / 'SKILL.md').read_text(), 'keep')
+
     def test_existing_state_is_pinned_for_cli_and_launcher(self):
         env = dict(os.environ, MACLAB_HOME=str(self.harness))
         env.pop('MACLAB_STATE_DIR', None)
