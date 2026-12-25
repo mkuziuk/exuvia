@@ -12,7 +12,7 @@ pub use posix::LinuxPackage;
 
 use crate::{
     Error, InstallReceipt, Outcome, Platform, Result, Run, StagedArtifact, Status, atomic_write,
-    check_interrupted, lifecycle, linux, now, safe_relative, transport, windows,
+    check_interrupted, lifecycle, linux, now, safe_relative, state::RunState, transport, windows,
 };
 use serde::{
     Deserialize,
@@ -23,19 +23,19 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 pub fn install(run: &Run, artifact: StagedArtifact, app: &str) -> Result<InstallReceipt> {
-    run.check_guest()?;
+    run.check_guest(&run.state()?)?;
     match run.platform {
         Platform::Windows => windows::install(run, artifact, app),
         Platform::Macos | Platform::Linux => posix::install(run, artifact, app),
     }
 }
 
-pub fn start(run: &Run, artifact: &Path, app_name: &str) -> Result<()> {
-    run.identity(false)?;
+pub fn start(run: &Run, state: &RunState, artifact: &Path, app_name: &str) -> Result<()> {
+    run.startup_identity(state)?;
     let artifact = StagedArtifact::new(run, artifact)?;
     check_start_artifact(run, &artifact.payload, app_name)?;
     check_interrupted()?;
-    lifecycle::up(run, lifecycle::Startup::Application)?;
+    lifecycle::up(run, &run.state()?, lifecycle::Startup::Application)?;
 
     // A normal installer/driver failure leaves the guest available for
     // inspection. A signal ends this controller's work, so tear down the

@@ -136,10 +136,9 @@ pub fn verify_guest(run: &Run, ip: IpAddr, probe: impl FnOnce() -> Result<Guest>
     run.event(title, description, Outcome::Pass)
 }
 
-pub fn up(run: &Run, startup: Startup) -> Result<()> {
-    let identity = run.identity(false)?;
-    let target = run.target()?;
-    let state = run.state()?;
+pub fn up(run: &Run, state: &RunState, startup: Startup) -> Result<()> {
+    let identity = run.startup_identity(state)?;
+    let target = state.checked_target()?;
     if let Some(video) = &state.video {
         if run.backend == Backend::Kvm
             || !matches!(video, video::Video::Requested {})
@@ -188,7 +187,7 @@ pub fn up(run: &Run, startup: Startup) -> Result<()> {
         Ok(())
     };
     if let Err(failure) = start() {
-        if run.status()? == Status::Created {
+        if run.state()?.status == Status::Created {
             lock::release(run)?;
         } else {
             // Optional diagnostics must never prevent an attempted teardown.
@@ -285,7 +284,7 @@ fn finish(run: &Run, status: Status) -> Result<()> {
 /// A refused start or an already deleted guest conveys no authority to
 /// remove a matching destination, even when its old lock still exists.
 fn confirm_absence(run: &Run, state: &RunState, owned: bool, keep: bool) -> Result<()> {
-    let identity = run.identity(true)?;
+    let identity = run.cleanup_identity()?;
     let preflight = state.status == Status::Created;
     let absent = match run.backend {
         Backend::Tart => tart::absent(run, &identity)?,
@@ -328,7 +327,7 @@ fn confirm_absence(run: &Run, state: &RunState, owned: bool, keep: bool) -> Resu
 
 fn stop_guest(run: &Run, keep: bool) -> Result<()> {
     lock::require_owner(run)?;
-    let identity = run.identity(true)?;
+    let identity = run.cleanup_identity()?;
     match run.backend {
         Backend::Tart => tart::down(run, keep, &identity),
         Backend::Fusion => fusion::down(run, keep),

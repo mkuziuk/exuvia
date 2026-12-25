@@ -164,7 +164,8 @@ mod tests {
         ] {
             let mut raw = json!(RunState::for_test());
             raw[key] = value.clone();
-            let mut loaded = RunState::decode(raw, "fixture", true).unwrap();
+            let (mut loaded, _) =
+                RunState::decode(raw, "fixture", crate::state::Access::Cleanup).unwrap();
             assert!(!loaded.confirmed_nonsecret());
             assert!(!loaded.secret_cleanup_safe());
             assert!(loaded.begin_entry("fixture", &"a".repeat(64)).is_err());

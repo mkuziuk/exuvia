@@ -279,12 +279,7 @@ impl Secret {
         };
         // A missing snapshot, even a missing result directory, must enter
         // the safety handler if the caller is trying to clear a field.
-        let run = if name.is_none() {
-            Run::for_clear(cfg, &field.run_id)?
-        } else {
-            Run::recover(cfg, &field.run_id)?
-        };
-        run.check_guest()?;
+        let run = Run::for_secret(cfg, &field.run_id, name.is_none())?;
         secret::action(
             &run,
             &field.app,
@@ -359,6 +354,13 @@ impl Report {
     }
 }
 
+fn down(cfg: &Config, id: &str, keep: bool) -> Result<()> {
+    let run = Run::for_cleanup(cfg, id, keep)?;
+    lifecycle::down(&run, keep)?;
+    let status = if keep { "kept" } else { "deleted" };
+    Ok(writeln!(io::stdout(), "CLEANUP={status}")?)
+}
+
 fn new_run(mut cfg: Config, platform: Platform, mut options: NewRun) -> Result<()> {
     if options.linux_x64 && platform != Platform::Linux {
         return Err(Error::usage("--linux-x64 requires --platform linux"));
@@ -401,12 +403,10 @@ fn doctor(
     host_only: bool,
 ) -> Result<()> {
     if let Some(id) = id {
-        let run = Run::operational(cfg, id)?;
-        writeln!(
-            io::stdout(),
-            "{}",
-            lifecycle::doctor(cfg, &run.target()?, run.linux_x64, Some(&run), host_only)?
-        )?;
+        let (run, state) = Run::operational(cfg, id)?;
+        let target = state.checked_target()?;
+        let message = lifecycle::doctor(cfg, &target, run.linux_x64, Some(&run), host_only)?;
+        writeln!(io::stdout(), "{message}")?;
         return Ok(());
     }
     let platforms = if all {
@@ -510,15 +510,14 @@ impl Command {
                     serde_json::to_string_pretty(&read_json(&file)?)?
                 )?;
             }
-            Self::Up(arg) => lifecycle::up(
-                &Run::operational(&cfg, &arg.run_id)?,
-                lifecycle::Startup::Guest,
-            )?,
-            Self::Start(arg) => workflow::start(
-                &Run::operational(&cfg, &arg.run_id)?,
-                &arg.artifact,
-                &arg.app_name,
-            )?,
+            Self::Up(arg) => {
+                let (run, state) = Run::operational(&cfg, &arg.run_id)?;
+                lifecycle::up(&run, &state, lifecycle::Startup::Guest)?;
+            }
+            Self::Start(arg) => {
+                let (run, state) = Run::operational(&cfg, &arg.run_id)?;
+                workflow::start(&run, &state, &arg.artifact, &arg.app_name)?;
+            }
             Self::Install(arg) => {
                 let run = guest(&arg.run_id)?;
                 let artifact = crate::StagedArtifact::new(&run, &arg.artifact)?;
@@ -593,7 +592,7 @@ impl Command {
                 mut screenshot,
                 mut accessibility,
             }) => {
-                let run = Run::open(&cfg, &run_id)?;
+                let (run, _) = Run::open(&cfg, &run_id)?;
                 if let Some(name) = name {
                     workflow::checkpoint_name(&name)?;
                     screenshot = format!("evidence/{name}.png");
@@ -611,7 +610,7 @@ impl Command {
                 writeln!(io::stdout(), "{}/timeline.md", run.results()?.display())?;
             }
             Self::Report(report) => {
-                let run = Run::open(&cfg, &report.run_id)
+                let (run, _) = Run::open(&cfg, &report.run_id)
                     .map_err(|e| Error::failed(format!("failed to prepare report: {e}")))?;
                 report.write(&run)?;
             }
@@ -619,23 +618,8 @@ impl Command {
             Self::Down {
                 run_id,
                 keep_on_failure,
-            } => {
-                let run = if keep_on_failure {
-                    Run::recover(&cfg, &run_id)?
-                } else {
-                    Run::for_cleanup(&cfg, &run_id)?
-                };
-                lifecycle::down(&run, keep_on_failure)?;
-                writeln!(
-                    io::stdout(),
-                    "CLEANUP={}",
-                    if keep_on_failure { "kept" } else { "deleted" }
-                )?;
-            }
-            Self::Cleanup(arg) => {
-                lifecycle::down(&Run::for_cleanup(&cfg, &arg.run_id)?, false)?;
-                writeln!(io::stdout(), "CLEANUP=deleted")?;
-            }
+            } => down(&cfg, &run_id, keep_on_failure)?,
+            Self::Cleanup(arg) => down(&cfg, &arg.run_id, false)?,
         }
         Ok(())
     }

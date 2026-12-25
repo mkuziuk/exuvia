@@ -83,8 +83,8 @@ pub fn collect(run: &Run, app: &str, bundle_id: &str) -> Result<()> {
         s.collected_at = None;
     })?;
     check_interrupted()?;
-    run.check_guest()?;
     let state = run.state()?;
+    run.check_guest(&state)?;
     let sensitive = state.secret_bearing()?;
     if sensitive {
         purge(run)?;

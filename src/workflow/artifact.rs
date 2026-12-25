@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 pub fn check_start_artifact(run: &Run, artifact: &Path, app_name: &str) -> Result<()> {
-    let target = run.target()?;
+    let target = run.state()?.checked_target()?;
     let kind = artifact.symlink_metadata()?.file_type();
     match target.platform {
         Platform::Macos => {

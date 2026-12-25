@@ -347,7 +347,7 @@ pub fn readiness(run: &Run) -> Result<crate::lifecycle::Guest> {
             "Linux guest readiness could not be established"
         }));
     }
-    let expected = run.target()?.architecture;
+    let expected = run.state()?.checked_target()?.architecture;
     if architecture != expected {
         return Err(Error::blocked(format!(
             "Linux guest architecture was not {expected}"

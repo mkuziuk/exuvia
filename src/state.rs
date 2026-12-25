@@ -11,6 +11,16 @@ use std::path::PathBuf;
 
 pub const SCHEMA: u8 = 1;
 
+/// A guarded command may recover a damaged record at claim time only.
+/// Once restricted to ownership, no later write can re-enable guest access.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Access {
+    Normal,
+    Guarded,
+    Cleanup,
+    OwnershipOnly,
+}
+
 // Missing and null have different meanings. An absent route may have an old
 // local default, but an explicitly invalid one must never select an adapter.
 fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
@@ -247,7 +257,7 @@ impl RunState {
         Ok(state)
     }
 
-    pub fn decode(record: Value, id: &str, cleanup: bool) -> Result<Self> {
+    pub fn decode(record: Value, id: &str, access: Access) -> Result<(Self, Access)> {
         if record.get("state_schema").is_none() {
             return Err(Error::blocked(
                 "unversioned run. Use status or cleanup, then start a new run",
@@ -256,15 +266,24 @@ impl RunState {
         // A healthy guest can still shut down over its pinned SSH connection.
         // Damaged receipts and pre-migration records authorize only the
         // hypervisor's own teardown, with the original observations preserved.
-        let state = match Self::deserialize(&record) {
-            Ok(state) if !state.recovery_only => state,
-            _ if cleanup => Self::ownership_only(record)?,
-            Ok(_) => {
-                return Err(Error::blocked(
-                    "migrated runs allow status and cleanup only",
-                ));
+        let migrated = record.get("recovery_only") == Some(&Value::Bool(true));
+        if migrated && matches!(access, Access::Normal | Access::Guarded) {
+            return Err(Error::blocked(
+                "migrated runs allow status and cleanup only",
+            ));
+        }
+        let complete = if migrated || access == Access::OwnershipOnly {
+            None
+        } else {
+            Self::deserialize(&record).ok()
+        };
+        let (state, next) = match complete {
+            Some(state) if access == Access::Guarded => (state, Access::Normal),
+            Some(state) => (state, access),
+            None if access == Access::Normal => {
+                return Err(Error::blocked("invalid recorded run state"));
             }
-            Err(_) => return Err(Error::blocked("invalid recorded run state")),
+            None => (Self::ownership_only(record)?, Access::OwnershipOnly),
         };
         if state.state_schema != SCHEMA {
             return Err(Error::blocked("unsupported run state version"));
@@ -283,7 +302,15 @@ impl RunState {
             return Err(Error::blocked("invalid recorded result directory"));
         }
         checked_path(result)?;
-        Ok(state)
+        Ok((state, next))
+    }
+
+    pub fn checked_target(&self) -> Result<Target> {
+        let target = self.target()?;
+        if self.expected_architecture.as_deref() != Some(&target.architecture) {
+            return Err(Error::blocked("unexpected recorded guest architecture"));
+        }
+        Ok(target)
     }
 
     pub fn target(&self) -> Result<Target> {
@@ -313,5 +340,32 @@ impl RunState {
             result_dir: "/tmp/results/fixture".into(),
             ..Self::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guarded_claims_cannot_gain_guest_access_during_teardown() {
+        let mut raw = json!(RunState::for_test());
+        raw["ip"] = json!("192.0.2.1");
+        let (_, normal) = RunState::decode(raw.clone(), "fixture", Access::Guarded).unwrap();
+        assert_eq!(normal, Access::Normal);
+
+        raw["outcome"] = json!(42);
+        assert!(RunState::decode(raw.clone(), "fixture", normal).is_err());
+        let (mut damaged, restricted) = RunState::decode(raw, "fixture", Access::Guarded).unwrap();
+        assert_eq!(restricted, Access::OwnershipOnly);
+        assert!(damaged.ip.is_none());
+
+        // Publishing BLOCKED incidentally repairs the only malformed field.
+        // This command must still use the hypervisor alone for teardown.
+        damaged.extra.remove("outcome");
+        damaged.outcome = Some(Outcome::Blocked);
+        let (after, _) = RunState::decode(json!(damaged), "fixture", restricted).unwrap();
+        assert!(after.ip.is_none());
+        assert_eq!(after.extra["ip"], "192.0.2.1");
     }
 }

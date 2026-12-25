@@ -6,7 +6,7 @@ mod process;
 mod readiness;
 mod template;
 
-pub use ownership::{absent, down, recorded_vmx};
+pub use ownership::{absent, checked_vmx, down, recorded_vmx};
 pub use probe::Probe;
 pub use template::{snapshot_name, template_vmx};
 

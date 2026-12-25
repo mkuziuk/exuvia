@@ -29,12 +29,11 @@ fn open_directory(dir: &Path) -> Result<File> {
 /// Check the literal names and paths in the same record. Legacy names are
 /// accepted for cleanup only. Never canonicalize a supplied clone path.
 pub fn recorded_vmx(run: &Run, cleanup: bool) -> Result<PathBuf> {
-    destination(run, cleanup).map(|(vmx, _)| vmx)
+    checked_vmx(run, &run.state()?, cleanup)
 }
 
-fn destination(run: &Run, cleanup: bool) -> Result<(PathBuf, RunState)> {
+pub fn checked_vmx(run: &Run, state: &RunState, cleanup: bool) -> Result<PathBuf> {
     run.config.validate_state_root()?;
-    let state = run.state()?;
     let invalid = || {
         Error::blocked(format!(
             "Windows run {} does not record its exact owned VMX identity",
@@ -44,7 +43,7 @@ fn destination(run: &Run, cleanup: bool) -> Result<(PathBuf, RunState)> {
     if run.platform != Platform::Windows || run.backend != Backend::Fusion || run.host != "local" {
         return Err(invalid());
     }
-    let vm = checked_identity(&state, run.platform, &run.id, cleanup)?.vm;
+    let vm = checked_identity(state, run.platform, &run.id, cleanup)?.vm;
     let dir = safe_relative(&run.config.state, &format!("vms/windows/{}", run.id))?;
     let vmx = safe_relative(&dir, &format!("{vm}.vmx"))?;
     if state.vm_dir.as_deref() != Some(checked_path(&dir)?)
@@ -75,7 +74,7 @@ fn destination(run: &Run, cleanup: bool) -> Result<(PathBuf, RunState)> {
             ));
         }
     }
-    Ok((vmx, state))
+    Ok(vmx)
 }
 
 fn clone_confirmed(state: &RunState) -> bool {
@@ -110,7 +109,8 @@ pub(super) fn reserve(run: &Run, vmx: &Path, startup: crate::lifecycle::Startup)
         .recursive(true)
         .mode(0o700)
         .create(parent)?;
-    let (recorded, state) = destination(run, false)?;
+    let state = run.state()?;
+    let recorded = checked_vmx(run, &state, false)?;
     if recorded != vmx || state.clone_type.is_some() || state.fusion_directory.is_some() {
         return Err(Error::blocked(
             "Windows destination changed or already records a clone",
@@ -292,7 +292,8 @@ pub fn down(run: &Run, keep: bool) -> Result<()> {
         let directory = open_directory(dir)?;
         let original = directory_id(&directory.metadata()?);
         let verify = || -> Result<()> {
-            let (recorded, state) = destination(run, true)?;
+            let state = run.state()?;
+            let recorded = checked_vmx(run, &state, true)?;
             if !clone_confirmed(&state) {
                 return Err(Error::blocked(
                     "the full Windows clone was never confirmed. Refusing to alter the VMX or its directory",
@@ -337,7 +338,8 @@ pub fn down(run: &Run, keep: bool) -> Result<()> {
     } else if dir.try_exists()? {
         let directory = open_directory(dir)?;
         let original = directory_id(&directory.metadata()?);
-        let (recorded, state) = destination(run, true)?;
+        let state = run.state()?;
+        let recorded = checked_vmx(run, &state, true)?;
         let resuming =
             clone_confirmed(&state) && state.fusion_delete_directory.as_ref() == Some(&original);
         // Without proof of an interrupted deletion, only a fresh, empty

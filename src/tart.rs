@@ -271,7 +271,7 @@ pub fn down(run: &Run, keep: bool, id: &Identity) -> Result<()> {
         Power::Stopped => (),
     }
     crate::lock::require_owner(run)?;
-    if run.identity(true)? != *id || !clone_confirmed(&run.state()?) {
+    if run.cleanup_identity()? != *id || !clone_confirmed(&run.state()?) {
         return Err(Error::blocked("Tart ownership changed during teardown"));
     }
     run.edit(|s| s.tart_delete_pending = Some(true))?;

@@ -7,11 +7,11 @@ use std::{
     sync::Mutex,
 };
 
-use crate::state::DirectoryId;
+use crate::state::{Access, DirectoryId};
 
 use crate::{
-    Backend, Config, Error, Identity, Outcome, Platform, Result, Status, Target, identity, now,
-    pins, read_json, safe_name, safe_relative, state::RunState, timeline, write_json,
+    Backend, Config, Error, Identity, Outcome, Platform, Result, Status, identity, now, pins,
+    read_json, safe_name, safe_relative, state::RunState, timeline, write_json,
 };
 
 pub(crate) fn directory_id(metadata: &fs::Metadata) -> DirectoryId {
@@ -33,13 +33,6 @@ pub(crate) fn legacy_clone_confirmation(record: &RunState) -> bool {
             .is_some_and(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok())
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Access {
-    Normal,
-    Guarded,
-    Cleanup,
-}
-
 #[derive(Debug)]
 pub struct Run {
     pub id: String,
@@ -51,7 +44,7 @@ pub struct Run {
     pub host: String,
     pub linux_x64: bool,
     recovery_only: bool,
-    cleanup: bool,
+    access: Access,
     result_identity: Option<(File, DirectoryId)>,
     directory: File,
     writer: Mutex<()>,
@@ -71,30 +64,30 @@ impl Run {
         Ok(path)
     }
 
-    pub fn open(cfg: &Config, id: &str) -> Result<Self> {
-        let run = Self::recover(cfg, id)?;
+    pub fn open(cfg: &Config, id: &str) -> Result<(Self, RunState)> {
+        let (run, state) = Self::claim(cfg, id, Access::Normal)?;
         if !run.has_results() {
             return Err(Error::blocked(
                 "recorded result directory is unavailable or unsafe",
             ));
         }
-        Ok(run)
+        Ok((run, state))
     }
 
-    pub fn operational(cfg: &Config, id: &str) -> Result<Self> {
-        let run = Self::open(cfg, id)?;
-        run.check_operational()?;
-        Ok(run)
+    pub fn operational(cfg: &Config, id: &str) -> Result<(Self, RunState)> {
+        let (run, state) = Self::open(cfg, id)?;
+        run.check_operational(&state)?;
+        Ok((run, state))
     }
 
     pub fn guest(cfg: &Config, id: &str) -> Result<Self> {
-        let run = Self::open(cfg, id)?;
-        run.check_guest()?;
+        let (run, state) = Self::open(cfg, id)?;
+        run.check_guest(&state)?;
         Ok(run)
     }
 
-    pub fn check_guest(&self) -> Result<()> {
-        let state = self.check_operational()?;
+    pub fn check_guest(&self, state: &RunState) -> Result<()> {
+        self.check_operational(state)?;
         if state.status != Status::Running {
             return Err(Error::blocked("this command requires a running guest"));
         }
@@ -106,66 +99,66 @@ impl Run {
         crate::lock::require_owner(self)
     }
 
-    fn check_operational(&self) -> Result<RunState> {
-        let state = self.state()?;
-        checked_identity(&state, self.platform, &self.id, false)?;
+    fn check_operational(&self, state: &RunState) -> Result<()> {
         if self.backend == Backend::Fusion {
-            crate::fusion::recorded_vmx(self, false)?;
+            crate::fusion::checked_vmx(self, state, false)?;
+        } else {
+            checked_identity(state, self.platform, &self.id, false)?;
         }
-        Ok(state)
+        Ok(())
     }
 
-    /// Cleanup still has to work after evidence has gone missing. Keep its
-    /// local log and adapter proofs in the locked state directory in that
-    /// case. Never follow a replacement result symlink or recreate evidence.
-    pub fn recover(cfg: &Config, id: &str) -> Result<Self> {
-        Self::claim(cfg, id, Access::Normal)
+    /// Retention requires a complete modern record. Explicit deletion may
+    /// migrate old records and recover even if the evidence directory is gone.
+    pub fn for_cleanup(cfg: &Config, id: &str, keep: bool) -> Result<Self> {
+        let access = if keep {
+            Access::Normal
+        } else {
+            Access::Cleanup
+        };
+        Self::claim(cfg, id, access).map(|(run, _)| run)
     }
 
-    pub fn for_cleanup(cfg: &Config, id: &str) -> Result<Self> {
-        Self::claim(cfg, id, Access::Cleanup)
-    }
-
-    pub fn for_clear(cfg: &Config, id: &str) -> Result<Self> {
-        let (run, _) = Self::guarded(cfg, id, true)?;
+    pub fn for_secret(cfg: &Config, id: &str, clearing: bool) -> Result<Self> {
+        let access = if clearing {
+            Access::Guarded
+        } else {
+            Access::Normal
+        };
+        let (run, state) = Self::claim(cfg, id, access)?;
+        run.check_guest(&state)?;
+        run.require_complete(clearing)?;
         Ok(run)
     }
 
     pub fn for_finish(cfg: &Config, id: &str) -> Result<(Self, Status)> {
-        Self::guarded(cfg, id, false)
+        let (run, state) = Self::claim(cfg, id, Access::Guarded)?;
+        run.require_complete(false)?;
+        Ok((run, state.status))
     }
 
     /// Keep ownership locked if damaged evidence prevents a requested field
     /// clear or finish. Never attempt another guest operation in that case.
-    fn guarded(cfg: &Config, id: &str, clearing: bool) -> Result<(Self, Status)> {
-        let mut run = Self::claim(cfg, id, Access::Guarded)?;
-        run.cleanup = false;
-        match run.status() {
-            Ok(status) => Ok((run, status)),
-            Err(error) => {
-                run.cleanup = true;
-                if clearing {
-                    if run.check_operational()?.status != Status::Running {
-                        return Err(error);
-                    }
-                    crate::lock::require_owner(&run)?;
-                }
-                let _ = run.edit(|s| {
-                    s.extra.remove("outcome");
-                    s.outcome = Some(Outcome::Blocked);
-                    if clearing {
-                        s.fail_credential("The recorded secure field could not be verified");
-                    }
-                });
-                crate::lifecycle::down(&run, false)?;
-                Err(Error::blocked(format!(
-                    "{error}. Guest deleted without a report"
-                )))
-            }
+    fn require_complete(&self, clearing: bool) -> Result<()> {
+        if self.access != Access::OwnershipOnly {
+            return Ok(());
         }
+        let _ = self.edit(|s| {
+            s.extra.remove("outcome");
+            s.outcome = Some(Outcome::Blocked);
+            if clearing {
+                s.fail_credential("The recorded secure field could not be verified");
+            }
+        });
+        crate::lifecycle::down(self, false)?;
+        Err(Error::blocked(
+            "invalid recorded run state. Guest deleted without a report",
+        ))
     }
 
-    fn claim(cfg: &Config, id: &str, access: Access) -> Result<Self> {
+    /// Return the snapshot that established this claim. Use it for initial
+    /// checks only. Mutations and I/O must revalidate the state at point of use.
+    fn claim(cfg: &Config, id: &str, access: Access) -> Result<(Self, RunState)> {
         let file = Self::path(cfg, id)?;
         // Lock the stable directory inode, never state.json which changes
         // inode on each commit. Only local VM mutations share this lock.
@@ -176,15 +169,9 @@ impl Run {
         directory
             .try_lock()
             .map_err(|e| Error::blocked(format!("cannot claim run {id} for this command: {e}")))?;
-        let mut raw = read_json(&file)?;
+        let mut raw = Self::read_locked(cfg, id, &directory)?;
         let migrating = access == Access::Cleanup && RunState::migrate(&mut raw, id)?;
-        let cleanup = access != Access::Normal;
-        let record = RunState::decode(raw, id, cleanup)?;
-        if access == Access::Guarded && record.recovery_only {
-            return Err(Error::blocked(
-                "migrated runs allow status and cleanup only",
-            ));
-        }
+        let (record, access) = RunState::decode(raw, id, access)?;
         let target = record.target()?;
         let linux_x64 = record.linux_x64.unwrap_or_default();
         let result = &record.result_dir;
@@ -208,21 +195,22 @@ impl Run {
         if migrating {
             write_json(&file, &record)?;
         }
-        Ok(Self {
+        let run = Self {
             id: id.into(),
             file,
             config: cfg.clone(),
             directory,
-            result: record.result_dir,
+            result: record.result_dir.clone(),
             recovery_only: record.recovery_only,
-            cleanup,
+            access,
             result_identity,
             platform: target.platform,
             backend: target.backend,
             host: target.host,
             linux_x64,
             writer: Mutex::new(()),
-        })
+        };
+        Ok((run, record))
     }
 
     pub fn has_results(&self) -> bool {
@@ -274,14 +262,19 @@ impl Run {
         Ok(())
     }
 
-    pub fn state(&self) -> Result<RunState> {
-        let file = Self::path(&self.config, &self.id)?;
+    fn read_locked(cfg: &Config, id: &str, directory: &File) -> Result<serde_json::Value> {
+        let file = Self::path(cfg, id)?;
         let current = fs::symlink_metadata(file.parent().unwrap())?;
-        let reserved = self.directory.metadata()?;
+        let reserved = directory.metadata()?;
         if (current.dev(), current.ino()) != (reserved.dev(), reserved.ino()) {
             return Err(Error::blocked("run directory changed during command"));
         }
-        let record = RunState::decode(read_json(&file)?, &self.id, self.cleanup)?;
+        read_json(&file)
+    }
+
+    pub fn state(&self) -> Result<RunState> {
+        let raw = Self::read_locked(&self.config, &self.id, &self.directory)?;
+        let (record, _) = RunState::decode(raw, &self.id, self.access)?;
         self.validate(&record)?;
         Ok(record)
     }
@@ -321,32 +314,23 @@ impl Run {
         }
     }
 
-    pub fn target(&self) -> Result<Target> {
-        let state = self.state()?;
-        let target = state.target()?;
-        if state.expected_architecture.as_deref() != Some(&target.architecture) {
-            return Err(Error::blocked("unexpected recorded guest architecture"));
-        }
-        Ok(target)
-    }
-
-    pub fn status(&self) -> Result<Status> {
-        Ok(self.state()?.status)
-    }
-
     pub fn secret_bearing(&self) -> Result<bool> {
         self.state()?.secret_bearing()
     }
 
-    pub fn identity(&self, cleanup: bool) -> Result<Identity> {
-        let record = self.state()?;
-        if !cleanup && record.status != Status::Created {
+    pub fn startup_identity(&self, record: &RunState) -> Result<Identity> {
+        if record.status != Status::Created {
             return Err(Error::blocked(format!(
                 "run {} is not in created status",
                 self.id
             )));
         }
-        let identity = checked_identity(&record, self.platform, &self.id, cleanup)?;
+        checked_identity(record, self.platform, &self.id, false)
+    }
+
+    pub fn cleanup_identity(&self) -> Result<Identity> {
+        let record = self.state()?;
+        let identity = checked_identity(&record, self.platform, &self.id, true)?;
         if self.backend == Backend::Tart && record.identity_schema != Some(2) {
             self.check_legacy_collision(&identity)?;
         }
@@ -411,14 +395,15 @@ impl Run {
     ) -> Result<()> {
         crate::check_interrupted()?;
         crate::lock::require_owner(self)?;
-        self.identity(false)?;
-        self.edit(|state| {
+        self.modify(|state| {
+            self.startup_identity(state)?;
             state.status = Status::Starting;
             state.vm_start_at = Some(now());
             if matches!(startup, crate::lifecycle::Startup::Application) {
                 state.app_start_requested_at.clone_from(&state.vm_start_at);
             }
             reserve(state);
+            Ok(())
         })
     }
 
