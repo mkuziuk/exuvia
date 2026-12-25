@@ -1,7 +1,7 @@
 //! The state file is a flat, versioned object shared with the recorder and
 //! launcher. Only the controller owns lifecycle transitions and receipts.
 mod credentials;
-use crate::model::CredentialCleanup;
+use crate::model::{CredentialCleanup, RemoteShell};
 use credentials::CredentialUse;
 
 use crate::{Backend, Error, Outcome, Platform, Result, Status, Target, checked_path};
@@ -113,7 +113,7 @@ run_state! {
         ssh_user: String,
         ssh_authentication: String,
         known_hosts: String,
-        remote_shell: String,
+        remote_shell: RemoteShell,
         template_name: String,
         template_manifest: String,
         template_vmx: String,
@@ -134,7 +134,7 @@ run_state! {
         secret_field_cleared_at: String,
         secret_failure: String,
 
-        ip: String,
+        ip: std::net::IpAddr,
         desktop_uid: u64,
         guest_version: String,
         architecture: String,
@@ -195,7 +195,18 @@ impl RunState {
                 return None;
             }
         }
-        crate::json::object(record)
+        let state: Self = crate::json::object(record)?;
+        match (state.platform, state.remote_shell) {
+            (_, None)
+            | (
+                Some(Platform::Windows),
+                Some(RemoteShell::WindowsPowerShell | RemoteShell::PowerShell),
+            )
+            | (None | Some(Platform::Macos | Platform::Linux), Some(RemoteShell::Posix)) => {
+                Some(state)
+            }
+            _ => None,
+        }
     }
 
     /// Called only with the run directory locked for explicit deletion.
@@ -345,7 +356,7 @@ impl RunState {
 
     pub fn checked_target(&self) -> Result<Target> {
         let target = self.target()?;
-        if self.expected_architecture.as_deref() != Some(&target.architecture) {
+        if self.expected_architecture.as_deref() != Some(target.architecture) {
             return Err(Error::blocked("unexpected recorded guest architecture"));
         }
         Ok(target)
@@ -384,6 +395,26 @@ impl RunState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_endpoints_never_authorize_guest_access() {
+        let mut raw = json!(RunState::for_test());
+        for (key, value) in [
+            ("ip", json!("localhost")),
+            ("ip", json!("192.0.2.1:22")),
+            ("ip", json!({"V4":[192,0,2,1]})),
+            ("remote_shell", json!("powershell.exe")),
+            ("remote_shell", json!("unknown")),
+        ] {
+            raw[key] = value.clone();
+            assert!(RunState::decode(raw.clone(), "fixture", Access::Normal).is_err());
+            let (recovered, access) =
+                RunState::decode(raw.clone(), "fixture", Access::Cleanup).unwrap();
+            assert_eq!(access, Access::OwnershipOnly);
+            assert_eq!(recovered.extra[key], value);
+            raw.as_object_mut().unwrap().remove(key);
+        }
+    }
 
     #[test]
     fn receipts_require_named_fields_even_when_every_value_is_valid() {

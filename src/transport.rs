@@ -13,7 +13,6 @@ use crate::{
 use crate::{Status, state::RunState};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::fs;
-use std::net::IpAddr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -61,7 +60,7 @@ fn known_hosts(run: &Run, state: &RunState) -> Result<String> {
 struct Connection {
     options: Vec<String>,
     destination: String,
-    windows_shell: Option<String>,
+    windows_shell: Option<&'static str>,
 }
 
 impl Connection {
@@ -87,21 +86,13 @@ impl Connection {
         let user = user(run, &state)?;
         let ip = state
             .ip
-            .as_deref()
-            .filter(|s| s.parse::<IpAddr>().is_ok())
             .ok_or_else(|| Error::blocked("invalid guest address"))?;
-        let windows_shell = if run.platform == Platform::Windows {
-            let shell = match state.remote_shell.as_deref() {
-                None => "powershell.exe",
-                Some(s @ ("powershell.exe" | "pwsh.exe")) => s,
-                _ => return Err(Error::blocked("unsafe Windows remote shell in run state")),
-            };
-            Some(shell.to_owned())
-        } else {
-            if state.remote_shell.as_deref().is_some_and(|s| s != "posix") {
-                return Err(Error::blocked("unsafe remote shell in run state"));
-            }
-            None
+        let windows_shell = match state
+            .remote_shell
+            .unwrap_or_else(|| run.platform.default_shell())
+        {
+            crate::model::RemoteShell::Posix => None,
+            shell => Some(shell.as_str()),
         };
         // Bypass the host's own SSH aliases, multiplexed sockets and proxy
         // settings for this disposable address. The runner alias is separate.

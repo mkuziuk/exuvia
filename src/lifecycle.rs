@@ -105,7 +105,7 @@ pub struct Guest {
 /// A KVM connection must see the address and lease from the same observation.
 pub fn verify_guest(run: &Run, ip: IpAddr, probe: impl FnOnce() -> Result<Guest>) -> Result<()> {
     run.edit(|state| {
-        state.ip = Some(ip.to_string());
+        state.ip = Some(ip);
         if run.backend == Backend::Kvm {
             state.runner_lease_at = Some(epoch());
         }

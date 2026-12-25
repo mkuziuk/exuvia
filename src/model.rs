@@ -46,6 +46,7 @@ macro_rules! string_enum {
 
 string_enum!(Platform, Macos => "macos", Linux => "linux", Windows => "windows");
 string_enum!(Backend, Tart => "tart", Fusion => "fusion", Kvm => "kvm");
+string_enum!(RemoteShell, Posix => "posix", WindowsPowerShell => "powershell.exe", PowerShell => "pwsh.exe");
 string_enum!(#[derive(Default)] Status,
     #[default] Created => "created", Starting => "starting", Running => "running", Stopping => "stopping",
     Blocked => "blocked", CleanupFailed => "cleanup_failed", Deleted => "deleted", Kept => "kept",
@@ -57,6 +58,13 @@ string_enum!(Outcome,
 string_enum!(CredentialCleanup, Safe => "safe", Unsafe => "unsafe", Unconfirmed => "unconfirmed");
 
 impl Platform {
+    pub fn default_shell(self) -> RemoteShell {
+        match self {
+            Self::Windows => RemoteShell::WindowsPowerShell,
+            Self::Macos | Self::Linux => RemoteShell::Posix,
+        }
+    }
+
     pub fn local_backend(self) -> Backend {
         match self {
             Self::Windows => Backend::Fusion,
@@ -70,7 +78,7 @@ pub struct Target {
     pub platform: Platform,
     pub backend: Backend,
     pub host: String,
-    pub architecture: String,
+    pub architecture: &'static str,
 }
 
 impl Target {
@@ -96,7 +104,7 @@ impl Target {
             platform,
             backend,
             host,
-            architecture: architecture.to_owned(),
+            architecture,
         })
     }
 

@@ -194,7 +194,7 @@ impl Fusion<'_> {
 
     fn stop(&self, run: &Run, vmx: &Path, log: &Path) -> Result<()> {
         let limit = Duration::from_secs(run.config.vm_timeout().unwrap_or(30).min(30));
-        if run.state()?.ip.is_some_and(|ip| !ip.is_empty()) && self.has_process(vmx)? {
+        if run.state()?.ip.is_some() && self.has_process(vmx)? {
             let _ = transport::output(
                 run,
                 &transport::windows_script("Stop-Computer -Force"),

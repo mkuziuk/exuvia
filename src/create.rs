@@ -157,10 +157,10 @@ fn initial_record(
     let platform = target.platform;
     let id = &options.id;
     let guest = identity(platform, id);
-    let (shell, driver) = match platform {
-        Platform::Macos => ("posix", "peekaboo"),
-        Platform::Linux => ("posix", "maclab-linux-ui"),
-        Platform::Windows => ("powershell.exe", "winapp"),
+    let driver = match platform {
+        Platform::Macos => "peekaboo",
+        Platform::Linux => "maclab-linux-ui",
+        Platform::Windows => "winapp",
     };
     let (name, manifest) = match target.backend {
         Backend::Tart => {
@@ -189,11 +189,11 @@ fn initial_record(
         platform: Some(platform),
         hypervisor: Some(target.backend),
         execution_host: Some(target.host.clone()),
-        expected_architecture: Some(target.architecture.clone()),
+        expected_architecture: Some(target.architecture.into()),
         linux_x64: (platform == Platform::Linux).then_some(options.linux_x64),
         known_hosts: Some(checked_path(&result.join("known_hosts"))?.to_owned()),
         ssh_user: Some(cfg.ssh_user.clone()),
-        remote_shell: Some(shell.into()),
+        remote_shell: Some(platform.default_shell()),
         vm_name: guest.vm,
         launch_label: Some(guest.label),
         template_name: Some(name),

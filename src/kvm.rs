@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{self, Write};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::process::Command;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -177,7 +177,7 @@ impl<'a> WorkerRun<'a> {
 
 // The tunnel checks the live lease, exact MAC and owner again when opening
 // every guest connection. The explicit renewal also checks for address drift.
-pub fn proxy(run: &Run, state: &RunState, ip: &str, deadline: Option<Instant>) -> Result<String> {
+pub fn proxy(run: &Run, state: &RunState, ip: IpAddr, deadline: Option<Instant>) -> Result<String> {
     let worker = WorkerRun::new(run, state)?;
     if !matches!(state.status, Status::Starting | Status::Running) {
         return Err(Error::blocked("no active remote guest"));
@@ -190,12 +190,12 @@ pub fn proxy(run: &Run, state: &RunState, ip: &str, deadline: Option<Instant>) -
             end.saturating_duration_since(Instant::now()).min(budget)
         });
         let response = worker.live_state(remaining)?;
-        if response["ip"] != ip {
+        if response["ip"] != ip.to_string() {
             return Err(Error::blocked("remote guest IP changed"));
         }
         run.modify(|current| {
             if WorkerRun::new(run, current)?.owner != worker.owner
-                || current.ip.as_deref() != Some(ip)
+                || current.ip != Some(ip)
                 || current.status != state.status
             {
                 return Err(Error::blocked(

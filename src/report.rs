@@ -68,11 +68,9 @@ fn coverage(run: &Run, lines: &mut Vec<String>) {
 }
 
 fn metadata(run: &Run, s: &RunState, checksum: Option<&str>, secret: Option<bool>) -> Vec<String> {
-    let shell = if run.platform == Platform::Windows {
-        "powershell.exe"
-    } else {
-        "posix"
-    };
+    let shell = s
+        .remote_shell
+        .unwrap_or_else(|| run.platform.default_shell());
     let mut lines = vec![
         field("Run ID", &run.id),
         field("Platform", run.platform.as_str()),
@@ -92,7 +90,7 @@ fn metadata(run: &Run, s: &RunState, checksum: Option<&str>, secret: Option<bool
             "SSH authentication",
             text(&s.ssh_authentication, "public-key-only"),
         ),
-        field("Remote shell", s.remote_shell.as_deref().unwrap_or(shell)),
+        field("Remote shell", shell.as_str()),
     ];
     for (name, observed, fallback) in [
         ("UI driver", &s.ui_driver, "not recorded"),
@@ -306,7 +304,7 @@ fn pass_blocker(
     let Ok(target) = s.target() else {
         return Some("The recorded execution target is invalid.");
     };
-    if s.expected_architecture.as_ref() != Some(&target.architecture)
+    if s.expected_architecture.as_deref() != Some(target.architecture)
         || s.architecture != s.expected_architecture
     {
         return Some("Guest architecture does not match the recorded target.");
