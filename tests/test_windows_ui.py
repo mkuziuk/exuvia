@@ -23,7 +23,6 @@ import unittest
 sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parents[1]
-RUNNER = ROOT / "bin" / "exuvia"
 WINDOWS_BRIDGE_CLIENT = ROOT / "libexec" / "guest" / "windows" / "bridge-client.ps1"
 WINDOWS_INTERACTIVE_RUNNER = (
     ROOT / "libexec" / "guest" / "windows" / "interactive-runner.ps1"
@@ -46,6 +45,7 @@ WINDOWS_FIXTURE_BUILD = ROOT / "tests" / "create-windows-acceptance-fixture.ps1"
 
 
 class WindowsUiContractTests(unittest.TestCase):
+    harness = ROOT
     maxDiff = None
 
     def setUp(self) -> None:
@@ -70,8 +70,8 @@ exit "$MOCK_BRIDGE_STATUS"
             HOME=str(self.root),
             PATH=os.environ["PATH"],
             LANG="en_US.UTF-8",
-            MACLAB_HOME=str(ROOT),
-            MACLAB_TARGETS_FILE=str(ROOT / "config/targets.local.json"),
+            MACLAB_HOME=str(self.harness),
+            MACLAB_TARGETS_FILE=str(self.harness / "config/targets.local.json"),
             MACLAB_STATE_DIR=str(self.root / "state"),
             MACLAB_RESULTS_DIR=str(self.root / "results"),
             MACLAB_CONFIG_DIR=str(self.root / "config"),
@@ -110,8 +110,8 @@ exit "$MOCK_BRIDGE_STATUS"
     ) -> subprocess.CompletedProcess[str]:
         (self.root / "reply").write_text(reply)
         return subprocess.run(
-            [RUNNER, command, "--run-id", "fixture-run", *args],
-            cwd=ROOT,
+            [self.harness / "bin/exuvia", command, "--run-id", "fixture-run", *args],
+            cwd=self.harness,
             env=dict(self.env, MOCK_BRIDGE_STATUS=str(status)),
             text=True,
             capture_output=True,

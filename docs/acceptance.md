@@ -176,6 +176,7 @@ The paired benchmark takes a trusted previous checkout as its argument. Both ver
   (cd "$baseline/rust" && cargo build --locked --release --target-dir target)
   python3 tests/compare_workflows.py "$baseline/rust" --samples 20
   python3 tests/compare_workflows.py "$baseline/rust" --samples 5 --retry-ssh
+  python3 -B tests/compare_windows_ui.py "$baseline/rust" --samples 12
 )
 ```
 
@@ -186,6 +187,19 @@ The default timing case has an immediately available SSH server. `--retry-ssh` m
 Add `--json` to the timing command for the individual times and quartiles. Each total sums the elapsed time for `new-run`, `start`, `observe`, `timeline add` and `finish`. That includes Git, the command launcher, mock hypervisors and guest tools, collection, cleanup and reporting. The independent report rerender appears separately. A sample must produce the checkpoint files, a report, a passing outcome, verified deletion and a released platform lock. Both x64 cases must preserve the separate guest and app architectures.
 
 Use these measurements to compare controller overhead. They exclude real VM boot, networking, display rendering and application execution. Measuring those costs requires fresh live runs on the same host.
+
+### Windows accessibility trees
+
+The [Windows observation benchmark](../tests/compare_windows_ui.py) times `observe` on a simulated guest with a fixed PNG. It checks every node in the original window tree, each control's own fields, the displayed summary and the remaining count. The flat index no longer repeats subtrees under every parent. Descendants remain in `data.windows`.
+
+On the same Apple M4 Max, the medians below exclude one warm-up per controller and use 12 alternating pairs. Times include launching the CLI and the mock transport. The last two columns measure the saved accessibility JSON.
+
+| Nested panels | Buttons | `7219900` | `5dbcc9b` | Speedup | Earlier bytes | Revised bytes |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 37.3 ms | 34.3 ms | 1.09× | 1,532 | 1,332 |
+| 20 | 550 | 69.4 ms | 37.1 ms | 1.87× | 2,484,961 | 348,806 |
+| 12 | 1,600 | 97.9 ms | 40.8 ms | 2.40× | 4,764,828 | 1,009,841 |
+| 40 | 1,200 | 166.2 ms | 40.2 ms | 4.13× | 10,147,202 | 764,547 |
 
 ### Measured controller performance
 
