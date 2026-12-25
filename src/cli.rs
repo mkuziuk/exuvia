@@ -491,7 +491,7 @@ pub fn run() -> Result<()> {
 
 impl Command {
     fn execute(self, cfg: Config) -> Result<()> {
-        let guest = |id: &str| Run::guest(&cfg, id);
+        let guest = |id: &str| Run::guest(&cfg, id).map(|(run, _)| run);
         match self {
             Self::StateDir | Self::FusionProbe(_) => unreachable!(),
             Self::NewRun { platform, options } => new_run(cfg, platform, options)?,
@@ -519,8 +519,8 @@ impl Command {
                 workflow::start(&run, &state, &arg.artifact, &arg.app_name)?;
             }
             Self::Install(arg) => {
-                let run = guest(&arg.run_id)?;
-                let output = workflow::install(&run, &arg.artifact, &arg.app_name)?;
+                let (run, state) = Run::guest(&cfg, &arg.run_id)?;
+                let output = workflow::install(&run, &state, &arg.artifact, &arg.app_name)?;
                 io::stdout().write_all(output.as_bytes())?;
             }
             Self::Exec { run_id, command } => {

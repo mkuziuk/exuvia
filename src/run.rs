@@ -80,10 +80,10 @@ impl Run {
         Ok((run, state))
     }
 
-    pub fn guest(cfg: &Config, id: &str) -> Result<Self> {
+    pub fn guest(cfg: &Config, id: &str) -> Result<(Self, RunState)> {
         let (run, state) = Self::open(cfg, id)?;
         run.check_guest(&state)?;
-        Ok(run)
+        Ok((run, state))
     }
 
     pub fn check_guest(&self, state: &RunState) -> Result<()> {

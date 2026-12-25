@@ -151,6 +151,21 @@ for patch in '.install_pending = [.started_at, true]' '.result_directory |= [.de
   expect_exit 2 exuvia install --run-id "$waiting" --artifact "$temp/all.deb"
   expect_exit 2 exuvia exec --run-id "$waiting" -- hostname
 done
+cp "$temp/actual-stamps" "$record"
+# An unresolved installer that appears during transfer must not be overwritten
+# when the staged artifact is about to be passed to the guest installer.
+cat > "$temp/changed-install" <<'MOCK'
+#!/bin/zsh
+set -eu
+"$MACLAB_HOME/tests/mocks/scp-recording" "$@"
+jq '.install_pending = {started_at: .started_at, installer_exited: false}' "$record" > "$record.tmp"
+mv "$record.tmp" "$record"
+MOCK
+chmod +x "$temp/changed-install"
+: > "$mock_root/ssh-commands"
+record="$record" MACLAB_SCP_BIN="$temp/changed-install" expect_exit 2 exuvia install --run-id "$waiting" --artifact "$temp/all.deb"
+jq -e '.install_pending.started_at == .started_at and (.installed_at | not)' "$record" >/dev/null
+expect_exit 1 /usr/bin/grep -q 'install-artifact.sh' "$mock_root/ssh-commands"
 mv "$temp/actual-stamps" "$record"
 token=$(exuvia install --run-id "$waiting" --artifact "$temp/all.deb" | sed -n 's/^INSTALLED_APP=//p')
 exuvia ui --run-id "$waiting" -- app launch "$token" --json >/dev/null

@@ -19,15 +19,15 @@ use serde_json::Value;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-pub fn install(run: &Run, path: &Path, app_name: &str) -> Result<String> {
-    Ok(StagedArtifact::new(run, path, app_name)?
+pub fn install(run: &Run, state: &RunState, path: &Path, app_name: &str) -> Result<String> {
+    Ok(StagedArtifact::new(run, state, path, app_name)?
         .install(run)?
         .output)
 }
 
 pub fn start(run: &Run, state: &RunState, artifact: &Path, app_name: &str) -> Result<()> {
     run.startup_identity(state)?;
-    let artifact = StagedArtifact::new(run, artifact, app_name)?;
+    let artifact = StagedArtifact::new(run, state, artifact, app_name)?;
     check_interrupted()?;
     lifecycle::up(run, &run.state()?, lifecycle::Startup::Application)?;
 

@@ -57,19 +57,28 @@ pub struct InstallReceipt {
     pub x64_emulated: Option<bool>,
 }
 
+// A disconnected SSH client cannot cancel a guest installer. Check the
+// claimed state before staging and the current state after external work.
+fn check_install(state: &RunState, before_boot: bool) -> Result<()> {
+    if state
+        .install_pending
+        .as_ref()
+        .is_some_and(|attempt| !attempt.installer_exited)
+    {
+        return Err(Error::blocked(
+            "an earlier installer may still be running. Clean up and use a fresh guest",
+        ));
+    }
+    if before_boot || state.linux_x64 == Some(true) {
+        state.checked_target()?;
+    }
+    Ok(())
+}
+
 impl StagedArtifact {
-    pub fn new(run: &Run, source: &Path, app_name: &str) -> Result<Self> {
-        // A disconnected SSH client cannot cancel an installer that is
-        // already running in the guest. Do not even replace its input file.
-        let state = run.state()?;
-        if state
-            .install_pending
-            .is_some_and(|attempt| !attempt.installer_exited)
-        {
-            return Err(Error::blocked(
-                "an earlier installer may still be running. Clean up and use a fresh guest",
-            ));
-        }
+    pub(super) fn new(run: &Run, state: &RunState, source: &Path, app_name: &str) -> Result<Self> {
+        let before_boot = state.status == Status::Created;
+        check_install(state, before_boot)?;
         let started_at = now();
         if !source.try_exists()? {
             return Err(Error::usage(format!(
@@ -100,10 +109,6 @@ impl StagedArtifact {
             package_app(&source, &payload)?;
         } else {
             fs::copy(&source, &payload)?;
-        }
-        let before_boot = state.status == Status::Created;
-        if before_boot || run.linux_x64 {
-            run.state()?.checked_target()?;
         }
         let host_architecture = format.inspect(run, &payload, app_name, before_boot)?;
         Ok(Self {
@@ -152,12 +157,15 @@ impl StagedArtifact {
         run: &Run,
         install: impl FnOnce() -> Result<std::process::Output>,
     ) -> Result<String> {
-        run.edit(|state| {
+        run.modify(|state| {
+            run.check_guest(state)?;
+            check_install(state, self.before_boot)?;
             run.retire_launch(state, false);
             state.install_pending = Some(PendingInstall {
                 started_at: self.started_at.clone(),
                 installer_exited: false,
             });
+            Ok(())
         })?;
         let output = install()?;
         // Once the remote command has returned, an invalid receipt still
@@ -193,7 +201,9 @@ impl StagedArtifact {
     }
 
     pub(super) fn install(mut self, run: &Run) -> Result<InstallReceipt> {
-        run.check_guest(&run.state()?)?;
+        let state = run.state()?;
+        run.check_guest(&state)?;
+        check_install(&state, self.before_boot)?;
         let receipt = match self.format {
             Format::Msi | Format::Exe => windows::install(run, &mut self),
             Format::Bundle | Format::Zip | Format::Dmg => posix::macos(run, &self),
