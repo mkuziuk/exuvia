@@ -134,6 +134,7 @@ expect_exit 2 exuvia up --run-id "$run_id"
 expect_exit 1 /usr/bin/grep -q '^clone ' "$mock_root/tart-commands"
 print -r -- maclab-tahoe-v1 > "$mock_root/vms"
 : > "$mock_root/tart-commands"
+: > "$mock_root/ssh-commands"
 exuvia up --run-id "$run_id" >/dev/null
 [[ $(/usr/bin/grep -c '^list --source local --format json$' "$mock_root/tart-commands") == 1 ]]
 # A standalone doctor still checks the template when this run's clone exists.
@@ -142,6 +143,7 @@ exuvia up --run-id "$run_id" >/dev/null
   '.guest_version == "26.0" and .architecture == "arm64" and .ui_driver_version == $version' \
   "$state/runs/$run_id/state.json" >/dev/null
 [[ $(/usr/bin/grep -Ec 'sw_vers|uname' "$mock_root/ssh-commands") == 1 ]]
+(( $(/usr/bin/wc -l < "$mock_root/ssh-commands") == 3 ))
 [[ $(/usr/bin/head -1 "$result_dir/guest-sw-vers.txt") == 'ProductName: macOS' ]]
 expect_exit 124 env MOCK_SSH_SLEEP=2 "$MACLAB_HOME/bin/exuvia" ui --run-id "$run_id" --timeout 1 -- bridge status --json
 exuvia ui --run-id "$run_id" -- bridge status --json >/dev/null
@@ -347,6 +349,12 @@ drift_id=$(new_run)
 expect_exit 2 env MOCK_PEEKABOO_VERSION="$MACLAB_PEEKABOO_VERSION" "$MACLAB_HOME/bin/exuvia" up --run-id "$drift_id"
 jq -e '.status == "deleted" and (.blocked_reason | contains("app-owned Bridge"))' \
   "$state/runs/$drift_id/state.json" >/dev/null
+
+cpu_id=$(new_run)
+: > "$mock_root/ssh-commands"
+expect_exit 2 env MOCK_MACOS_ARCHITECTURE=x86_64 "$MACLAB_HOME/bin/exuvia" up --run-id "$cpu_id"
+jq -e '.status == "deleted" and (.blocked_reason | contains("ARM64"))' "$state/runs/$cpu_id/state.json" >/dev/null
+expect_exit 1 /usr/bin/grep -q 'bridge status' "$mock_root/ssh-commands"
 
 permission_id=$(new_run)
 expect_exit 2 env MOCK_DUPLICATE_PERMISSION=1 "$MACLAB_HOME/bin/exuvia" up --run-id "$permission_id"

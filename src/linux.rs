@@ -307,7 +307,14 @@ fn os_version(raw: &str) -> String {
     }
 }
 
-pub fn readiness(run: &Run) -> Result<crate::lifecycle::Guest> {
+pub fn readiness(run: &Run, machine: &[u8]) -> Result<crate::lifecycle::Guest> {
+    let expected = run.state()?.checked_target()?.architecture;
+    let architecture = machine.strip_suffix(b"\n").unwrap_or(machine);
+    if architecture != expected.as_bytes() {
+        return Err(Error::blocked(format!(
+            "Linux guest architecture was not {expected}"
+        )));
+    }
     if run.linux_x64 {
         let probe = Deadline::new(run.config.session_timeout()?)
             .output(run, &["/usr/local/libexec/maclab/check-linux-x64"])?;
@@ -330,16 +337,11 @@ pub fn readiness(run: &Run) -> Result<crate::lifecycle::Guest> {
             &[
                 "/bin/sh",
                 "-c",
-                "/usr/bin/xdotool mousemove_relative --sync 0 0 >/dev/null 2>&1 || exit 17; /usr/bin/uname -m && /usr/bin/cat /etc/os-release || exit 18",
+                "/usr/bin/xdotool mousemove_relative --sync 0 0 >/dev/null 2>&1 || exit 17; /usr/bin/cat /etc/os-release || exit 18",
             ],
         ),
     )?;
-    let raw = String::from_utf8_lossy(&output.stdout);
-    let (architecture, release) = raw.split_once('\n').unwrap_or_default();
-    atomic_write(
-        &run.results()?.join("guest-os-release.txt"),
-        release.as_bytes(),
-    )?;
+    atomic_write(&run.results()?.join("guest-os-release.txt"), &output.stdout)?;
     if !output.status.success() {
         return Err(Error::blocked(if output.status.code() == Some(17) {
             "the X11 input gate did not pass"
@@ -347,15 +349,9 @@ pub fn readiness(run: &Run) -> Result<crate::lifecycle::Guest> {
             "Linux guest readiness could not be established"
         }));
     }
-    let expected = run.state()?.checked_target()?.architecture;
-    if architecture != expected {
-        return Err(Error::blocked(format!(
-            "Linux guest architecture was not {expected}"
-        )));
-    }
     Ok(crate::lifecycle::Guest {
-        architecture: architecture.into(),
-        guest_version: os_version(release),
+        architecture: expected.into(),
+        guest_version: os_version(&String::from_utf8_lossy(&output.stdout)),
         guest_session: Some("x11"),
         ui_driver_version: None,
         fusion: None,

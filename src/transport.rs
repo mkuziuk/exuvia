@@ -328,16 +328,18 @@ pub fn remote(run: &Run, args: &[&str]) -> Result<String> {
     Ok(text.trim_end_matches(['\r', '\n']).to_owned())
 }
 
-pub fn wait(run: &Run) -> Result<()> {
+/// On POSIX guests the first successful login also identifies the CPU.
+/// The adapter must reject invalid output without retrying a successful login.
+pub fn wait(run: &Run) -> Result<Output> {
+    let probe = match run.platform {
+        Platform::Macos => "/usr/bin/uname -m && /usr/bin/sw_vers",
+        Platform::Linux => "/usr/bin/uname -m",
+        Platform::Windows => "cmd.exe /d /c exit 0",
+    };
     let timeout = run.config.ssh_timeout()?;
     let mut deadline = crate::lifecycle::Deadline::new(timeout);
     while deadline.next_attempt()? {
         let guest = Connection::load(run, Some(deadline.end))?;
-        let probe = if guest.windows_shell.is_some() {
-            "cmd.exe /d /c exit 0"
-        } else {
-            "/usr/bin/true"
-        };
         let mut ssh = guest.ssh(run);
         ssh.arg(probe);
         let attempt = exchange(&mut ssh, None, Some(deadline.remaining()));
@@ -353,7 +355,7 @@ pub fn wait(run: &Run) -> Result<()> {
         };
         atomic_write(&diagnostic, &result.stderr)?;
         if result.status.success() {
-            return Ok(());
+            return Ok(result);
         }
     }
     Err(Error::blocked(format!(

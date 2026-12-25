@@ -192,6 +192,15 @@ PY
 
 # Exercise both remote startup paths and their rollback using only mocks.
 cp "$temp/worker-targets.json" "$MACLAB_TARGETS_FILE"
+# Count real fingerprint invocations without changing any worker payload.
+mkdir "$temp/tools"
+export MOCK_PYTHON=$(whence -p python3)
+cat > "$temp/tools/python3" <<'SH'
+#!/bin/sh
+if [ "$3" = --fingerprint ]; then echo fingerprint >> "$MOCK_MACLAB_ROOT/fingerprints"; fi
+exec "$MOCK_PYTHON" "$@"
+SH
+chmod +x "$temp/tools/python3"
 exuvia template verify --platform linux >/dev/null
 exuvia new-run --repo "$repo" --platform windows --lease-seconds 120 --run-id kvm-wrong-cpu >/dev/null
 for id in kvm-mismatch kvm-delayed kvm-unconfirmed kvm-previous; do
@@ -285,7 +294,13 @@ for platform in linux windows; do
   id="kvm-up-$platform"
   file=$(state_path "$id")
   result=$(result_for "$id")
-  MOCK_LINUX_ARCHITECTURE=x86_64 MOCK_WINDOWS_CPU=AMD64 exuvia up --run-id "$id" >/dev/null
+  : > "$mock_root/fingerprints"
+  : > "$mock_root/ssh-commands"
+  : > "$MACLAB_MOCK_RUNNER_CALLS"
+  PATH="$temp/tools:$PATH" MOCK_LINUX_ARCHITECTURE=x86_64 MOCK_WINDOWS_CPU=AMD64 exuvia up --run-id "$id" >/dev/null
+  [[ $(<"$mock_root/fingerprints") == fingerprint ]]
+  jq -se '[.[].request | select(.action == "doctor" or .action == "up")] |
+    map(.action) == ["doctor", "up"] and .[0].payload_sha256 == .[1].payload_sha256' "$MACLAB_MOCK_RUNNER_CALLS" >/dev/null
   jq -e '.status == "running" and .architecture == "x86_64" and .ip == "192.168.153.10"
     and .runner_lease_at > 0 and (.guest_version | length > 0)' "$file" >/dev/null
   jq -e '.manifest.verified' "$result/runner-doctor.json" >/dev/null
@@ -296,6 +311,8 @@ for platform in linux windows; do
     jq -e '.guest_version == "Microsoft Windows 11 Pro"' "$file" >/dev/null
   fi
   if [[ "$platform" == linux ]]; then
+    [[ $(grep -c '/usr/bin/uname' "$mock_root/ssh-commands") == 1 ]]
+    (( $(wc -l < "$mock_root/ssh-commands") <= 5 ))
     # exec passes through stdin but must reap SSH if only the controller
     # receives TERM. The same run must be immediately available afterwards.
     cat > "$temp/held-ssh" <<'SH'

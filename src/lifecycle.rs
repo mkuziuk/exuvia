@@ -81,7 +81,13 @@ pub fn doctor(
     match target.backend {
         Backend::Tart => tart::doctor(cfg, target.platform, x64, host_only, run),
         Backend::Fusion => fusion::doctor(cfg, host_only),
-        Backend::Kvm => kvm::doctor(cfg, target.platform, &target.host, run, host_only),
+        Backend::Kvm => {
+            kvm::preflight(cfg, target.platform, &target.host, run, host_only)?;
+            Ok(format!(
+                "PASS: {} x64 prerequisites on {}",
+                target.platform, target.host
+            ))
+        }
     }
 }
 
@@ -103,16 +109,20 @@ pub struct Guest {
 
 /// Keep the adapter's reservation alive through the SSH and desktop gates.
 /// A KVM connection must see the address and lease from the same observation.
-pub fn verify_guest(run: &Run, ip: IpAddr, probe: impl FnOnce() -> Result<Guest>) -> Result<()> {
+pub fn verify_guest(
+    run: &Run,
+    ip: IpAddr,
+    verify: impl FnOnce(Output) -> Result<Guest>,
+) -> Result<()> {
     run.edit(|state| {
         state.ip = Some(ip);
         if run.backend == Backend::Kvm {
             state.runner_lease_at = Some(epoch());
         }
     })?;
-    transport::wait(run)?;
+    let probe = transport::wait(run)?;
     check_interrupted()?;
-    let guest = probe()?;
+    let guest = verify(probe)?;
     lock::require_owner(run)?;
     run.ready(guest)?;
     let (title, description) = match (run.backend, run.platform) {

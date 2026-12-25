@@ -5,7 +5,7 @@ joined="$*"
 [[ ${MOCK_SSH_FAIL:-0} != 1 ]] || exit 255
 [[ -z ${MOCK_SSH_SLEEP:-} ]] || /bin/sleep "$MOCK_SSH_SLEEP"
 print -r -- "$joined" >> "${MOCK_MACLAB_ROOT:?}/ssh-commands"
-if [[ ${MOCK_SSH_MISS_ONCE:-0} == 1 && ${argv[-1]:-} == /usr/bin/true ]]; then
+if [[ ${MOCK_SSH_MISS_ONCE:-0} == 1 && ( ${argv[-1]:-} == /usr/bin/true || ${argv[-1]:-} == '/usr/bin/uname -m && /usr/bin/sw_vers' ) ]]; then
   [[ -s "$MOCK_MACLAB_ROOT/ssh-probes" ]] || { print -r -- miss > "$MOCK_MACLAB_ROOT/ssh-probes"; exit 255; }
   print -r -- ready >> "$MOCK_MACLAB_ROOT/ssh-probes"
 fi
@@ -121,7 +121,7 @@ elif [[ "$joined" == *'install-artifact.zsh'* && "$joined" != *'/bin/chmod'* ]];
   print -r -- 'EXECUTABLE=applet'
   print -r -- '/Applications/Maclab Fixture.app/Contents/MacOS/applet: Mach-O 64-bit executable arm64'
 elif [[ "$joined" == *'/usr/bin/sw_vers'* ]]; then
-  [[ "$joined" != *'/usr/bin/uname'* ]] || print -r -- arm64
+  [[ "$joined" != *'/usr/bin/uname'* ]] || print -r -- "${MOCK_MACOS_ARCHITECTURE:-arm64}"
   print -r -- 'ProductName: macOS'
   print -r -- 'ProductVersion: 26.0'
   print -r -- 'BuildVersion: 25A000'

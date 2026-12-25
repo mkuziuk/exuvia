@@ -5,7 +5,7 @@ root=${MOCK_MACLAB_ROOT:?}
 joined="$*"
 print -r -- "$joined" >> "$root/ssh-commands"
 [[ ${MOCK_SSH_FAIL:-0} != 1 ]] || exit 255
-if [[ ${MOCK_SSH_MISS_ONCE:-0} == 1 && ${argv[-1]:-} == /usr/bin/true ]]; then
+if [[ ${MOCK_SSH_MISS_ONCE:-0} == 1 && ( ${argv[-1]:-} == /usr/bin/true || ${argv[-1]:-} == '/usr/bin/uname -m' ) ]]; then
   [[ -s "$root/ssh-probes" ]] || { print -r -- miss > "$root/ssh-probes"; exit 255; }
   print -r -- ready >> "$root/ssh-probes"
 fi

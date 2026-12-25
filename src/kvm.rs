@@ -214,7 +214,9 @@ pub fn proxy(run: &Run, state: &RunState, ip: IpAddr, deadline: Option<Instant>)
     ))
 }
 
-pub fn doctor(
+/// Return the exact payload digest accepted by the worker. A subsequent
+/// clone request has to match this preflight even across a redeploy.
+pub fn preflight(
     cfg: &Config,
     platform: Platform,
     host: &str,
@@ -233,7 +235,8 @@ pub fn doctor(
         return Err(Error::blocked("dedicated guest SSH key is missing"));
     }
     let key = public_key(cfg)?;
-    let mut request = json!({"action":"doctor","payload_sha256":fingerprint(cfg)?});
+    let payload = fingerprint(cfg)?;
+    let mut request = json!({"action":"doctor","payload_sha256":payload});
     if !host_only {
         request["platform"] = json!(platform);
     }
@@ -263,7 +266,7 @@ pub fn doctor(
             run.edit(|s| s.runner_template_sha256 = Some(hash.into()))?;
         }
     }
-    Ok(format!("PASS: {platform} x64 prerequisites on {host}"))
+    Ok(payload)
 }
 
 pub fn template(
@@ -307,7 +310,7 @@ fn guest_address(worker: &WorkerRun<'_>) -> Result<Ipv4Addr> {
 }
 
 pub fn up(run: &Run, startup: Startup, identity: &Identity) -> Result<()> {
-    doctor(&run.config, run.platform, &run.host, Some(run), false)?;
+    let payload_sha256 = preflight(&run.config, run.platform, &run.host, Some(run), false)?;
     let state = run.state()?;
     let worker = WorkerRun::new(run, &state)?;
     let template_sha256 = state
@@ -319,7 +322,6 @@ pub fn up(run: &Run, startup: Startup, identity: &Identity) -> Result<()> {
         .runner_lease_seconds
         .filter(|s| (60..=3600).contains(s))
         .ok_or_else(|| Error::blocked("invalid runner lease duration"))?;
-    let payload_sha256 = fingerprint(&run.config)?;
     // A disconnected SSH client cannot withdraw a request already in flight.
     // Persist the recovery requirement before handing the worker any bytes.
     run.begin_with(startup, |s| s.runner_start_fence_required = Some(true))?;
@@ -341,13 +343,8 @@ pub fn up(run: &Run, startup: Startup, identity: &Identity) -> Result<()> {
         ));
     }
     let ip = guest_address(&worker)?;
-    lifecycle::verify_guest(run, ip.into(), || match run.platform {
-        Platform::Linux => {
-            if transport::remote(run, &["/usr/bin/uname", "-m"])? != "x86_64" {
-                return Err(Error::blocked("Linux guest architecture is not x86_64"));
-            }
-            linux::readiness(run)
-        }
+    lifecycle::verify_guest(run, ip.into(), |probe| match run.platform {
+        Platform::Linux => linux::readiness(run, &probe.stdout),
         Platform::Windows => windows_ready(run),
         Platform::Macos => Err(Error::blocked("unsupported KVM platform")),
     })

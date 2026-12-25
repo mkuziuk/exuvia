@@ -145,8 +145,27 @@ done
 
 # A guest reporting a different CPU must fail readiness before app installation.
 new_run_for linux wrong-cpu >/dev/null
+: > "$mock_root/ssh-commands"
 MOCK_LINUX_ARCHITECTURE=x86_64 expect_exit 2 exuvia up --run-id wrong-cpu
-jq -e '.status == "deleted" and .ready_at == null' "$(state_path wrong-cpu)" >/dev/null
+jq -e '.status == "deleted" and .ready_at == null and (.blocked_reason | contains("aarch64"))' "$(state_path wrong-cpu)" >/dev/null
+expect_exit 1 /usr/bin/grep -Eq 'loginctl|maclab-linux-ui|xdotool' "$mock_root/ssh-commands"
+[[ ! -e "$state/active/linux" ]]
+
+# The recorded target must still match when the desktop gates finish.
+new_run_for linux cpu-drift >/dev/null
+cat > "$temp/changed-target" <<'SH'
+#!/bin/zsh
+set -eu
+if [[ "$*" == *'/etc/os-release'* ]]; then
+  record="$MACLAB_STATE_DIR/runs/cpu-drift/state.json"
+  jq '.expected_architecture = "x86_64"' "$record" > "$record.tmp"
+  mv "$record.tmp" "$record"
+fi
+exec "$MACLAB_HOME/tests/mocks/ssh-linux" "$@"
+SH
+chmod +x "$temp/changed-target"
+MACLAB_SSH_BIN="$temp/changed-target" expect_exit 2 exuvia up --run-id cpu-drift
+jq -e '.status == "deleted" and .ready_at == null and (.blocked_reason | contains("architecture"))' "$(state_path cpu-drift)" >/dev/null
 [[ ! -e "$state/active/linux" ]]
 
 # Rollback must preserve the original readiness failure.

@@ -418,6 +418,11 @@ impl Run {
             if state.status != Status::Starting {
                 return Err(Error::blocked("cannot mark a guest ready before startup"));
             }
+            if guest.architecture != state.checked_target()?.architecture {
+                return Err(Error::blocked(
+                    "guest architecture differs from its recorded target",
+                ));
+            }
             state.status = Status::Running;
             state.ready_at = Some(now());
             state.architecture = Some(guest.architecture);

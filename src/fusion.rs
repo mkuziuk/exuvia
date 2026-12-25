@@ -241,7 +241,7 @@ pub fn up(run: &Run, startup: Startup, identity: &Identity) -> Result<()> {
         )
         .map_err(|_| Error::blocked("Fusion could not start the Windows clone"))?;
     let ip = fusion.address(&vmx, &template.vmx, started, cfg.vm_timeout()?)?;
-    lifecycle::verify_guest(run, ip.into(), || {
+    lifecycle::verify_guest(run, ip.into(), |_| {
         // The system inventory uses only built-in OS tools. It can run while
         // the helpers are shipped. Join both gates before any UI input.
         let guest = std::thread::scope(|scope| {

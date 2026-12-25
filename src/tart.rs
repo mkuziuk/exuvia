@@ -5,12 +5,12 @@ mod doctor;
 
 pub use doctor::{doctor, template};
 
-use crate::lifecycle::{Deadline, poll};
+use crate::lifecycle::poll;
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -186,14 +186,15 @@ pub fn up(run: &Run, startup: Startup, id: &Identity) -> Result<()> {
         .trim()
         .parse::<IpAddr>()
         .map_err(|_| no_address())?;
-    lifecycle::verify_guest(run, ip, || match run.platform {
+    lifecycle::verify_guest(run, ip, |probe| match run.platform {
         Platform::Macos => macos_ready(
             run,
+            probe,
             template
                 .peekaboo
                 .ok_or_else(|| Error::blocked("missing verified Peekaboo version"))?,
         ),
-        Platform::Linux => crate::linux::readiness(run),
+        Platform::Linux => crate::linux::readiness(run, &probe.stdout),
         Platform::Windows => Err(Error::blocked("invalid Tart platform")),
     })
 }
@@ -293,7 +294,28 @@ pub fn down(run: &Run, keep: bool, id: &Identity) -> Result<()> {
     Ok(())
 }
 
-fn macos_ready(run: &Run, peekaboo: String) -> Result<Guest> {
+fn macos_ready(run: &Run, output: Output, peekaboo: String) -> Result<Guest> {
+    atomic_write(
+        &run.results()?.join("guest-sw-vers.stderr.log"),
+        &output.stderr,
+    )?;
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let (architecture, details) = raw.split_once('\n').unwrap_or_default();
+    atomic_write(
+        &run.results()?.join("guest-sw-vers.txt"),
+        details.as_bytes(),
+    )?;
+    if architecture != "arm64" {
+        return Err(Error::blocked(
+            "macOS guest did not report the expected ARM64 architecture",
+        ));
+    }
+    let version = details
+        .lines()
+        .find_map(|line| line.strip_prefix("ProductVersion:"))
+        .map(str::trim)
+        .unwrap_or("unknown");
+
     let cfg = &run.config;
     let bridge_timeout = cfg.bridge_timeout()?;
     let socket = format!("PEEKABOO_BRIDGE_SOCKET={}", cfg.bridge);
@@ -344,30 +366,6 @@ fn macos_ready(run: &Run, peekaboo: String) -> Result<Guest> {
         }
     }
 
-    let output = Deadline::new(bridge_timeout).output(
-        run,
-        &["/bin/sh", "-c", "/usr/bin/uname -m && /usr/bin/sw_vers"],
-    )?;
-    atomic_write(
-        &run.results()?.join("guest-sw-vers.stderr.log"),
-        &output.stderr,
-    )?;
-    let raw = String::from_utf8_lossy(&output.stdout);
-    let (architecture, details) = raw.split_once('\n').unwrap_or_default();
-    atomic_write(
-        &run.results()?.join("guest-sw-vers.txt"),
-        details.as_bytes(),
-    )?;
-    if !output.status.success() || architecture != "arm64" {
-        return Err(Error::blocked(
-            "macOS guest did not report the expected ARM64 architecture",
-        ));
-    }
-    let version = details
-        .lines()
-        .find_map(|line| line.strip_prefix("ProductVersion:"))
-        .map(str::trim)
-        .unwrap_or("unknown");
     Ok(Guest {
         architecture: architecture.into(),
         guest_version: version.into(),
