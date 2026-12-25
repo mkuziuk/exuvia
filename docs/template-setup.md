@@ -69,7 +69,7 @@ After granting them, run:
 bin/exuvia template verify --platform macos
 ```
 
-Verification must prove through SSH and the Peekaboo Bridge that permissions are green, TextEdit is visible rather than wallpaper-only, text can be entered, and a screenshot can be pulled. The final template is frozen only after this proof succeeds. If verification reports `MANUAL_ACTION_REQUIRED`, leave the staging VM running, complete only the named System Settings step, and rerun verification.
+Verification checks for a separate grant for each named permission. It requires the Peekaboo Bridge to report a successful TextEdit launch, the exact typed marker and a capture of the TextEdit window with no dialog open. It also pulls the screenshot from the guest. The template is frozen only after these checks pass. If verification reports `MANUAL_ACTION_REQUIRED`, leave the staging VM running, complete the named System Settings step and rerun verification.
 
 ## Linux
 

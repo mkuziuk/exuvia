@@ -350,8 +350,8 @@ verify() {
   key_ssh "$ip" "${env_prefix[@]}" permissions request-event-synthesizing --json > "$logs_dir/request-event-synthesizing.json" 2>&1 || true
   key_ssh "$ip" "${env_prefix[@]}" permissions request-screen-recording --json > "$logs_dir/request-screen-recording.json" 2>&1 || true
   key_ssh "$ip" "${env_prefix[@]}" permissions status --json > "$logs_dir/permissions.json"
-  /usr/bin/jq -e '.data.permissions | length >= 3 and all(.isGranted == true)' "$logs_dir/permissions.json" >/dev/null || {
-    print -u2 "MANUAL_ACTION_REQUIRED: one or more Peekaboo permissions are not granted"
+  tart_macos_permissions "$logs_dir/permissions.json" || {
+    print -u2 "MANUAL_ACTION_REQUIRED: could not prove each required Peekaboo permission"
     /usr/bin/jq '.data.permissions' "$logs_dir/permissions.json" >&2
     exit 3
   }
@@ -364,8 +364,8 @@ verify() {
   options=("${(@f)$(key_options)}")
   /usr/bin/scp "${options[@]}" -- "admin@$ip:/tmp/maclab-template-textedit.png" "$logs_dir/textedit.png"
   [[ -s "$logs_dir/textedit.png" ]] || { print -u2 "BLOCKED: TextEdit screenshot was not pulled"; exit 2; }
-  /usr/bin/jq -e '.success == true and .data != null' "$logs_dir/textedit-see.json" >/dev/null || {
-    print -u2 "BLOCKED: Peekaboo did not return a successful TextEdit window capture"
+  tart_macos_textedit "$logs_dir" || {
+    print -u2 "BLOCKED: could not prove the TextEdit launch, input and window capture"
     exit 2
   }
 

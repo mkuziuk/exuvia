@@ -27,6 +27,10 @@ elif [[ "$joined" == *'bridge status --json'* ]]; then
       "${MOCK_PEEKABOO_VERSION:-3.9.8}"
   fi
 elif [[ "$joined" == *'permissions status --json'* && "$joined" != *'--all-sources'* ]]; then
+  if [[ ${MOCK_DUPLICATE_PERMISSION:-0} == 1 ]]; then
+    print -r -- '{"success":true,"data":{"permissions":[{"name":"Accessibility","isGranted":true},{"name":"Accessibility","isGranted":true},{"name":"Screen Recording","isGranted":true}]}}'
+    exit 0
+  fi
   print -r -- '{"success":true,"data":{"permissions":[{"name":"Screen Recording","isGranted":true},{"name":"Accessibility","isGranted":true},{"name":"Event Synthesizing","isGranted":true}]}}'
 elif [[ "$joined" == *'peekaboo see '* ]]; then
   image=${joined##*--path }

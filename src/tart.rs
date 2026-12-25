@@ -330,7 +330,10 @@ fn macos_ready(run: &Run, peekaboo: String) -> Result<Guest> {
                             == Some(peekaboo.as_str())
                 } else {
                     data["permissions"].as_array().is_some_and(|permissions| {
-                        permissions.len() >= 3 && permissions.iter().all(|p| p["isGranted"] == true)
+                        permissions.iter().all(|p| p["isGranted"] == true)
+                            && crate::pins::PEEKABOO_PERMISSIONS.split('|').all(|name| {
+                                permissions.iter().filter(|p| p["name"] == name).count() == 1
+                            })
                     })
                 })
         })? {

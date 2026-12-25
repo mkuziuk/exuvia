@@ -348,6 +348,43 @@ expect_exit 2 env MOCK_PEEKABOO_VERSION="$MACLAB_PEEKABOO_VERSION" "$MACLAB_HOME
 jq -e '.status == "deleted" and (.blocked_reason | contains("app-owned Bridge"))' \
   "$state/runs/$drift_id/state.json" >/dev/null
 
+permission_id=$(new_run)
+expect_exit 2 env MOCK_DUPLICATE_PERMISSION=1 "$MACLAB_HOME/bin/exuvia" up --run-id "$permission_id"
+jq -e '.status == "deleted" and (.blocked_reason | contains("Peekaboo permissions"))' \
+  "$state/runs/$permission_id/state.json" >/dev/null
+[[ ! -e "$state/active/macos" ]]
+
+# The staging check must agree with the clone on the same captured grants.
+source "$MACLAB_HOME/libexec/template/tart.zsh"
+grants="$result_dir/peekaboo-permissions-ready.json"
+tart_macos_permissions "$grants"
+unproved=$(jq -er .result_dir "$state/runs/$permission_id/state.json")
+expect_exit 1 tart_macos_permissions "$unproved/peekaboo-permissions-ready.json"
+for change in '.success=false' '.data.permissions[1].isGranted=false' '.data.permissions[0].name="Other"'; do
+  jq "$change" "$grants" > "$temp/denied"
+  expect_exit 1 tart_macos_permissions "$temp/denied"
+done
+
+print -r -- '{"success":true,"data":{"bundle_id":"com.apple.TextEdit"}}' > "$temp/textedit-launch.json"
+print -r -- '{"success":true,"data":{"success":true,"typedText":"maclab vision proof"}}' > "$temp/textedit-type.json"
+print -r -- '{"success":true,"data":{"success":true,"application_name":"TextEdit","capture_mode":"window","is_dialog":false,
+  "screenshot_raw":"/tmp/maclab-template-textedit.png","snapshot_id":"fixture"}}' > "$temp/textedit-see.json"
+tart_macos_textedit "$temp"
+for step in launch type see; do
+  cp "$temp/textedit-$step.json" "$temp/intact"
+  jq '.success=false' "$temp/intact" > "$temp/textedit-$step.json"
+  expect_exit 1 tart_macos_textedit "$temp"
+  mv "$temp/intact" "$temp/textedit-$step.json"
+done
+mkdir "$temp/misplaced"
+cat "$temp"/textedit-{launch,type}.json > "$temp/misplaced/textedit-launch.json"
+: > "$temp/misplaced/textedit-type.json"
+cp "$temp/textedit-see.json" "$temp/misplaced/"
+expect_exit 1 tart_macos_textedit "$temp/misplaced"
+jq '.data.is_dialog=true' "$temp/textedit-see.json" > "$temp/dialog"
+mv "$temp/dialog" "$temp/textedit-see.json"
+expect_exit 1 tart_macos_textedit "$temp"
+
 print -r -- personal-vm >> "$mock_root/vms"
 cleanup_id=$(new_run)
 exuvia cleanup --run-id "$cleanup_id" >/dev/null

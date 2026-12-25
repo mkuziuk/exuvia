@@ -23,3 +23,25 @@ tart_template_wait_stopped() {
     /bin/sleep 0.25
   done
 }
+
+# The same three named grants are required on the staging Mac and each clone.
+tart_macos_permissions() {
+  /usr/bin/jq -se --arg required "$MACLAB_PEEKABOO_PERMISSIONS" '
+    length == 1 and .[0].success == true and
+    (.[0].data.permissions as $p | ($p | type == "array" and all(.isGranted == true)) and
+      all($required | split("|")[]; . as $name | [$p[] | select(.name == $name)] | length == 1))
+  ' "$1" >/dev/null
+}
+
+tart_macos_textedit() {
+  /usr/bin/jq -ne --slurpfile launch "$1/textedit-launch.json" \
+    --slurpfile input "$1/textedit-type.json" --slurpfile capture "$1/textedit-see.json" '
+    all($launch, $input, $capture; length == 1 and .[0].success == true) and
+    $launch[0].data.bundle_id == "com.apple.TextEdit" and
+    ($input[0].data | .success == true and .typedText == "maclab vision proof") and
+    ($capture[0].data | .success == true and .application_name == "TextEdit" and
+      .capture_mode == "window" and .is_dialog == false and
+      .screenshot_raw == "/tmp/maclab-template-textedit.png" and
+      (.snapshot_id | type == "string" and length > 0))
+  ' >/dev/null
+}
