@@ -386,7 +386,7 @@ pub fn report(
         video::check_absent(run).is_ok()
     };
     timeline::render(&run.id, run.results()?)?;
-    let checksum = artifact_checksum(&s, run.backend == Backend::Kvm || run.linux_x64);
+    let checksum = artifact_checksum(&s, run.requires_transfer_proof());
     let secret = s.secret_bearing().ok();
     let blocked = pass_blocker(&s, video_valid, checksum, secret)
         .or_else(|| {

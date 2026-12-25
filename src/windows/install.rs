@@ -9,10 +9,13 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 const PREPARE: &str = r#"
-    [void](New-Item -ItemType Directory -Path $args[0] -Force -ErrorAction Stop)
-    if (-not (Test-Path -LiteralPath $args[0] -PathType Container)) { exit 1 }
+    $ErrorActionPreference = 'Stop'
+    for ($p = [IO.Directory]::GetParent($args[0]); $null -ne $p; $p = $p.Parent) {
+        if (-not $p.Exists -or ($p.Attributes -band [IO.FileAttributes]::ReparsePoint)) { exit 1 }
+    }
+    $slot = New-Item -ItemType Directory -Path $args[0]
+    if (-not $slot.PSIsContainer -or ($slot.Attributes -band [IO.FileAttributes]::ReparsePoint)) { exit 1 }
 "#;
-const HASH: &str = "(Get-FileHash -LiteralPath $args[0] -Algorithm SHA256 -ErrorAction Stop).Hash";
 
 struct Installed<'a> {
     path: &'a str,
@@ -183,21 +186,30 @@ pub fn install(run: &Run, mut staged: StagedArtifact) -> Result<InstallReceipt> 
     let sensitive = run.secret_bearing()?;
     let installer = helper(run, INSTALLER)?;
     let root = format!(r"{GUEST_ROOT}\runs\{}", run.id);
-    // A disconnected upload must never overwrite a later attempt.
-    let staging = format!(r"{root}\staging\{}", uuid::Uuid::new_v4().simple());
-    let remote = format!(r"{staging}\artifact.{extension}");
-    powershell(run, PREPARE, &[&staging])
-        .map_err(|_| Error::blocked("could not prepare Windows artifact staging"))?;
+    // Only the artifact staged by this same start can use the fresh directory
+    // reserved during up. An interrupted upload cannot alias a later install.
+    let nonce = uuid::Uuid::new_v4().simple();
+    let remote = if staged.before_boot {
+        format!(r"{root}\staging\{nonce}.{extension}")
+    } else {
+        let slot = format!(r"{root}\staging\{nonce}");
+        powershell(run, PREPARE, &[&slot])
+            .map_err(|_| Error::blocked("could not prepare Windows artifact staging"))?;
+        format!(r"{slot}\artifact.{extension}")
+    };
     transport::push(run, &staged.payload, &remote)
         .map_err(|_| Error::blocked("could not transfer Windows artifact"))?;
-    if run.backend == Backend::Kvm {
-        let actual = powershell(run, HASH, &[&remote])
-            .map_err(|_| Error::blocked("could not read back the Windows artifact SHA-256"))?;
-        staged.verify(&actual.trim().to_ascii_lowercase(), &remote)?;
-    }
 
     let app_name = staged.app_name.as_str();
-    let mut args = vec![&installer, "-RunId", &run.id, "-Artifact", &remote];
+    let mut args = vec![
+        &installer,
+        "-RunId",
+        &run.id,
+        "-Artifact",
+        &remote,
+        "-ExpectedSha256",
+        staged.digest(),
+    ];
     if !app_name.is_empty() {
         args.extend(["-AppName", app_name]);
     }
@@ -243,6 +255,7 @@ pub fn install(run: &Run, mut staged: StagedArtifact) -> Result<InstallReceipt> 
             ));
         }
     }
+    staged.verify(installed_field(text, "ARTIFACT_SHA256=")?, &remote)?;
     staged.publish(run, InstallReceipt {
         token: path.to_owned(),
         architecture: arch.to_owned(),

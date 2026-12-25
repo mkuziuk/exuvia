@@ -76,6 +76,10 @@ The guest checks dependencies against its installed packages first. If they suff
 
 ## Windows installation and diagnostics
 
+The verified Windows installer checks the uploaded file against the host SHA-256 before inspecting or installing it. A successful installation must return exactly one matching digest. The controller records the guest path and digest in `install/transfer-proof.json`. This applies to Fusion and KVM. Keep the original reports for older Windows runs, since a new passing report requires the transfer proof.
+
+Helper setup reserves an empty staging directory for `start`. Later `install` calls create separate directories so a delayed upload cannot replace the next attempt’s file. Existing staging slots and directory junctions block the transfer.
+
 The collector keeps PowerShell progress and errors in adjacent `*.stderr.log` files so JSON output can be parsed directly. Process, application event and Windows Error Reporting inventories are arrays, including `[]` for an empty inventory. Credential entry also removes and suppresses the event and error-reporting stderr logs.
 
 - The fixed command is `msiexec /i <artifact> /qn /norestart /l*v <run-owned log path>`. The logging flag captures skipped components even if the installer exits successfully. The guest log at `C:\ProgramData\maclab\runs\<run-id>\install\msiexec.log` is retained as `install/msiexec.log` unless credential entry makes collection unsafe.

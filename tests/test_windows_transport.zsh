@@ -82,8 +82,12 @@ second_hash=$(shasum -a 256 "$second" | awk '{print $1}')
 checksum="$(result_for windows-transport)/install/artifact.sha256"
 jq -e --arg path "${first:A}" --arg hash "$first_hash" '
   .artifact == $path and .artifact_sha256 == $hash and .artifact_architecture == "arm64"
-  and .installed_at and .install_start_at
+  and .artifact_transferred_sha256 == $hash and .installed_at and .install_start_at
 ' "$state_file" >/dev/null
+jq -e --arg hash "$first_hash" '
+  .verified == "guest-sha256-readback" and .sha256 == $hash
+  and (.guest_path | startswith("C:\\ProgramData\\maclab\\runs\\windows-transport\\staging\\"))
+' "$(result_for windows-transport)/install/transfer-proof.json" >/dev/null
 cp "$state_file" "$temp/installed.json"
 MOCK_WINDOWS_FAIL_STAGING=1 expect_exit 2 exuvia "$install_args[@]" "$second"
 cmp "$state_file" "$temp/installed.json"
@@ -93,6 +97,13 @@ expect_exit 2 exuvia "$install_args[@]" "$second"
 jq -e --slurpfile previous "$temp/installed.json" \
   '.install_pending and (del(.install_pending) == $previous[0])' "$state_file" >/dev/null
 [[ $(<"$checksum") == "$first_hash  ${first:A}" ]]
+MOCK_WINDOWS_CORRUPT_ARTIFACT=1 expect_exit 2 exuvia "$install_args[@]" "$first"
+# A missing, conflicting or duplicated guest hash cannot publish a receipt.
+for mode in wrong missing duplicate; do
+  MOCK_WINDOWS_ARTIFACT_RECEIPT="$mode" expect_exit 2 exuvia "$install_args[@]" "$first"
+  jq -e --arg hash "$first_hash" '.install_pending.installer_exited and .artifact_transferred_sha256 == $hash' \
+    "$state_file" >/dev/null
+done
 # A new verified installation is required before this run can pass.
 exuvia "$install_args[@]" "$first" >/dev/null
 jq -e 'has("install_pending") | not' "$state_file" >/dev/null
@@ -129,6 +140,14 @@ assert_file_contains "$report" 'Fidelity: Windows 11 ARM smoke gate only'
 assert_file_contains "$report" 'native x64 drivers, shell extensions, native libraries, GPU behavior, or performance'
 assert_file_contains "$report" 'Windows Event Logs, Windows Error Reporting (WER), PowerShell logs, and application logs omitted'
 if /usr/bin/grep -Fq 'application unified logs and diagnostic-report archives omitted' "$report"; then exit 1; fi
+
+# Fusion requires a matching guest proof to publish a passing report.
+cp "$state_file" "$temp/verified.json"
+jq 'del(.artifact_transferred_sha256)' "$state_file" > "$tmp_state"
+mv "$tmp_state" "$state_file"
+expect_exit 2 exuvia report --run-id windows-transport --status PASS --summary Unverified
+assert_file_contains "$report" 'The installed artifact checksum could not be verified.'
+mv "$temp/verified.json" "$state_file"
 
 # Preserve false flags and the inclusive timing boundary even across midnight.
 for duration in 720 721; do

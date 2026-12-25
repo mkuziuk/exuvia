@@ -32,6 +32,10 @@ if [[ "$destination" == *:C:/ProgramData/maclab/* ]]; then
       fi
       print -r -- "$guest/${source:t}" >> "$root/guest-helper-uploads"
     done
+  elif [[ "$guest" == */runs/*/staging/*.(exe|msi) ]]; then
+    print -r -- "$guest" >> "$root/guest-artifact-uploads"
+    /bin/cp "${@[-2]}" "$root/windows-upload"
+    [[ ${MOCK_WINDOWS_CORRUPT_ARTIFACT:-0} != 1 ]] || print -r -- corrupt >> "$root/windows-upload"
   elif [[ "$guest" == */helpers/*.ps1 || "$guest" == */interactive-runner.ps1 ]]; then
     print -r -- "$guest" >> "$root/guest-helper-uploads"
   fi

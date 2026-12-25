@@ -63,13 +63,21 @@ pub(super) fn resolve(id: &str, helpers: Option<&[Helper]>, name: &str) -> Resul
     Ok(destination(id, name).0)
 }
 
+// Reserve staging without -Force so a pre-existing directory or junction
+// blocks the first upload. Only the helpers directory may already exist.
 const PREPARE: &str = r#"
     $ErrorActionPreference = "Stop"
     $ProgressPreference = "SilentlyContinue"
     $dir, $runner, $expected = $args
+    $run = [IO.Directory]::GetParent($dir)
+    for ($p = $run; $null -ne $p; $p = $p.Parent) {
+        if ($p.Exists -and ($p.Attributes -band [IO.FileAttributes]::ReparsePoint)) { exit 1 }
+    }
     [void](New-Item -ItemType Directory -Path $dir -Force)
     if (-not (Test-Path -LiteralPath $dir -PathType Container)) { exit 1 }
     if ((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 1 }
+    $staging = New-Item -ItemType Directory -Path (Join-Path $run.FullName 'staging')
+    if (-not $staging.PSIsContainer -or ($staging.Attributes -band [IO.FileAttributes]::ReparsePoint)) { exit 1 }
     if (Test-Path -LiteralPath $runner -PathType Leaf) {
         $hash = (Get-FileHash -LiteralPath $runner -Algorithm SHA256).Hash
         if ($hash -ne $expected) {

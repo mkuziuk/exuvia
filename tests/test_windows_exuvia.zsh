@@ -342,6 +342,7 @@ faults=(
   MOCK_WINDOWS_FAIL_BRIDGE InteractiveToken
   MOCK_WINDOWS_EXPIRED_LOGON 'did not match the active admin console session'
   MOCK_WINDOWS_FAIL_SESSION InteractiveToken
+  MOCK_WINDOWS_OCCUPIED_STAGING helpers
   MOCK_WINDOWS_HELPER_UPLOAD_FAIL helpers
   MOCK_WINDOWS_HELPER_PARTIAL helpers
   MOCK_WINDOWS_HELPER_STALL helpers
@@ -613,6 +614,15 @@ unknown="$temp/fixture.bin"
 for artifact in "$exe" "$msi" "$msix" "$appx" "$zip" "$unknown"; do
   print -r -- fixture > "$artifact"
 done
+
+# Only start uses the exclusive slot reserved by helper setup. A retry
+# prepares a different destination, even with an identical source file.
+new_run_for windows windows-prepared-start >/dev/null
+: > "$mock_root/guest-artifact-uploads"
+MOCK_WINDOWS_FAIL_STAGING=1 exuvia start --run-id windows-prepared-start --artifact "$msi" >/dev/null
+exuvia install --run-id windows-prepared-start --artifact "$msi" >/dev/null
+(( $(sort -u "$mock_root/guest-artifact-uploads" | wc -l) == 2 ))
+exuvia down --run-id windows-prepared-start >/dev/null
 
 install_id=windows-install
 new_run_for windows "$install_id" >/dev/null

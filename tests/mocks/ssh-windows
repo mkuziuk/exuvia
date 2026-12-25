@@ -202,6 +202,10 @@ elif [[ "$semantic" == *'Get-FileHash'* && "$semantic" == *'New-Item -ItemType D
     for i in {1..100}; do [[ ! -e "$root/probed-system" ]] || break; /bin/sleep .02; done
     [[ -e "$root/probed-system" ]] || exit 1
   fi
+  if [[ "$semantic" == *'$staging = New-Item'* ]]; then
+    [[ "$semantic" == *'$staging.Attributes -band'* ]]
+    [[ ${MOCK_WINDOWS_OCCUPIED_STAGING:-0} != 1 ]] || exit 1
+  fi
   print -r -- prepare >> "$root/guest-helper-checks"
   : > "$root/guest-helper-uploads"
   [[ "$semantic" == *'Test-Path -LiteralPath $dir -PathType Container'* ]]
@@ -229,17 +233,32 @@ elif [[ "$semantic" == *'Get-FileHash'* && ${remote_argv[-1]} == *'\staging\'*'a
   [[ "$semantic" == *'Get-FileHash -LiteralPath $args[0]'* ]]
   printf '%s\r\n' "${MOCK_GUEST_ARTIFACT_HASH:?}"
 elif [[ "$semantic" == *'New-Item -ItemType Directory'* && ${remote_argv[-1]} == *'\staging'(|'\'*) ]]; then
-  [[ "$semantic" == *'Test-Path -LiteralPath $args[0] -PathType Container'* ]]
+  [[ "$semantic" == *'Test-Path -LiteralPath $args[0] -PathType Container'* ||
+     ( "$semantic" == *'$slot = New-Item -ItemType Directory -Path $args[0]'* && "$semantic" == *'ReparsePoint'* ) ]]
   [[ ${MOCK_WINDOWS_FAIL_STAGING:-0} != 1 ]] || exit 1
 elif [[ "$semantic" == *'install-artifact.ps1'* ]]; then
-  artifact=unsupported app_name=MaclabFixture run_id=''
+  artifact=unsupported app_name=MaclabFixture run_id='' expected=''
   for (( i = 1; i < ${#remote_argv}; i++ )); do
     case "${remote_argv[$i]}" in
       -RunId) run_id=${remote_argv[$(( i + 1 ))]} ;;
+      -ExpectedSha256) expected=${remote_argv[$(( i + 1 ))]} ;;
       -Artifact) artifact=${remote_argv[$(( i + 1 ))]} ;;
       -AppName) app_name=${remote_argv[$(( i + 1 ))]} ;;
     esac
   done
+  if [[ -n "$expected" ]]; then
+    [[ "$artifact" == "C:\\ProgramData\\maclab\\runs\\$run_id\\staging\\"* ]]
+    # Verify independent SCP bytes before invoking the mock installer.
+    hash=$(/usr/bin/openssl dgst -sha256 -r "$root/windows-upload")
+    actual=${MOCK_GUEST_ARTIFACT_HASH:-${hash%% *}}
+    [[ "$actual" == "$expected" ]] || exit 2
+    case ${MOCK_WINDOWS_ARTIFACT_RECEIPT:-ok} in
+      missing) ;;
+      duplicate) printf 'ARTIFACT_SHA256=%s\r\nARTIFACT_SHA256=%s\r\n' "$actual" "$actual" ;;
+      wrong) printf 'ARTIFACT_SHA256=%064d\r\n' 0 ;;
+      ok) printf 'ARTIFACT_SHA256=%s\r\n' "$actual" ;;
+    esac
+  fi
   MOCK_WINDOWS_PE_ARCH=${MOCK_WINDOWS_PE_ARCH:-arm64} \
     "$MACLAB_HOME/tests/mocks/windows-installer" "$artifact" "$app_name" "$run_id"
 elif [[ "$semantic" == *'PROCESSOR_ARCHITECTURE'* ]]; then

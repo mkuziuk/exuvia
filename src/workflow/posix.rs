@@ -3,7 +3,7 @@
 use super::Format;
 
 use crate::{
-    Backend, Error, InstallReceipt, Result, Run, StagedArtifact, atomic_write, env_or, safe_name,
+    Error, InstallReceipt, Result, Run, StagedArtifact, atomic_write, env_or, safe_name,
     safe_relative, transport, workflow,
 };
 
@@ -120,7 +120,7 @@ pub(super) fn linux(run: &Run, mut staged: StagedArtifact) -> Result<InstallRece
     );
     let (_, remote) = destination(run, &staged)?;
     transport::push(run, &staged.payload, &remote)?;
-    if run.linux_x64 || run.backend == Backend::Kvm {
+    if run.requires_transfer_proof() {
         let readback = transport::remote(run, &["/usr/bin/sha256sum", &remote])
             .map_err(|_| Error::blocked("cannot verify artifact on guest"))?;
         let actual = readback
@@ -166,7 +166,7 @@ pub(super) fn linux(run: &Run, mut staged: StagedArtifact) -> Result<InstallRece
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Platform;
+    use crate::{Backend, Platform};
     use std::path::Path;
 
     #[test]

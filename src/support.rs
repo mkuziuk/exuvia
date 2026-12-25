@@ -82,6 +82,7 @@ pub struct StagedArtifact {
     pub source: PathBuf,
     pub payload: PathBuf,
     pub format: Format,
+    pub before_boot: bool,
     pub app_name: String,
     host_architecture: Option<String>,
     _staging: tempfile::TempDir,
@@ -152,6 +153,7 @@ impl StagedArtifact {
         Ok(Self {
             source,
             format,
+            before_boot,
             host_architecture,
             app_name: app_name.to_owned(),
             started_at,
@@ -160,6 +162,10 @@ impl StagedArtifact {
             _staging: staging,
             guest_path: None,
         })
+    }
+
+    pub fn digest(&self) -> &str {
+        &self.digest
     }
 
     pub fn verify(&mut self, actual: &str, remote: &str) -> Result<()> {
@@ -221,7 +227,7 @@ impl StagedArtifact {
         } else {
             artifact
         };
-        if self.guest_path.is_none() && (run.backend == crate::Backend::Kvm || run.linux_x64) {
+        if self.guest_path.is_none() && run.requires_transfer_proof() {
             return Err(Error::blocked("missing artifact guest SHA-256 readback"));
         }
         // Prepare the checksum before replacing the proof. A failed write of

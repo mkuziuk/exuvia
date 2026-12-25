@@ -8,6 +8,7 @@ endpoint. No hypervisor, PowerShell, WinApp, or GUI session is required.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path, PureWindowsPath
@@ -715,6 +716,42 @@ class WindowsGuestContractTests(unittest.TestCase):
         self.assertIn("CreateNoWindow = redirect", runner)
         self.assertIn("Process.Start(StartInfo(argv, false))", runner)
         self.assertIn("Process.Start(StartInfo(argv, true))", runner)
+
+    @unittest.skipUnless(shutil.which("pwsh"), "optional PowerShell verification")
+    def test_portable_install_requires_matching_bytes_in_the_run(self) -> None:
+        # A synthetic PE header is read and copied. No binary is launched.
+        data = bytearray(1024)
+        data[:2] = b"MZ"
+        data[60] = 128
+        data[128:134] = b"PE\0\0\x64\xaa"
+        digest = hashlib.sha256(data).hexdigest()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve() / "Program Data"
+        run = root / "maclab/runs/fixture"
+        staging = run / "staging"
+        staging.mkdir(parents=True)
+        external = run / "staging2"
+        external.mkdir()
+        (staging / "redirect").symlink_to(external, target_is_directory=True)
+        for folder in (external, staging):
+            (folder / "test.exe").write_bytes(data)
+        installed = run / "apps/Fixture.exe"
+        for folder, expected, code in ((staging, "0" * 64, 2), (external, digest, 65),
+                                      (staging / "redirect", digest, 65), (staging, digest, 0)):
+            with self.subTest(path=folder, code=code):
+                result = subprocess.run(
+                    ["pwsh", "-NoProfile", "-NonInteractive", "-File", WINDOWS_INSTALLER,
+                     "-RunId", "fixture", "-AppName", "Fixture", "-Artifact", folder / "test.exe",
+                     "-ExpectedSha256", expected],
+                    env={**os.environ, "ProgramData": str(root), "PROCESSOR_ARCHITECTURE": "ARM64"},
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(installed.exists(), code == 0)
+                if code == 0:
+                    self.assertEqual(installed.read_bytes(), data)
+                    self.assertIn("ARTIFACT_SHA256=" + digest, result.stdout.splitlines())
 
     def test_portable_install_root_matches_bridge_and_msi_uses_installer_identity(self) -> None:
         installer = WINDOWS_INSTALLER.read_text(encoding="utf-8")

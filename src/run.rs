@@ -318,6 +318,10 @@ impl Run {
         self.state()?.secret_bearing()
     }
 
+    pub fn requires_transfer_proof(&self) -> bool {
+        self.platform == Platform::Windows || self.backend == Backend::Kvm || self.linux_x64
+    }
+
     pub fn startup_identity(&self, record: &RunState) -> Result<Identity> {
         if record.status != Status::Created {
             return Err(Error::blocked(format!(

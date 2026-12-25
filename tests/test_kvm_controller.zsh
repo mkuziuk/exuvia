@@ -152,7 +152,9 @@ for platform in linux windows; do
     MOCK_GUEST_ARTIFACT_HASH=wrong expect_exit 2 "${install[@]}"
     jq -e '.installed_at == null' "$file" >/dev/null
     digest=$(shasum -a 256 "$temp/fixture.exe" | awk '{print $1}')
-    MOCK_GUEST_ARTIFACT_HASH="$digest" MOCK_WINDOWS_PE_ARCH=x64 "${install[@]}" >/dev/null
+    : > "$ssh_log"
+    MOCK_WINDOWS_PE_ARCH=x64 "${install[@]}" >/dev/null
+    (( $(grep -Fc -- "$tunnel" "$ssh_log") == 2 )) # staging and verified installation
     jq -e --arg digest "$digest" '.artifact_transferred_sha256 == $digest and .x64_emulated_smoke == false' "$file" >/dev/null
   fi
 
