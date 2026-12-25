@@ -15,10 +15,10 @@ The three spots light up in sequence in the [light](brand/day.png) and [dark](br
 
 ## Rillo on macOS
 
-The [plot demo](demo/plot.webp) uses the [Rillo 1.12.0](https://github.com/mkuziuk/rillo/releases/tag/v1.12.0) ARM64 disk image. The recording came from the guest display with audio disabled. The edit crops to the application, shortens waits and adds captions, zooms and rings at recorded click coordinates. The [timeline](example/timeline.md) shows the original window views. The [protocol](../tests/exuvia/rillo-macos.md) describes the test.
+The [plot demo](demo/plot.webp) and [scan comparison](demo/scan.webp) use silent recordings from two disposable macOS guests on December 25, 2026. Both ran the published [Rillo 1.12.0](https://github.com/mkuziuk/rillo/releases/tag/v1.12.0) ARM64 disk image. The edits shorten waits, mark recorded click coordinates and place captions below the full guest display. The [plot timeline](example/timeline.md) pairs desktop screenshots with the window captures from the same observations. See the [plot protocol](../tests/exuvia/rillo-macos.md) and [scan protocol](../tests/exuvia/rillo-scan-macos.md).
 
 The shelf and reader show Rillo’s bundled books, including the [Standard Ebooks edition of *The Time Machine*](https://github.com/standardebooks/h-g-wells_the-time-machine/tree/fbd98543d4195ffdd8dbb90facb4309223bcb147) by H. G. Wells. See [Rillo’s reading credits](https://github.com/mkuziuk/rillo/blob/v1.12.0/docs/credits.md#included-reading) and [cover art](https://github.com/mkuziuk/rillo/blob/v1.12.0/docs/cover-art.md) for sources.
 
-The [scan comparison](demo/scan.webp) animates real checkpoints from an earlier [release investigation](example/scan.md). The moving divider compares separate foreground and offscreen captures. The synthetic *Harbor Almanac* scan comes from Rillo’s [book fixtures](https://github.com/mkuziuk/rillo/blob/v1.12.0/tests/fixtures/books.ts).
+The scan recording opens the published [*Harbor Almanac* PDF](https://github.com/mkuziuk/rillo/blob/v1.12.0/output/pdf/Harbor-Almanac.pdf). The side-by-side comparison at the end uses details from the original screenshots of visible and hidden windows in the [December 23 investigation](example/scan.md). That build used the illustration from Rillo’s [test fixture generator](https://github.com/mkuziuk/rillo/blob/v1.12.0/tests/fixtures/books.ts).
 
-The captions and checklists summarize the reports. Rillo, the books and the illustrations shown in the captures retain their respective credits and terms.
+Rillo, the books and the illustrations shown in the captures retain their respective credits and terms.

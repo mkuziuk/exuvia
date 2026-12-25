@@ -53,26 +53,26 @@ Codex already discovers the skill inside the Exuvia checkout. Restart Codex if `
 <a href="docs/demo/plot.webp">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/demo/plot.png">
-    <img src="docs/demo/plot.webp" width="900" alt="In a fresh macOS guest, Codex saves a damped wave in The Time Machine. A click selects the book, so Codex reopens it through the menu and checks the full plot. The guest is deleted.">
+    <img src="docs/demo/plot.webp" width="900" alt="On a fresh macOS desktop, Codex plots a damped wave in Rillo, saves it, leaves the book and reopens the note. The full graph is still visible. Exuvia deletes the guest.">
   </picture>
 </a>
 
-Exuvia installed [Rillo](https://github.com/mkuziuk/rillo) in a clean macOS guest. Codex plotted a wave on page 4 of *The Time Machine*, saved it and went back to the shelf. Clicking the cover selected the book. Codex inspected the screen, tried **Open book** from the menu and found the curve intact.
+Exuvia installed [Rillo](https://github.com/mkuziuk/rillo) in a clean macOS guest. Codex plotted a wave on page 4 of *The Time Machine*, saved the note and went back to the shelf. It reopened the book through the cover menu and checked the full-size plot. The curve was intact.
 
-**PASS_WITH_RETRY** · [Watch the recording](docs/demo/plot.mp4?raw=1) · [Follow the screenshots](docs/example/timeline.md) · [Read the report](docs/example/report.md)
+**PASS** · [Watch the recording](docs/demo/plot.mp4?raw=1) · [Follow the desktop timeline](docs/example/timeline.md) · [Read the report](docs/example/report.md)
 
 ## Catch a black page that still has text
 
 <a href="docs/demo/scan.webp">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/demo/scan.png">
-    <img src="docs/demo/scan.webp" width="900" alt="A visible reader shows three orange tide markers. In a separate offscreen test the scan goes blank, then black. Six OCR text nodes exist while every pixel on the canvas is black.">
+    <img src="docs/demo/scan.webp" width="900" alt="Rillo recognizes a scanned page on the macOS desktop. An earlier diagnostic compares a visible page with a hidden reader that went blank, then black, despite six OCR text nodes.">
   </picture>
 </a>
 
-In an earlier Rillo release candidate, the scan looked fine in the foreground. A diagnostic running two hidden readers in the guest caught a different result. OCR populated six text nodes while **all 1,171,848 pixels** on one page were black. A test that only counted text would have passed.
+In Rillo 1.12.0, Codex recognized the scan on page 3 of *Harbor Almanac* and selected a passage. The recording then shows an earlier release candidate. A hidden reader had six OCR text nodes while **all 1,171,848 pixels** on its canvas were black. A test that only counted text would have passed.
 
-**FAIL** · [Watch the comparison](docs/demo/scan.mp4?raw=1) · [Inspect the failure](docs/example/scan.md)
+**Foreground · PASS_WITH_RETRY** · **Earlier hidden reader · FAIL** · [Watch the comparison](docs/demo/scan.mp4?raw=1) · [Inspect the evidence](docs/example/scan.md)
 
 ## Replay the evidence
 
@@ -82,7 +82,7 @@ With Python 3 and FFmpeg installed, run this from the checkout. It checks both p
 python3 docs/example/replay.py
 ```
 
-The [script](docs/example/replay.py) compares the teal stroke with `sin(4*x)*exp(-x^2/8)` column by column. It also checks the interior of each scanned page for solid black.
+The [script](docs/example/replay.py) compares the blue curve with `sin(4*x)*exp(-x^2/8)` column by column. It also checks the interior of each scanned page for solid black.
 
 ## Test your app
 
@@ -96,7 +96,9 @@ Create a note, close the book and reopen it. Verify the note is still there.
 Stop at sign-in.
 ```
 
-You can also [launch from Terminal](docs/install.md#test-another-repository). Use `--dry-run` to preview the request, `--protocol` to repeat a [regression check](tests/exuvia/rillo-macos.md) or `--record-video` to save a silent recording of the guest desktop. Recording is off by default. [Credential entry](docs/runner.md#keychain-backed-authentication) discards the entire video before reading a secret.
+Each [timeline checkpoint](docs/example/timeline.md) shows the whole guest desktop and links the app window for a closer look. This works with recording off.
+
+You can also [launch from Terminal](docs/install.md#test-another-repository). Use `--dry-run` to preview the request, `--protocol` to repeat a [regression check](tests/exuvia/rillo-macos.md) or `--record-video` to save a silent recording of the guest desktop. Recording is off by default. [Credential entry](docs/runner.md#keychain-backed-authentication) discards the video before reading a secret and disables subsequent desktop captures.
 
 ## Supported apps
 

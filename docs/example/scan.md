@@ -1,14 +1,24 @@
 # Six text nodes on a black page
 
-**FAIL** · In one offscreen reader, OCR produced six `.scan-word` elements while every pixel on the PDF canvas was black. Exuvia kept the evidence and verified that the guest was deleted.
+The [17-second comparison](../demo/scan.mp4?raw=1) opens with a new foreground recording. It ends with two views from an earlier pre-release investigation. The hidden reader failed in that earlier test.
 
-[Watch the comparison](../demo/scan.mp4?raw=1) · [See the fixture generator](https://github.com/mkuziuk/rillo/blob/v1.12.0/tests/fixtures/books.ts)
+## December 25 · Published Rillo 1.12.0
 
-![A split view of the illustrated page and the failed black canvas](../demo/scan.png)
+**PASS_WITH_RETRY** · In a fresh macOS 26.6.2 ARM64 guest on Tart, Rillo opened the [release PDF](https://github.com/mkuziuk/rillo/blob/v1.12.0/output/pdf/Harbor-Almanac.pdf). Page 3 showed the three orange tide markers. Codex chose **Recognize text** once. The [window capture](evidence/recognized.png) caught recognition in progress. The [desktop capture](evidence/recognized.desktop.webp) showed the completion message.
 
-## What the reader showed
+The first right-click command used an unsupported flag. Peekaboo rejected it before sending input. After checking a fresh observation, Codex retried with `--right`. The selection and toolbar appeared over the passage starting with *Nine gulls*. The page was left unmodified.
 
-This investigation ran on December 23, 2026 in a macOS 26.5 ARM64 guest on Tart. It used a pre-release build of Rillo. The [plot test](report.md) ran separately against the published 1.12.0 release.
+![Rillo on the guest desktop with the recognized passage selected and the selection toolbar visible](evidence/selection.desktop.webp)
+
+[App window](evidence/selection.png) · [Foreground protocol](../../tests/exuvia/rillo-scan-macos.md)
+
+The run took 2 minutes 53 seconds. Exuvia verified the 451-frame silent recording, deleted the guest and released the macOS lock. This check covered the foreground reader only.
+
+## December 23 · Pre-release investigation
+
+**FAIL** · In one hidden reader, OCR produced six `.scan-word` elements while every pixel on the PDF canvas was black. Both panels below come from that investigation in a macOS 26.5 ARM64 guest on Tart. Its [generated fixture](https://github.com/mkuziuk/rillo/blob/v1.12.0/tests/fixtures/books.ts) has a different illustration of the same tide markers. Exuvia verified deletion of that guest too.
+
+![The original visible page next to the failed black canvas of the hidden reader](../demo/scan.png)
 
 1. **Foreground.** The third page of *Harbor Almanac* showed [three tide markers](evidence/scan.png). After OCR, [two lines could be selected](evidence/passage.png).
 2. **Hidden reader.** A separate diagnostic opened packaged readers concurrently inside the same guest. In sample 30, with accelerated 2D canvas disabled, the page was [initially blank](evidence/blank.png). The canvas lost its drawing context.
