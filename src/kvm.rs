@@ -88,9 +88,8 @@ fn call(host: &str, mut request: Value, timeout: Option<Duration>) -> Result<Val
         }
     })?;
     // The nested owner and cleanup proof must be unambiguous too.
-    let reply: Response = crate::json::parse(&output.stdout)
-        .and_then(serde_json::from_value)
-        .map_err(|_| Error::blocked(format!("invalid response from runner {host}")))?;
+    let reply: Response = crate::json::parse_object(&output.stdout)
+        .ok_or_else(|| Error::blocked(format!("invalid response from runner {host}")))?;
     if !output.status.success() || reply.protocol != PROTOCOL || !reply.success {
         let detail: String = reply
             .error

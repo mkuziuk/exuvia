@@ -39,6 +39,8 @@ expect_exit 2 "${stale[@]}" new-run --repo "$repo" --run-id stale
 # before reserving a destination or probing any adapter.
 print -r -- '{"linux":{"host":"local","host":"other","hypervisor":"kvm","architecture":"x86_64"}}' > "$temp/targets"
 MACLAB_TARGETS_FILE="$temp/targets" expect_exit 2 exuvia new-run --repo "$repo" --run-id bad --platform linux
+print -r -- '{"linux":["local","tart","aarch64"]}' > "$temp/targets"
+MACLAB_TARGETS_FILE="$temp/targets" expect_exit 2 exuvia new-run --repo "$repo" --run-id bad --platform linux
 [[ ! -e "$state/runs/bad" ]]
 id=$(new_run_for linux strict-state)
 record=$(state_path "$id")

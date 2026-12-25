@@ -45,6 +45,10 @@ elif [[ "$joined" == *'loginctl'*'show-session'* ]]; then
   # separately. Record the actual lookup even when the script is retried.
   if [[ "$joined" == *'loginctl'*'list-sessions'* ]]; then
     [[ "$joined" == *'/usr/bin/id -u admin'*'systemctl is-active gdm3'* ]] || exit 64
+    if [[ -e "$root/session-ssh-drop" ]]; then
+      /bin/rm -f "$root/session-ssh-drop"
+      exit 255
+    fi
     [[ ${MOCK_LINUX_FAIL_UID:-0} != 1 ]] || exit 10
     desktop_uid=1000
     if [[ ${MOCK_LINUX_CHANGED_UID:-0} == 1 && ! -e "$root/gdm-starting" ]]; then desktop_uid=1001; fi

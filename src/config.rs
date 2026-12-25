@@ -258,10 +258,8 @@ impl Config {
                 file.display()
             ))
         };
-        let mut map = read_json(&file)?;
-        let entry: Entry =
-            serde_json::from_value(map.get_mut(platform.as_str()).ok_or_else(invalid)?.take())
-                .map_err(|_| invalid())?;
+        let map = read_json(&file)?;
+        let entry: Entry = crate::json::object(&map[platform.as_str()]).ok_or_else(invalid)?;
         let target = Target::validated(platform, entry.hypervisor, entry.host)?;
         if entry.architecture != target.architecture {
             return Err(invalid());

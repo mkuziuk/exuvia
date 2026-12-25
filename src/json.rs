@@ -23,8 +23,10 @@ pub fn objects<T: DeserializeOwned>(list: &Value) -> Option<Vec<T>> {
     list.as_array()?.iter().map(object).collect()
 }
 
-pub fn parse_object<T: DeserializeOwned>(input: &str) -> Option<T> {
-    object(&parse(input.as_bytes()).ok()?)
+pub fn parse_object<T: DeserializeOwned>(input: impl AsRef<[u8]>) -> Option<T> {
+    let value = parse(input.as_ref()).ok()?;
+    value.as_object()?;
+    serde_json::from_value(value).ok()
 }
 
 /// Windows UI Automation uses an object and a children array per group.
@@ -90,10 +92,10 @@ impl<'de> Visitor<'de> for Json {
         let child = self.child()?;
         let mut object = Map::new();
         while let Some(key) = source.next_key::<String>()? {
-            if object.contains_key(&key) {
+            let serde_json::map::Entry::Vacant(slot) = object.entry(key) else {
                 return Err(M::Error::custom("duplicate object key"));
-            }
-            object.insert(key, source.next_value_seed(child)?);
+            };
+            slot.insert(source.next_value_seed(child)?);
         }
         Ok(Value::Object(object))
     }

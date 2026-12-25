@@ -105,6 +105,7 @@ else:
             if fault=='bad-fence': result['cleanup_proof']['start_fenced']='true'
     if fault in ('owner','platform','run_id'): result[fault]='different'
 frame=json.dumps({'success':True,'protocol':2 if fault=='protocol' else 1,'result':result})
+if fault=='positional': frame=json.dumps([1,True,result,None])
 if fault=='conflicting-proof':
     frame=frame.replace('"qemu_absent": true', '"qemu_absent": false, "qemu_absent": true')
 print(frame)
@@ -306,12 +307,12 @@ SH
     : > "$mock_root/ssh-commands"
     jq '.runner_lease_at = 0' "$file" > "$file.tmp"
     mv "$file.tmp" "$file"
-    for fault in expired changed-ip owner platform run_id protocol stalled; do
+    for fault in expired changed-ip owner platform run_id protocol positional stalled; do
       MOCK_RUNNER_FAULT=$fault expect_exit 2 exuvia exec --run-id "$id" -- hostname
       jq -e '.runner_lease_at == 0' "$file" >/dev/null
     done
     [[ ! -s "$mock_root/ssh-commands" ]]
-    for fault in missing-proof wrong-type conflicting-proof owner protocol stalled-down; do
+    for fault in missing-proof wrong-type conflicting-proof owner protocol positional stalled-down; do
       MOCK_RUNNER_FAULT=$fault expect_exit 2 exuvia down --run-id "$id"
       jq -e '.status == "cleanup_failed"' "$file" >/dev/null
       [[ $(<"$state/active/$platform/owner") == "run:$id" ]]

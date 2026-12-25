@@ -100,7 +100,7 @@ fn session(run: &Run) -> Result<u64> {
     let mut properties = String::new();
     let ready = poll(seconds, |deadline| {
         let (code, output) = deadline.probe(run, &["/bin/sh", "-c", PROBE])?;
-        if code == 255 && output.is_empty() && uid.is_some() {
+        if code == 255 && output.is_empty() {
             // A dropped SSH connection supplies no newer session evidence.
             return Ok(false);
         }
@@ -163,7 +163,7 @@ fn or_none(text: &str) -> &str {
 }
 
 fn healthy(raw: &str) -> bool {
-    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+    let Ok(value) = crate::json::parse(raw.as_bytes()) else {
         return false;
     };
     let data = &value["data"];
@@ -386,7 +386,7 @@ pub fn blocked_evidence(run: &Run, index: u64) -> Result<()> {
         && workflow::pull_png(run, &remote, &png, None).is_ok();
     let list_ok = !list.try_exists()?
         && inspect(&[&ui_path(), "windows", "--json"])
-            .and_then(|output| serde_json::from_slice::<Value>(&output.stdout).ok())
+            .and_then(|output| crate::json::parse(&output.stdout).ok())
             .filter(|value| value["success"] == true && value["data"]["applications"].is_array())
             .is_some_and(|value| write_json(&list, &value).is_ok());
 
@@ -430,6 +430,18 @@ mod tests {
         let properties = "Active=yes\nName=admin\nType=x11\nState=active\nRemote=no\nSeat=seat0";
         assert!(session_valid(properties));
         assert!(!session_valid(&format!("{properties}\nActive=no")));
+    }
+
+    #[test]
+    fn a_health_response_cannot_override_a_failed_input_check() {
+        let valid = format!(
+            r#"{{"success":true,"data":{{"session_type":"x11","display":":0","atspi":true,"capture":true,"input":true,"resolution":"{}"}}}}"#,
+            pins::LINUX_DISPLAY,
+        );
+        assert!(healthy(&valid));
+        assert!(!healthy(
+            &valid.replace(r#""input":true"#, r#""input":false,"input":true"#)
+        ));
     }
 
     #[test]

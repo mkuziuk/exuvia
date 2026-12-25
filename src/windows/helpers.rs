@@ -141,7 +141,7 @@ fn diagnose(run: &Run, paths: &[&str]) {
     "#;
     let report = powershell(run, DIAGNOSE, paths)
         .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|s| crate::json::parse(s.as_bytes()).ok())
         .filter(Value::is_object)
         .unwrap_or_else(|| match paths {
             [path] => json!({"error":"guest diagnostics unavailable", "guest_path":path}),

@@ -183,13 +183,14 @@ ready_result=$(result_for "$ready_id")
 assert_file_contains "$ready_result/guest-os-release.txt" 'ID=ubuntu'
 exuvia down --run-id "$ready_id" >/dev/null
 
-# Even with only two seconds left, give a slow autologin a fresh probe.
+# A lost first connection must not be mistaken for an invalid admin UID.
+# A slow autologin can then use the rest of the same two-second deadline.
 new_run_for linux linux-delayed >/dev/null
 : > "$mock_root/ssh-commands"
 : > "$mock_root/session-queries"
-touch "$mock_root/gdm-starting"
+touch "$mock_root/session-ssh-drop" "$mock_root/gdm-starting"
 MACLAB_SESSION_TIMEOUT_SECONDS=2 exuvia up --run-id linux-delayed >/dev/null
-[[ $(/usr/bin/grep -c systemctl "$mock_root/ssh-commands") == 2 ]]
+[[ $(/usr/bin/grep -c systemctl "$mock_root/ssh-commands") == 3 ]]
 [[ $(<"$mock_root/session-queries") == 2 ]]
 exuvia down --run-id linux-delayed >/dev/null
 
