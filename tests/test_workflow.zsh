@@ -144,6 +144,14 @@ jq -e '.status == "deleted" and .outcome == "PASS" and .collected_at' "$(state_p
 expect_exit 2 exuvia observe --run-id "$id" --name late
 
 exuvia up --run-id "$waiting" >/dev/null
+record=$(state_path "$waiting")
+cp "$record" "$temp/actual-stamps"
+for patch in '.install_pending = [.started_at, true]' '.result_directory |= [.dev, .ino]'; do
+  jq "$patch" "$temp/actual-stamps" > "$record"
+  expect_exit 2 exuvia install --run-id "$waiting" --artifact "$temp/all.deb"
+  expect_exit 2 exuvia exec --run-id "$waiting" -- hostname
+done
+mv "$temp/actual-stamps" "$record"
 token=$(exuvia install --run-id "$waiting" --artifact "$temp/all.deb" | sed -n 's/^INSTALLED_APP=//p')
 exuvia ui --run-id "$waiting" -- app launch "$token" --json >/dev/null
 exuvia finish --run-id "$waiting" --status PASS --summary Done >/dev/null

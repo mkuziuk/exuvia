@@ -34,6 +34,7 @@ fn zero(n: &u64) -> bool {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PendingInstall {
     pub started_at: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -181,6 +182,25 @@ pub struct DirectoryId {
 }
 
 impl RunState {
+    // Serde also accepts positional arrays for structs. These receipts are
+    // named objects on disk, never tuples in declaration order.
+    fn from_record(record: &Value) -> Option<Self> {
+        for key in [
+            "result_directory",
+            "fusion_directory",
+            "fusion_delete_directory",
+            "install_pending",
+        ] {
+            if record.get(key).is_some_and(Value::is_array) {
+                return None;
+            }
+        }
+        if record["video"].get("console").is_some_and(Value::is_array) {
+            return None;
+        }
+        Self::deserialize(record).ok()
+    }
+
     /// Called only with the run directory locked for explicit deletion.
     /// Both old controllers used VM identity schema 2. Neither recorded a
     /// state version. Never promote a run based on guesses about its writer.
@@ -218,7 +238,7 @@ impl RunState {
         // A missing or malformed stamp can never authorize evidence I/O.
         if fields
             .get("result_directory")
-            .is_some_and(|id| DirectoryId::deserialize(id).is_err())
+            .is_some_and(|id| !id.is_object() || DirectoryId::deserialize(id).is_err())
         {
             fields.remove("result_directory");
         }
@@ -233,6 +253,14 @@ impl RunState {
                 Backend::Kvm => false,
             };
         let mut opaque = Map::new();
+        // A confirmed versioned clone has its own ownership proof. The
+        // preflight marker must still veto any legacy timestamp fallback.
+        if fields.get("recovery_only") == Some(&Value::Bool(false))
+            && fields.get("status") != Some(&json!(Status::Created))
+            && let Some(start) = fields.remove("start_requested_at")
+        {
+            opaque.insert("start_requested_at".into(), start);
+        }
         if !legacy {
             for key in ["vm_start_at", "ready_at", "blocked_reason"] {
                 if key == "blocked_reason" && backend == Backend::Fusion {
@@ -251,9 +279,18 @@ impl RunState {
                 opaque.insert(key.into(), value);
             }
         }
-        let mut state: Self = serde_json::from_value(record)
-            .map_err(|_| Error::blocked("invalid recorded ownership"))?;
+        let mut state = Self::from_record(&record)
+            .ok_or_else(|| Error::blocked("invalid recorded ownership"))?;
         state.extra.extend(opaque);
+        // Deletion replaces finished_at and a guarded finish replaces outcome.
+        // Repairing either field must not make a later rerender eligible to pass.
+        if !state.recovery_only
+            && state.blocked_reason.is_none()
+            && !state.extra.contains_key("blocked_reason")
+        {
+            state.blocked_reason =
+                Some("Damaged run state required ownership-only cleanup.".into());
+        }
         Ok(state)
     }
 
@@ -272,10 +309,14 @@ impl RunState {
                 "migrated runs allow status and cleanup only",
             ));
         }
-        let complete = if migrated || access == Access::OwnershipOnly {
+        // A well-formed earlier Rust record can carry a saved or active
+        // recording. Keep its credential policy for the local video worker.
+        // The recovery_only flag still disables all SSH access.
+        let complete = if access == Access::OwnershipOnly {
             None
         } else {
-            Self::deserialize(&record).ok()
+            Self::from_record(&record)
+                .filter(|s| !migrated || (s.video.is_some() && s.secret_bearing().is_ok()))
         };
         let (state, next) = match complete {
             Some(state) if access == Access::Guarded => (state, Access::Normal),
@@ -346,6 +387,27 @@ impl RunState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receipts_require_named_fields_even_when_every_value_is_valid() {
+        for (key, value) in [
+            ("result_directory", json!(["12", "345"])),
+            ("fusion_directory", json!(["12", "345"])),
+            ("fusion_delete_directory", json!(["12", "345"])),
+            ("install_pending", json!(["2026-01-01T00:00:00Z", true])),
+            (
+                "video",
+                json!({"status":"recording","console":["1".repeat(32),123]}),
+            ),
+        ] {
+            let mut raw = json!(RunState::for_test());
+            raw[key] = value;
+            assert!(
+                RunState::decode(raw, "fixture", Access::Normal).is_err(),
+                "{key}"
+            );
+        }
+    }
 
     #[test]
     fn guarded_claims_cannot_gain_guest_access_during_teardown() {

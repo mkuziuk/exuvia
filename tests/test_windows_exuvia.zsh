@@ -562,6 +562,11 @@ expect_exit 1 /usr/bin/grep -Eqv -- '^-T fusion list$' "$mock_root/vmrun-command
 # ownership. Refuse even a power query until the original is restored.
 directory_id=$(jq -ce .fusion_directory "$ready_file")
 start_time=$(jq -ce .start_requested_at "$ready_file")
+update_state "$ready_id" '.fusion_delete_directory = [.fusion_directory.dev, .fusion_directory.ino]'
+expect_exit 2 exuvia cleanup --run-id "$ready_id"
+update_state "$ready_id" 'del(.fusion_delete_directory) | .fusion_directory |= [.dev, .ino]'
+expect_exit 2 exuvia cleanup --run-id "$ready_id"
+[[ -f "$ready_vmx" && $(<"$state/active/windows/owner") == "run:$ready_id" ]]
 update_state "$ready_id" 'del(.fusion_directory)'
 expect_exit 2 exuvia down --run-id "$ready_id"
 # Removing the request timestamp must not downgrade a current clone to a

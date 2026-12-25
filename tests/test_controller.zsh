@@ -238,13 +238,35 @@ for command in finish cleanup; do
   [[ ! -s "$mock_root/ssh-commands" && ! -e "$state/active/linux" && ! -e "$destination/report.md" ]]
 done
 
+# A guarded finish may repair the damaged field during teardown. That must
+# never turn skipped diagnostics into a passing rerender, even on a new CLI.
+for key in outcome finished_at start_requested_at; do
+  id=$(new_run_for linux "damaged-$key")
+  exuvia up --run-id "$id" >/dev/null
+  record=$(state_path "$id")
+  jq --arg key "$key" '.[$key] = []' "$record" > "$record.tmp"
+  mv "$record.tmp" "$record"
+  : > "$mock_root/ssh-commands"
+  expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Done
+  jq -e '.status == "deleted" and .outcome == "BLOCKED" and .blocked_reason
+      and (.collect_start_at | not) and (.collected_at | not)' "$record" >/dev/null
+  [[ ! -s "$mock_root/ssh-commands" && ! -e "$state/active/linux" ]]
+  # A still-corrupt timestamp prevents opening a report at all. The other
+  # fields have been replaced, so the report itself must block the pass.
+  code=2
+  if [[ $key == start_requested_at ]]; then code=1; fi
+  expect_exit "$code" exuvia report --run-id "$id" --status PASS --summary Repeat
+  expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Repeat
+  jq -e '.outcome == "BLOCKED"' "$record" >/dev/null
+done
+
 # Only proofs for the recorded hypervisor authorize teardown. Preserve all
 # other data without trusting it, including a previous malformed end time.
 id=$(new_run_for linux damaged-foreign-proof)
 exuvia up --run-id "$id" >/dev/null
 record=$(state_path "$id")
 jq 'del(.hypervisor) | .finished_at = [] | .fusion_directory = false | .runner_owner = 42 |
-    .vm_start_at = 17 | .ready_at = false | .blocked_reason = {}' \
+    .start_requested_at = 17 | .vm_start_at = 17 | .ready_at = false | .blocked_reason = {}' \
   "$record" > "$temp/owned-tart"
 jq '.tart_clone_confirmed = "true"' "$temp/owned-tart" > "$record"
 : > "$mock_root/tart-commands"
@@ -255,7 +277,7 @@ expect_exit 2 exuvia exec --run-id "$id" -- hostname
 exuvia cleanup --run-id "$id" >/dev/null
 jq -e '.status == "deleted" and (.finished_at | type) == "string" and
     .fusion_directory == false and .runner_owner == 42 and
-    .vm_start_at == 17 and .ready_at == false and .blocked_reason == {}' "$record" >/dev/null
+    .start_requested_at == 17 and .vm_start_at == 17 and .ready_at == false and .blocked_reason == {}' "$record" >/dev/null
 [[ ! -e "$state/active/linux" ]]
 
 # Unknown versions and invalid routing fields are never migration candidates.

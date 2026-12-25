@@ -342,7 +342,7 @@ fn pass_blocker(
         return Some("Application setup did not complete.");
     }
     if s.blocked_reason.is_some() {
-        return Some("Startup was blocked.");
+        return Some("The controller recorded a blocked operation.");
     }
     if secret.is_none() || s.unconfirmed_credential() || s.untracked_credential() {
         return Some("Credential safety could not be proved.");

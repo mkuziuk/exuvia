@@ -116,6 +116,28 @@ for color in red blue; do
     -frames:v 1 -update 1 "$mock_root/$color.jpg" -frames:v 1 -update 1 "$mock_root/$color.png"
 done
 
+# Both active and already saved captures can cross the one-time migration.
+# Cleanup may finish the local recorder but can never reopen the guest.
+for phase in running kept; do
+  new_case linux "migrate-$phase" --record-video
+  start_capture
+  if [[ $phase == kept ]]; then
+    exuvia down --run-id "$id" --keep-on-failure >/dev/null
+    jq -ce '.video | select(.status == "saved")' "$MOCK_VIDEO_RECORD" > "$temp/kept-receipt"
+  fi
+  jq 'del(.state_schema, .recovery_only)' "$MOCK_VIDEO_RECORD" > "$temp/older.json"
+  mv "$temp/older.json" "$MOCK_VIDEO_RECORD"
+  : > "$mock_root/ssh-commands"
+  exuvia cleanup --run-id "$id" >/dev/null
+  assert_deleted
+  [[ -s "$clip" && ! -e "$result/.video/discard" && ! -s "$mock_root/ssh-commands" ]]
+  jq -e --arg digest "$(shasum -a 256 "$clip" | awk '{print $1}')" '
+    .recovery_only and .video.status == "saved" and .video.sha256 == $digest' "$MOCK_VIDEO_RECORD" >/dev/null
+  if [[ $phase == kept ]]; then
+    jq -c .video "$MOCK_VIDEO_RECORD" | cmp "$temp/kept-receipt" -
+  fi
+done
+
 # An interrupted state migration must not turn a live recording into an
 # opt-out. Cleanup stops the stream and reports the missing proof even if
 # the video field disappears again before a report is regenerated.
