@@ -94,18 +94,10 @@ fn console<'a>(
     if !matches!(action, "launch" | "winapp" | "see" | "health") {
         return Ok(None);
     }
-    let invalid = || Error::blocked("invalid recorded Windows console");
-    let c = console.as_ref().ok_or_else(invalid)?;
-    if c.id.len() != 32
-        || !c
-            .id
-            .bytes()
-            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-        || !(1..=i32::MAX as u32).contains(&c.pid)
-    {
-        return Err(invalid());
-    }
-    Ok(Some((&c.id, c.pid.to_string())))
+    let c = console
+        .as_ref()
+        .ok_or_else(|| Error::blocked("missing recorded Windows console"))?;
+    Ok(Some(c.args()))
 }
 
 /// The base64 request contains only public arguments. The optional credential
@@ -269,16 +261,16 @@ mod tests {
 
     #[test]
     fn only_a_proven_recording_console_accepts_ui_calls_and_never_credentials() {
-        use crate::video::{Console, Video};
-        let recording = |id: &str, pid| {
-            Some(Video::Recording {
-                console: Some(Console { id: id.into(), pid }),
-            })
-        };
+        use crate::video::Video;
         let id = "0123456789abcdef0123456789abcdef";
         let mut state = crate::state::RunState::for_test();
         state.secret_bearing = Some(false);
-        state.video = recording(id, 4242);
+        state.video = Some(
+            serde_json::from_value(json!({
+                "status":"recording","console":{"id":id,"pid":4242}
+            }))
+            .unwrap(),
+        );
         assert_eq!(
             console(&state, "see").unwrap(),
             Some((id, "4242".to_owned()))
@@ -288,15 +280,8 @@ mod tests {
         state.secret_bearing = Some(true);
         assert!(console(&state, "health").is_err());
         state.secret_bearing = Some(false);
-        assert!(
-            serde_json::from_value::<Video>(json!({
-                "status":"recording","console":{"id":id,"pid":1.25}
-            }))
-            .is_err()
-        );
-        state.video = recording(id, u32::MAX);
+        state.video = Some(Video::Recording { console: None });
         assert!(console(&state, "launch").is_err());
-        state.video = recording("bad", 42);
         assert!(console(&state, "winapp").is_err());
         state.video = Some(Video::Omitted {});
         assert_eq!(console(&state, "secret-type").unwrap(), None);

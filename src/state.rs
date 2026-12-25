@@ -195,9 +195,6 @@ impl RunState {
                 return None;
             }
         }
-        if record["video"].get("console").is_some_and(Value::is_array) {
-            return None;
-        }
         crate::json::object(record)
     }
 

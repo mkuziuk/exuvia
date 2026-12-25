@@ -11,8 +11,32 @@ use std::process::Command;
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Console {
-    pub id: String,
-    pub pid: u32,
+    id: String,
+    pid: u32,
+}
+
+impl Console {
+    // Apply the same proof at both boundaries, before persisting a worker
+    // response and before using a console from a run record.
+    fn recorded<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> std::result::Result<Option<Self>, D::Error> {
+        let value = serde_json::Value::deserialize(d)?;
+        let session = crate::json::object::<Self>(&value).filter(|c| {
+            c.id.len() == 32
+                && c.id
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                && (1..=i32::MAX as u32).contains(&c.pid)
+        });
+        session
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom("invalid recording console"))
+    }
+
+    pub fn args(&self) -> (&str, String) {
+        (&self.id, self.pid.to_string())
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -20,7 +44,11 @@ pub struct Console {
 pub enum Video {
     Requested {},
     Recording {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "Console::recorded",
+            skip_serializing_if = "Option::is_none"
+        )]
         console: Option<Console>,
     },
     Saved {
@@ -232,6 +260,22 @@ mod tests {
 
     fn verified(value: &Value, omitted: bool) -> bool {
         Video::deserialize(value).is_ok_and(|r| r.verified(omitted))
+    }
+
+    #[test]
+    fn a_recording_console_is_a_named_process_receipt() {
+        let id = "0123456789abcdef0123456789abcdef";
+        for invalid in [
+            json!([id, 4242]),
+            json!({"id":id,"pid":0}),
+            json!({"id":id,"pid":1.25}),
+            json!({"id":id,"pid":u32::MAX}),
+            json!({"id":"bad","pid":42}),
+            json!({"id":id.to_uppercase(),"pid":42}),
+        ] {
+            let receipt = json!({"status":"recording","console":invalid});
+            assert!(Video::deserialize(&receipt).is_err(), "{invalid}");
+        }
     }
 
     #[test]
