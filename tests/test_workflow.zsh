@@ -595,6 +595,28 @@ MOCK_INVALID_PNG_DATA=1 expect_exit 2 exuvia observe --run-id "$id" --name broke
 exuvia finish --run-id "$id" --status PASS --summary Done >/dev/null
 jq -e '.status == "deleted" and .outcome == "PASS"' "$(state_path "$id")" >/dev/null
 
+# A lost launch reply must never commit a window, even if the guest did
+# start the app. A replacement file must remain untouched.
+id=$(new_run_for windows replaced-launch)
+cat > "$temp/replace-launch" <<'MOCK'
+#!/bin/zsh
+set -euo pipefail
+if [[ -f "$receipt" && ! -e "$receipt.original" ]]; then
+  mv "$receipt" "$receipt.original"
+  print -r -- replacement > "$receipt"
+fi
+exec "$MACLAB_HOME/tests/mocks/ssh-windows" "$@"
+MOCK
+chmod +x "$temp/replace-launch"
+receipt="$(result_for "$id")/evidence/launch.json"
+expect_exit 2 env receipt="$receipt" MACLAB_SSH_BIN="$temp/replace-launch" \
+  "$MACLAB_HOME/bin/exuvia" start --run-id "$id" --artifact "$temp/fixture.msi"
+[[ $(<"$receipt") == replacement && -f "$receipt.original" && ! -s "$receipt.original" ]]
+jq -e '.installed_app and .launch_token == null and .launched_app == null and
+    .windows_hwnd == null and .windows_app == null and .windows_window_title == null' "$(state_path "$id")" >/dev/null
+expect_exit 2 exuvia ui --run-id "$id" -- invoke SubmitButton --json
+exuvia down --run-id "$id" >/dev/null
+
 # After a Windows reinstall, neither an implicit HWND nor a stale installer
 # token can route input to the previous instance.
 id=$(new_run_for windows windows-reinstall)

@@ -14,7 +14,7 @@ pub use helpers::{Helper, helper, ship_helpers};
 pub use install::{check_artifact, emulation, install};
 pub use normalize::normalize;
 pub use readiness::{prepare_console, readiness};
-pub use ui::{confirm_observation, ui};
+pub(crate) use ui::{Window, ui};
 
 const GUEST_ROOT: &str = r"C:\ProgramData\maclab";
 const BRIDGE: &str = "bridge-client.ps1";

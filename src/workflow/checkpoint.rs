@@ -200,17 +200,13 @@ impl<'a> Checkpoint<'a> {
         // Until the target and the downloaded image agree, the reserved
         // file stays empty, including across an interrupted transfer.
         let mut response = send_ui(run, run.config.ui_timeout()?, &args, None);
-        let (bytes, cached, failed) = match &mut response {
-            Ok(output) => (&output.bytes, output.document.take(), None),
-            Err(error) => (&error.stdout, None, Some(&error.message)),
-        };
         let result = (|| {
             check_interrupted()?;
-            if let Some(message) = failed {
-                return Err(Error::blocked(message));
-            }
-            let mut document = cached.map_or_else(|| crate::json::parse_ui(bytes), Ok)?;
-            let form = prepare_form(&mut document)?;
+            let mut document = response
+                .as_mut()
+                .map_err(|error| Error::blocked(&error.message))?
+                .prepare_observation(run.platform)?
+                .ok_or_else(|| Error::blocked("expected a structured observation"))?;
             // The controls are already JSON values. Move a valid array through
             // the typed conversion without rebuilding every nested raw subtree.
             // Leave a malformed field in place so deserialization still rejects it.
@@ -243,28 +239,24 @@ impl<'a> Checkpoint<'a> {
                 )
             });
             receive_png(directory, &remote, png, expected)?;
-            Ok((data, form))
+            Ok(data)
         })();
         directory.verify(&receipt, &file)?;
         match result {
-            Ok((data, form)) => {
-                file.write_all(form.as_ref().map_or(bytes, |(prepared, _)| prepared))?;
+            Ok(data) => {
+                let mut output = response?;
+                file.write_all(&output.bytes)?;
                 directory.verify(&receipt, &file)?;
-                if run.platform == Platform::Windows {
-                    let app = data
-                        .app
-                        .as_deref()
-                        .ok_or_else(|| Error::blocked("missing Windows app"))?;
-                    crate::windows::confirm_observation(run, app, &data.windows)?;
-                }
-                if let Some((_, digest)) = form {
-                    run.edit(|s| s.secure_snapshot_sha256 = Some(digest))?;
-                }
+                output.commit_observation(run)?;
                 Ok(data)
             }
             Err(error) => {
                 // Retain the observation for diagnosis, explicitly marked as
                 // rejected even when the driver reported success.
+                let bytes = match &response {
+                    Ok(output) => &output.bytes,
+                    Err(error) => &error.stdout,
+                };
                 serde_json::to_writer(file, &rejected(bytes))?;
                 Err(error)
             }

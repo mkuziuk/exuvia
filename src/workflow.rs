@@ -19,7 +19,6 @@ use serde::{
     de::{DeserializeOwned, IgnoredAny},
 };
 use serde_json::Value;
-use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -86,7 +85,7 @@ fn install_and_launch(run: &Run, artifact: StagedArtifact, app_name: &str) -> Re
     }
     let path = evidence(run, "launch.json")?;
     let args = ["app", "launch", &token, "--wait-until-ready", "--json"];
-    let app = send_ui(run, 60, &args, Some(&path))
+    let app = send_ui(run, 60, &args, Some("launch.json"))
         .map_err(|error| Error::blocked(format!("Launch failed. {error}. See {}", path.display())))?
         .launched_app
         .ok_or_else(|| Error::blocked("launch did not identify one app"))?;
@@ -124,40 +123,83 @@ pub fn ui(run: &Run, timeout: u64, args: &[&str]) -> Result<Vec<u8>> {
         }
         error
     })?;
-    if !see {
-        return Ok(response.bytes);
-    }
-    let mut reply = match response
-        .document
-        .take()
-        .map_or_else(|| crate::json::parse_ui(&response.bytes), Ok)
-    {
-        Ok(reply) => reply,
-        // Plain driver output cannot authorize a secure field.
-        Err(_) if run.platform != Platform::Windows => return Ok(response.bytes),
-        Err(error) => return Err(error.into()),
-    };
-    if run.platform == Platform::Windows {
-        let data = &reply["data"];
-        let app = data["app"]
-            .as_str()
-            .ok_or_else(|| Error::blocked("missing Windows app"))?;
-        windows::confirm_observation(run, app, &data["windows"])?;
-    }
-    if let Some((bytes, digest)) = checkpoint::prepare_form(&mut reply)? {
-        run.edit(|s| s.secure_snapshot_sha256 = Some(digest))?;
-        response.bytes = bytes;
+    if see {
+        response.prepare_observation(run.platform)?;
+        response.commit_observation(run)?;
     }
     Ok(response.bytes)
 }
 
-struct UiOutput {
+/// Driver output remains provisional until the caller has saved and checked
+/// any required evidence. Never publish a target separately from its receipt.
+#[derive(Default)]
+pub(crate) struct UiOutput {
     bytes: Vec<u8>,
     document: Option<Value>,
+    target: Option<(windows::Window, String)>,
+    digest: Option<String>,
     launched_app: Option<String>,
 }
 
-fn send_ui(run: &Run, timeout: u64, args: &[&str], save: Option<&Path>) -> Result<UiOutput> {
+impl UiOutput {
+    pub(crate) fn raw(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn windows(
+        bytes: Vec<u8>,
+        document: Option<Value>,
+        target: Option<(windows::Window, String)>,
+    ) -> Self {
+        Self {
+            bytes,
+            document,
+            target,
+            ..Self::default()
+        }
+    }
+
+    fn prepare_observation(&mut self, platform: Platform) -> Result<Option<Value>> {
+        let mut reply = match self
+            .document
+            .take()
+            .map_or_else(|| crate::json::parse_ui(&self.bytes), Ok)
+        {
+            Ok(reply) => reply,
+            // Plain POSIX output can be displayed but cannot authorize a field.
+            Err(_) if platform != Platform::Windows => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if let Some((bytes, digest)) = checkpoint::prepare_form(&mut reply)? {
+            self.digest = Some(digest);
+            self.bytes = bytes;
+        }
+        Ok(Some(reply))
+    }
+
+    fn record_target(&mut self, state: &mut crate::state::RunState) {
+        if let Some((window, app)) = self.target.take() {
+            window.record(state, Some(app));
+        }
+    }
+
+    fn commit_observation(&mut self, run: &Run) -> Result<()> {
+        if self.target.is_none() && self.digest.is_none() {
+            return Ok(());
+        }
+        run.edit(|s| {
+            self.record_target(s);
+            if let Some(digest) = self.digest.take() {
+                s.secure_snapshot_sha256 = Some(digest);
+            }
+        })
+    }
+}
+
+fn send_ui(run: &Run, timeout: u64, args: &[&str], save: Option<&str>) -> Result<UiOutput> {
     check_interrupted()?;
     if args.is_empty() || !(1..=999).contains(&timeout) {
         return Err(Error::usage(
@@ -180,7 +222,14 @@ fn send_ui(run: &Run, timeout: u64, args: &[&str], save: Option<&Path>) -> Resul
             "the last guest installation was never confirmed",
         ));
     }
-    let saved = save.map(reserve_ui).transpose()?;
+    // Reserve before dispatch and hold both inodes across the guest call.
+    let saved = if let Some(name) = save {
+        let directory = crate::evidence::Directory::pin(run, "evidence")?;
+        let file = directory.reserve(name)?;
+        Some((directory, name, file))
+    } else {
+        None
+    };
     // Even a plain Peekaboo launch can change the active application.
     // Only a structured reply can establish a fresh launch receipt.
     let confirm_launch =
@@ -189,40 +238,37 @@ fn send_ui(run: &Run, timeout: u64, args: &[&str], save: Option<&Path>) -> Resul
         run.edit(|state| run.retire_launch(state, true))?;
     }
     let response = match run.platform {
-        Platform::Macos => macos::ui(run, timeout, args).map(|bytes| (bytes, None)),
-        Platform::Linux => linux_ui(run, timeout, args).map(|bytes| (bytes, None)),
+        Platform::Macos => macos::ui(run, timeout, args).map(UiOutput::raw),
+        Platform::Linux => linux_ui(run, timeout, args).map(UiOutput::raw),
         Platform::Windows => windows::ui(run, timeout, args),
     };
-    if let Some(mut file) = saved {
+    if let Some((directory, name, mut file)) = saved {
+        directory.verify(name, &file)?;
         file.write_all(match &response {
-            Ok((bytes, _)) => bytes,
+            Ok(reply) => &reply.bytes,
             Err(error) => &error.stdout,
         })?;
+        directory.verify(name, &file)?;
     }
     check_interrupted()?;
-    let response = response.and_then(|(bytes, document)| {
-        let launched_app = if let Some(token) = confirm_launch {
-            let app = match launch_identity(&bytes) {
+    let response = response.and_then(|mut response| {
+        if let Some(token) = confirm_launch {
+            let app = match launch_identity(&response.bytes) {
                 Ok(app) => app,
-                Err(error) => return Err(error.with_stdout(bytes)),
+                Err(error) => return Err(error.with_stdout(response.bytes)),
             };
             // Publish the identity and timestamp together after saving the reply.
             check_interrupted()?;
             run.edit(|s| {
+                response.record_target(s);
                 s.app_launched = true;
                 s.app_launched_at = Some(now());
                 s.launched_app = Some(app.clone());
                 s.launch_token = Some(Some(token.to_owned()));
             })?;
-            Some(app)
-        } else {
-            None
-        };
-        Ok(UiOutput {
-            bytes,
-            document,
-            launched_app,
-        })
+            response.launched_app = Some(app);
+        }
+        Ok(response)
     });
     if response.is_err() {
         // Diagnostics are best effort. Preserve the driver's status and stdout.
@@ -319,13 +365,6 @@ struct Reply<T = IgnoredAny> {
     error: Value,
 }
 
-// Reserve before sending the command. Keep the driver's complete response
-// even when it fails, so a failed activation can be diagnosed without replay.
-fn reserve_ui(path: &Path) -> Result<File> {
-    File::create_new(path)
-        .map_err(|e| Error::blocked(format!("could not reserve {}: {e}", path.display())))
-}
-
 fn saved_ui<T: DeserializeOwned>(
     run: &Run,
     name: &str,
@@ -333,8 +372,9 @@ fn saved_ui<T: DeserializeOwned>(
     args: &[&str],
 ) -> Result<Reply<T>> {
     check_interrupted()?;
-    let path = evidence(run, &format!("{name}.json"))?;
-    let result = send_ui(run, timeout, args, Some(&path));
+    let filename = format!("{name}.json");
+    let path = evidence(run, &filename)?;
+    let result = send_ui(run, timeout, args, Some(&filename));
     let bytes = match &result {
         Ok(output) => &output.bytes,
         Err(error) => &error.stdout,

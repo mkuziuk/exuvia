@@ -1,11 +1,11 @@
 use super::{active_session, bridge, hwnd, normalize, normalize::unwrap_output, scp_path};
-use crate::{Error, Result, Run, safe_relative};
+use crate::{Error, Result, Run, safe_relative, state::RunState, workflow::UiOutput};
 use serde_json::{Value, json};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::time::{Duration, Instant};
 
-struct Window {
+pub(crate) struct Window {
     handle: String,
     title: String,
 }
@@ -23,14 +23,12 @@ impl Window {
         })
     }
 
-    fn persist(&self, run: &Run, app: &str) -> Result<()> {
-        run.edit(|s| {
-            s.windows_hwnd = Some(Some(self.handle.clone()));
-            s.windows_window_title = Some(Some(self.title.clone()));
-            if !app.is_empty() {
-                s.windows_app = Some(Some(app.into()));
-            }
-        })
+    pub(crate) fn record(self, state: &mut RunState, app: Option<String>) {
+        state.windows_hwnd = Some(Some(self.handle));
+        state.windows_window_title = Some(Some(self.title));
+        if app.is_some() {
+            state.windows_app = Some(app);
+        }
     }
 }
 
@@ -41,7 +39,7 @@ fn one_window(windows: &Value) -> Result<&Value> {
     }
 }
 
-fn see(run: &Run, timeout: u64, args: &[&str]) -> Result<Value> {
+fn see(run: &Run, timeout: u64, args: &[&str]) -> Result<UiOutput> {
     let (mut app, mut title, mut path) = (None, None, None);
     let mut options = vec![];
     let mut args = args.iter().copied();
@@ -121,13 +119,10 @@ fn see(run: &Run, timeout: u64, args: &[&str]) -> Result<Value> {
     }
     tree["app"] = json!(app);
     tree["screenshot"] = image;
-    normalize(run, "see", tree, true)
-}
-
-/// A caller that also fetches the image must first check the requested
-/// target, decode the transfer and finish writing both evidence files.
-pub fn confirm_observation(run: &Run, app: &str, windows: &Value) -> Result<()> {
-    Window::parse(one_window(windows)?)?.persist(run, app)
+    let reply = normalize(run, "see", tree, true)?;
+    let bytes = line(&reply)?;
+    let cached = crate::json::fits_ui(&reply).then_some(reply);
+    Ok(UiOutput::windows(bytes, cached, Some((window, app.into()))))
 }
 
 /// This file is also retained after an unsuccessful launch. Select only
@@ -205,7 +200,7 @@ fn wait_for_window(run: &Run, pid: &Value, session: u64, deadline: Instant) -> R
     }
 }
 
-fn launch(run: &Run, timeout: u64, args: &[&str]) -> Result<Value> {
+fn launch(run: &Run, timeout: u64, args: &[&str]) -> Result<UiOutput> {
     let Some((&executable, options)) = args.split_first().filter(|(s, _)| !s.is_empty()) else {
         return Err(Error::usage("Windows app launch requires INSTALLED_APP"));
     };
@@ -257,7 +252,7 @@ fn launch(run: &Run, timeout: u64, args: &[&str]) -> Result<Value> {
         return Err(Error::blocked("Windows application launch was not proven"));
     }
     let mut data = json!({"processId":pid,"filePath":executable,"hwnd":null,"windowTitle":null});
-    if wait {
+    let target = if wait {
         let window = if action == "launch" {
             if !output["probes"]
                 .as_array()
@@ -270,13 +265,14 @@ fn launch(run: &Run, timeout: u64, args: &[&str]) -> Result<Value> {
         } else {
             wait_for_window(run, pid, session, deadline)?
         };
-        window.persist(run, &pid.to_string())?;
         data["hwnd"] = json!(window.handle);
         data["windowTitle"] = json!(window.title);
-    }
-    Ok(
-        json!({"success":true,"platform":"windows","command":"launch","data":data,"session":response["session"]}),
-    )
+        Some((window, pid.to_string()))
+    } else {
+        None
+    };
+    let reply = json!({"success":true,"platform":"windows","command":"launch","data":data,"session":response["session"]});
+    Ok(UiOutput::windows(line(&reply)?, None, target))
 }
 
 fn bind_target<'a>(args: &mut Vec<&'a str>, handle: &'a str) -> Result<()> {
@@ -383,25 +379,22 @@ fn winapp(run: &Run, timeout: u64, command: &str, options: &[&str]) -> Result<Va
         if target.is_some_and(|t| t != selected.handle) {
             return Err(Error::blocked("WinApp inspected the wrong window"));
         }
-        selected.persist(run, "")?;
+        run.edit(|s| selected.record(s, None))?;
     } else if command == "list-windows"
         && state.windows_hwnd.is_none()
         && let Ok(one) = one_window(windows)
         && let Ok(window) = Window::parse(one)
     {
-        window.persist(run, "")?;
+        run.edit(|s| window.record(s, None))?;
     }
     Ok(response)
 }
 
-pub fn ui(run: &Run, timeout: u64, args: &[&str]) -> Result<(Vec<u8>, Option<Value>)> {
-    let result = match args {
-        ["see", rest @ ..] => see(run, timeout, rest)?,
-        ["app", "launch", rest @ ..] => launch(run, timeout, rest)?,
-        [command, rest @ ..] => winapp(run, timeout, command, rest)?,
-        [] => return Err(Error::usage("Windows UI command is required")),
-    };
-    let bytes = line(&result)?;
-    let checked = matches!(args, ["see", ..]) && crate::json::fits_ui(&result);
-    Ok((bytes, checked.then_some(result)))
+pub(crate) fn ui(run: &Run, timeout: u64, args: &[&str]) -> Result<UiOutput> {
+    match args {
+        ["see", rest @ ..] => see(run, timeout, rest),
+        ["app", "launch", rest @ ..] => launch(run, timeout, rest),
+        [command, rest @ ..] => line(&winapp(run, timeout, command, rest)?).map(UiOutput::raw),
+        [] => Err(Error::usage("Windows UI command is required")),
+    }
 }
