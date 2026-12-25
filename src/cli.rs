@@ -97,7 +97,7 @@ enum Command {
         local: PathBuf,
         remote: String,
     },
-    /// Fetch evidence into the run directory
+    /// Fetch evidence to a new file or directory under this run’s results
     Pull {
         #[arg(long)]
         run_id: String,

@@ -2,7 +2,7 @@
 
 On a new Mac, start with the [installation guide](install.md) to check the host, locate the bundled skill and pick one guest.
 
-Template setup is a one-time maintenance operation and is excluded from the 12-minute functional-run target. It takes the same per-platform lock as a run: functional ownership is `run:<run-id>` and template ownership is `template:<platform>`. Never prepare or verify a platform template while a functional run owns that platform. Template work may overlap only across distinct platforms and should still be owned by separate operator sessions. The legacy top-level macOS lock remains authoritative during migration and blocks macOS template work until its recorded run is cleaned up.
+Template setup is excluded from the 12-minute functional-run target. Runs and template maintenance share a platform lock with owner `run:<run-id>` or `template:<platform>`. Never prepare or verify a template while a run owns that platform. Use a separate operator session for each platform if work overlaps. An unscoped `active/owner` blocks macOS work. [Finish earlier work](install.md#switching-from-an-earlier-controller) with its original controller before switching.
 
 `template prepare` and `template verify` have no run state, so they are the only commands besides `new-run` that accept `--platform`.
 
@@ -10,9 +10,9 @@ Template setup is a one-time maintenance operation and is excluded from the 12-m
 
 Most guest helpers under `libexec/guest/**` are copied into the golden image during provisioning, and editing those files does not change an existing template or any functional clone made from it.
 
-The three Windows run-time helpers are the exception. `libexec/guest/windows/install-artifact.ps1` and `bridge-client.ps1` are uploaded on every `up` into `C:\ProgramData\maclab\runs\<run-id>\helpers\`, so editing either takes effect on the next run with no template work at all. A per-run directory keeps it unambiguous which copy a given run used, and the host chooses where it invokes these two from, so the placement costs nothing.
+The three Windows run-time helpers are the exception. `libexec/guest/windows/install-artifact.ps1` and `bridge-client.ps1` are uploaded on every `up` into `C:\ProgramData\exuvia\runs\<run-id>\helpers\`, so editing either takes effect on the next run with no template work at all. A per-run directory keeps it unambiguous which copy a given run used, and the host chooses where it invokes these two from, so the placement costs nothing.
 
-`interactive-runner.ps1` cannot move: the registered `\Maclab\Interactive` task names its exact path, and re-registering it needs a scheduled-task change the harness makes only during provisioning. `up` therefore compares the image's runner against the working tree and uploads only when they differ. When they already match — the common case — nothing is written and the run proceeds. When they differ it is replaced in place. Anything the image carries came off the tools ISO and arrives with the read-only attribute set, which blocks the write until cleared — that is why an edit to a baked helper used to look like a permissions failure.
+`interactive-runner.ps1` cannot move: the registered `\Exuvia\Interactive` task names its exact path, and re-registering it needs a scheduled-task change the harness makes only during provisioning. `up` therefore compares the image's runner against the working tree and uploads only when they differ. When they already match — the common case — nothing is written and the run proceeds. When they differ it is replaced in place. Anything the image carries came off the tools ISO and arrives with the read-only attribute set, which blocks the write until cleared — that is why an edit to a baked helper used to look like a permissions failure.
 
 Every upload is proven by reading the file's SHA-256 back from the guest; an unprovable upload is `BLOCKED`. Template verification does not stage helpers: it proves the image exactly as built, and `up` proves what it ships.
 
@@ -23,21 +23,21 @@ bin/exuvia template prepare --platform <macos|linux|windows> --replace
 bin/exuvia template verify --platform <macos|linux|windows> --replace
 ```
 
-Without `--replace`, both commands continue to refuse an existing final asset or manifest. On macOS and Linux, replacement verification proves the staging guest first, clones the prior final template and manifest to a timestamped path under `.state/template-backups/`, and only then activates the staging clone. A failed final clone attempts restoration from the retained backup. Windows no longer uses that pattern; see below.
+Use `--replace` on both commands to rebuild a verified template. On macOS and Linux, verification proves the staging guest, clones the previous Tart template to a timestamped name, saves its manifest under `.state/template-backups/` and then activates the staging clone. If the final clone fails, the harness attempts to restore the previous template from its backup.
 
-Windows replacement builds the new image in a staging directory beside the live template and activates it with a directory rename once the guest has provisioned itself, shut itself down, and taken its clean snapshot. Nothing is cloned and nothing is copied: the previous template is renamed aside under `.state/template-retired/windows/<timestamp>/` and reported. Because the live template is untouched until that rename, there is no backup-and-restore step and no snapshot-UID comparison — a replacement's snapshot belongs to a VM that did not exist before.
+For Windows, preparation builds the new image beside the live template. After provisioning, shutdown and the clean snapshot, it moves the previous bundle under `.state/template-retired/windows/` and renames the staged bundle into place. If the final rename fails, the harness attempts to put the previous bundle back. Verification proves the replacement and records its own snapshot UID.
 
 ## Re-proving an unchanged Windows template
 
-A Windows manifest can go stale without the image changing — most often because the pinned provisioning payload definition changed. Rebuilding for that would be wasted work, so use:
+If only the manifest is stale and the serviced Windows image is unchanged, keep Fusion open and run the following command.
 
 ```bash
 bin/exuvia template verify --platform windows --refresh
 ```
 
-`--refresh` requires an existing verified manifest, requires the configured snapshot to still resolve to the UID that manifest recorded, and refuses to run while a replacement is in progress. It then performs the same live proof a first verification does — disposable full-clone probe, staged run-time helpers, bridge, input, and nonblank screenshot — and rewrites the manifest, carrying any recorded backup metadata forward. It never replaces a snapshot, creates a backup, or needs the VMware GUI. `--replace` and `--refresh` are mutually exclusive, and a snapshot whose UID has changed is a replacement, not a refresh.
+`--refresh` requires the existing verified manifest, the same snapshot UID and the image's Windows Update proof. A disposable full clone must pass the same checks as a first verification, including the live update level, baked bridge, input and nonblank screenshot. The harness then rewrites the manifest. It leaves the image and snapshot unchanged. Use the replacement workflow if the guest needs an update or lacks servicing proof. `--replace` and `--refresh` are mutually exclusive.
 
-Backups are recovery assets, not functional templates. They are retained and reported but never deleted automatically. Do not rename, delete, or prune them by driving Tart or Fusion directly. In particular, an older manually created `maclab-ubuntu-24.04-v1-backup-pre-rebuild` remains a recovery asset until a separately supported cleanup operation exists; the replacement flow makes future manual renames unnecessary.
+The harness retains backups and retired templates for recovery. Never select one for a test, rename it, delete it or prune it through Tart or Fusion.
 
 ## Host preparation
 
@@ -53,7 +53,7 @@ bin/exuvia template prepare --platform macos
 
 Omitting `--platform` retains the macOS default. Preparation pulls the pinned Tahoe OCI digest, fixes CPU, memory, and display, boots the staging VM, installs the dedicated SSH key and Peekaboo, disables sleep and lock, and opens the VM display. The official base image uses `admin`; its initial password is used only to install the dedicated key, after which SSH password authentication is disabled.
 
-Preparation records the pinned source digest and prints the staging OS and Peekaboo versions. Verification requires that source receipt. Keep the staging guest and its reservation intact until verification succeeds. The previous verified Tahoe and Peekaboo pair remains recognized during the transition. A replacement needs fresh permissions even when an older image already has them.
+Preparation records the pinned source digest and prints the staging OS and Peekaboo versions. Verification requires that source receipt. Keep the staging guest and its reservation intact until verification succeeds. The controller accepts only the Tahoe source, Tart release, Peekaboo version and signing team in [the current pins](../config/pins.zsh). A fresh image needs new permission grants.
 
 Inside the staging VM, grant Peekaboo all three permissions in System Settings.
 
@@ -81,7 +81,7 @@ Prepare and provision the staging guest with:
 bin/exuvia template prepare --platform linux
 ```
 
-Preparation configures a dedicated key-only SSH account, GDM autologin, an X11 session, fixed resolution, disabled idle locking and suspend, AT-SPI, screenshot and X11 input tools, and the one-shot `maclab-linux-ui` helper. It must not install a shared-folder agent or enable guest clipboard integration. Passwordless sudo is restricted to the installer and diagnostic commands the harness uses.
+Preparation configures a dedicated key-only SSH account, GDM autologin, an X11 session, fixed resolution, disabled idle locking and suspend, AT-SPI, screenshot and X11 input tools, and the one-shot `exuvia-linux-ui` helper. It must not install a shared-folder agent or enable guest clipboard integration. Passwordless sudo is restricted to the installer and diagnostic commands the harness uses.
 
 Both local Ubuntu profiles refresh signed package indexes and upgrade packages within Ubuntu 24.04, including kernel dependencies. After reboot, verification checks the provisioning timestamp, an empty `dpkg --audit`, the running kernel against the newest installed kernel, and the absence of a pending reboot. Apply future updates by repeating preparation and verification with `--replace` for each installed profile.
 
@@ -108,7 +108,7 @@ If provisioning fails, rerun the same prepare command to resume the reserved sta
 
 ### Linux x64 apps on Apple silicon
 
-This optional template runs amd64 DEBs and x86_64 AppImages on Ubuntu ARM64 using Apple's Linux binary translation. It has its own golden image, staging image, manifest and verification evidence. Both Linux templates use the same platform lock. Finish preparing and verifying one before starting the other.
+This optional template runs amd64 DEBs and x86_64 AppImages on Ubuntu ARM64 using Apple's Linux binary translation. It has its own golden image, staging image, manifest and verification evidence. Both Linux templates use the same platform lock. Each reservation requires a matching `linux` or `linux-x64` profile. Finish preparing and verifying one before starting the other.
 
 The host must provide [Apple’s Linux translation runtime](https://developer.apple.com/documentation/virtualization/running-intel-binaries-in-linux-vms). On macOS versions that require a separate Rosetta installation, install it before preparing this template. The harness does not install Rosetta or accept a license. Tart exposes only the system runtime through its dedicated device. No user folders are shared.
 
@@ -148,7 +148,7 @@ Preparation downloads and verifies the pinned host-side dependencies, then build
 6. The guest resumes after restarts and rescans until no applicable updates or reboot requests remain. Preparation allows up to six servicing restarts and sixteen scans. The default build timeout is 9,000 seconds. The host checks a receipt for this build over the dedicated SSH connection before acknowledging shutdown. A power-off alone cannot certify the build.
 7. `prepare` detaches the build media, snapshots the clean image and moves it to the pinned path. `verify` compares the saved receipt with a full clone’s live build, update revision and reboot status before publishing the manifest. `--refresh` rechecks an existing snapshot without installing any updates.
 
-Preparation builds **beside** the live template, in a staging directory, and activates it with a directory rename at the very end. Until that rename the existing template is untouched, so a failed build cannot damage it and no full-clone backup is needed. Replacing an existing template still requires explicit intent:
+For an existing verified template, request replacement on both commands. The harness keeps the previous template in place until the new build is ready for activation.
 
 ```bash
 bin/exuvia template prepare --platform windows --replace
@@ -159,7 +159,7 @@ The harness moves the previous template to `.state/template-retired/windows/<tim
 
 If a build fails, its staging directory retains that build's disk and VM state. The next `prepare` refuses to start beside it. Preserve the directory and logs for diagnosis. Do not remove the staging VM or bypass its lock.
 
-Then run:
+For a first installation, after preparation succeeds, verify with the following command.
 
 ```bash
 bin/exuvia template verify --platform windows

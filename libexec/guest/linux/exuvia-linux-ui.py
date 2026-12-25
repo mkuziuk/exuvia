@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-shot AT-SPI/X11 UI helper for maclab's Linux guest."""
+"""One-shot AT-SPI/X11 UI helper for exuvia's Linux guest."""
 
 from __future__ import annotations
 
@@ -474,7 +474,7 @@ def cmd_health(_args: argparse.Namespace) -> dict[str, Any]:
     capture_ok = False
     temp_name = ""
     try:
-        with tempfile.NamedTemporaryFile(prefix="maclab-health-", suffix=".png", delete=False) as temp:
+        with tempfile.NamedTemporaryFile(prefix="exuvia-health-", suffix=".png", delete=False) as temp:
             temp_name = temp.name
         capture_x11("root", temp_name)
         capture_ok = True
@@ -575,9 +575,9 @@ def resolve_launch_token(token: str) -> tuple[list[str], str]:
 
 
 def safe_unit_name(token: str) -> str:
-    run_id = os.environ.get("MACLAB_RUN_ID", "")
+    run_id = os.environ.get("EXUVIA_RUN_ID", "")
     suffix = run_id if re.fullmatch(r"[A-Za-z0-9_.-]+", run_id) else hashlib.sha256(token.encode()).hexdigest()[:16]
-    return f"maclab-app-{suffix}"
+    return f"exuvia-app-{suffix}"
 
 
 def belongs_to_launch(node: Any, unit: str) -> bool:
@@ -778,7 +778,7 @@ def add_target_args(parser: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="maclab-linux-ui")
+    parser = argparse.ArgumentParser(prog="exuvia-linux-ui")
     sub = parser.add_subparsers(dest="command", required=True)
 
     health = sub.add_parser("health")

@@ -1,11 +1,11 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-$maclabRoot = 'C:\ProgramData\maclab'
-$bridgeClient = Join-Path $maclabRoot 'bridge-client.ps1'
-$winApp = Join-Path $maclabRoot 'winapp.exe'
-$verificationApp = Join-Path $maclabRoot 'runs\template\apps\notepad.exe'
-$screenshot = 'C:\Windows\Temp\maclab-template-notepad.png'
+$exuviaRoot = 'C:\ProgramData\exuvia'
+$bridgeClient = Join-Path $exuviaRoot 'bridge-client.ps1'
+$winApp = Join-Path $exuviaRoot 'winapp.exe'
+$verificationApp = Join-Path $exuviaRoot 'runs\template\apps\notepad.exe'
+$screenshot = 'C:\Windows\Temp\exuvia-template-notepad.png'
 
 foreach ($path in @($bridgeClient, $winApp, $verificationApp)) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Required verification file is missing: $path" }
@@ -54,7 +54,7 @@ function Get-WinAppOutput {
 }
 
 $health = Invoke-Bridge -Command health
-if ([string]$health.output.task -ne '\Maclab\Interactive' -or
+if ([string]$health.output.task -ne '\Exuvia\Interactive' -or
     -not [bool]$health.output.interactive -or
     -not [bool]$health.output.pipeFirstInstance -or
     -not [bool]$health.output.pipeRejectRemoteClients -or
@@ -86,7 +86,7 @@ if ($hwnd -cnotmatch '^(?:0x[0-9A-Fa-f]+|[1-9][0-9]*)$') {
     throw 'Verification Notepad returned an unsafe window identity.'
 }
 
-$marker = 'maclab windows vision proof'
+$marker = 'exuvia windows vision proof'
 $inspect = Invoke-Bridge -Command winapp -Arguments @('inspect', '-w', $hwnd, '--interactive', '--json')
 $click = Invoke-Bridge -Command winapp -Arguments @('click', 'Text editor', '-w', $hwnd, '--json')
 $typed = Invoke-Bridge -Command winapp -Arguments @(
@@ -137,7 +137,7 @@ if ($null -eq $video -or [int]$video.CurrentHorizontalResolution -ne 1440 -or
 
 $versionOutput = (& $winApp --version 2>&1 | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or $versionOutput -notmatch '0\.5\.0') { throw 'WinApp CLI version drifted.' }
-$task = Get-ScheduledTask -TaskPath '\Maclab\' -TaskName 'Interactive'
+$task = Get-ScheduledTask -TaskPath '\Exuvia\' -TaskName 'Interactive'
 if ([string]$task.Principal.LogonType -notin @('Interactive', 'InteractiveToken') -or
     [string]$task.Principal.RunLevel -ne 'Highest') {
     throw 'Shared bridge task lost its InteractiveToken/Highest principal.'
@@ -181,9 +181,9 @@ if ($sshdConfig -notmatch '(?im)^PubkeyAuthentication\s+yes\s*$') { throw 'SSH p
     }
     lightTheme = ([int]$theme.AppsUseLightTheme -eq 1 -and [int]$theme.SystemUsesLightTheme -eq 1)
     bridge = [ordered]@{
-        task = '\Maclab\Interactive'
+        task = '\Exuvia\Interactive'
         logonType = 'InteractiveToken'
-        pipe = 'maclab-interactive-v1'
+        pipe = 'exuvia-interactive-v1'
         localOnly = $true
         oneShot = $true
         pipeFirstInstance = $true

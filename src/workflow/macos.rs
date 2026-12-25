@@ -149,9 +149,6 @@ fn login_finder_pid(reply: &Value) -> Option<u64> {
 }
 
 fn prepare_desktop(run: &Run) -> Result<bool> {
-    if run.state()?.ui_driver_version.as_deref() != Some(crate::pins::PEEKABOO_VERSION) {
-        return Ok(false);
-    }
     let timeout = run.config.ui_timeout()?;
     let apps = send_ui(
         run,
@@ -167,7 +164,7 @@ fn prepare_desktop(run: &Run) -> Result<bool> {
     // issue a product launch receipt or change the recorded installer token.
     let state = run.state()?;
     run.check_guest(&state)?;
-    if !state.confirmed_nonsecret() || state.app_launched {
+    if !state.confirmed_nonsecret() || state.launch().is_some() {
         return Err(Error::blocked(
             "expected a fresh desktop before opening Finder",
         ));
@@ -390,7 +387,10 @@ pub(super) fn prepare_target(
     if !selected.front {
         if matches!(action, "observe" | "click")
             && can_renew(run)?
-            && run.state()?.launched_app.as_deref() == Some(app)
+            && run
+                .state()?
+                .launch()
+                .is_some_and(|launch| launch.app == app)
         {
             setup(run, Stage::Focus)?;
             activate(run, app, Some(selected.id))?;

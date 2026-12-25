@@ -156,7 +156,7 @@ impl Fusion<'_> {
     // never delay cleanup indefinitely or close another VM's console.
     pub(super) fn close_console(&self, vmx: &Path, log: &Path) {
         let result = transport::exchange(
-            Command::new(env_or("MACLAB_OSASCRIPT_BIN", "/usr/bin/osascript"))
+            Command::new(env_or("EXUVIA_OSASCRIPT_BIN", "/usr/bin/osascript"))
                 .args(["-l", "JavaScript"])
                 .arg(self.config.home.join("libexec/close-fusion-window.js"))
                 .arg(vmx),

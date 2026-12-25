@@ -89,8 +89,8 @@ pub fn preflight(cfg: &Config) -> Result<()> {
     if !cfg.home.join("libexec/video.py").is_file() {
         return Err(Error::blocked("guest video worker is missing"));
     }
-    need_command(&env_or("MACLAB_FFPROBE_BIN", "ffprobe"))?;
-    let encoder = env_or("MACLAB_FFMPEG_BIN", "ffmpeg");
+    need_command(&env_or("EXUVIA_FFPROBE_BIN", "ffprobe"))?;
+    let encoder = env_or("EXUVIA_FFMPEG_BIN", "ffmpeg");
     need_command(&encoder)?;
     let output = Command::new(encoder)
         .args(["-hide_banner", "-encoders"])
@@ -129,7 +129,7 @@ pub fn start(run: &Run) -> Result<()> {
     let state = run.state()?;
     if !matches!(state.video, Some(Video::Requested {}))
         || !state.confirmed_nonsecret()
-        || state.status != Status::Running
+        || state.status() != Status::Running
         || run.host != "local"
     {
         return Err(Error::blocked(
@@ -143,20 +143,20 @@ pub fn start(run: &Run) -> Result<()> {
             args.extend([run.config.peekaboo.clone(), run.config.bridge.clone()]);
         }
         (Platform::Windows, Backend::Fusion) => {
-            fusion::recorded_vmx(run, false)?;
+            fusion::recorded_vmx(run)?;
             let bridge = windows::helper(run, "bridge-client.ps1")?;
             // This is a binary stream. Only the exact, verified, run-scoped
             // bridge can own it, with no intermediate PowerShell wrapper.
             if bridge
                 != format!(
-                    r"C:\ProgramData\maclab\runs\{}\helpers\bridge-client.ps1",
+                    r"C:\ProgramData\exuvia\runs\{}\helpers\bridge-client.ps1",
                     run.id
                 )
             {
                 return Err(Error::blocked("unverified Windows video helper"));
             }
             args.push(format!(
-                "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File {bridge} -Command maclab-video"
+                "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File {bridge} -Command exuvia-video"
             ));
         }
         _ => {

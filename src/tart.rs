@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    Error, Identity, Platform, Result, Run, atomic_write, check_interrupted, diagnostic_log,
+    Error, Platform, Result, Run, atomic_write, check_interrupted, diagnostic_log,
     lifecycle::{self, Guest, Startup},
     safe_relative,
     state::RunState,
@@ -75,8 +75,12 @@ fn inventory(cfg: &crate::Config, binary: &Path) -> Result<Inventory> {
     Inventory::parse(&output.stdout)
 }
 
-pub fn absent(run: &Run, id: &Identity) -> Result<bool> {
-    Ok(inventory(&run.config, &doctor::binary(&run.config)?)?.power(&id.vm) == Power::Absent)
+pub fn absent(run: &Run) -> Result<bool> {
+    run.state()?;
+    Ok(
+        inventory(&run.config, &doctor::binary(&run.config)?)?.power(&run.identity.vm)
+            == Power::Absent,
+    )
 }
 
 fn logged(run: &Run, command: &mut Command, path: &Path) -> Option<i32> {
@@ -90,12 +94,59 @@ fn logged(run: &Run, command: &mut Command, path: &Path) -> Option<i32> {
         .code()
 }
 
-fn domain_label(label: &str) -> String {
-    let uid = rustix::process::getuid().as_raw();
-    format!("gui/{uid}/{label}")
+// `launchctl submit` restarts a guest after a clean shutdown. Load a
+// one-shot job instead, so the stop proof cannot race a second boot.
+fn launch(run: &Run, binary: &Path, stdout: &Path, stderr: &Path, log: &Path) -> Result<()> {
+    let mut args = vec![
+        crate::checked_path(binary)?,
+        "run",
+        "--no-graphics",
+        "--no-audio",
+        "--no-clipboard",
+    ];
+    if run.linux_x64 {
+        args.push("--rosetta=exuvia-rosetta");
+    }
+    args.push(&run.identity.vm);
+    let job = serde_json::json!({
+        "Label": run.identity.label,
+        "RunAtLoad": true,
+        "KeepAlive": false,
+        "ProgramArguments": args,
+        "StandardOutPath": crate::checked_path(stdout)?,
+        "StandardErrorPath": crate::checked_path(stderr)?,
+    });
+    let encoded = transport::exchange(
+        Command::new("/usr/bin/plutil").args(["-convert", "xml1", "-o", "-", "-"]),
+        Some(&serde_json::to_vec(&job)?),
+        None,
+    )?;
+    if !encoded.status.success() {
+        return Err(Error::blocked("cannot encode Tart launch job"));
+    }
+    let mut file = tempfile::Builder::new()
+        .prefix("exuvia-run-")
+        .suffix(".plist")
+        .tempfile()?;
+    file.write_all(&encoded.stdout)?;
+    let domain = format!("gui/{}", rustix::process::getuid().as_raw());
+    run.results()?;
+    check_interrupted()?;
+    if logged(
+        run,
+        Command::new(&run.config.launchctl)
+            .args(["bootstrap", &domain])
+            .arg(file.path()),
+        log,
+    ) != Some(0)
+    {
+        return Err(Error::blocked("launchctl could not start Tart"));
+    }
+    Ok(())
 }
 
-pub fn up(run: &Run, startup: Startup, id: &Identity) -> Result<()> {
+pub fn up(run: &Run, startup: Startup) -> Result<()> {
+    let id = &run.identity;
     let cfg = &run.config;
     let (binary, _) = doctor::host(cfg, run.platform)?;
     // Both names must come from the same complete, fresh list under the
@@ -140,28 +191,7 @@ pub fn up(run: &Run, startup: Startup, id: &Identity) -> Result<()> {
 
     check_interrupted()?;
     run.results()?;
-    let mut submit = Command::new(&cfg.launchctl);
-    submit
-        .args(["submit", "-l", &id.label, "-o"])
-        .arg(&stdout)
-        .arg("-e")
-        .arg(&stderr)
-        .arg("--")
-        .arg(&binary)
-        .args(["run", "--no-graphics", "--no-audio", "--no-clipboard"]);
-    if run.linux_x64 {
-        submit.arg("--rosetta=maclab-rosetta");
-    }
-    if logged(run, submit.arg(&id.vm), &clone_log) != Some(0) {
-        return Err(Error::blocked("launchctl could not start Tart"));
-    }
-    run.results()?;
-    let _ = logged(
-        run,
-        Command::new(&cfg.launchctl).args(["disable", &domain_label(&id.label)]),
-        &clone_log,
-    );
-
+    launch(run, &binary, &stdout, &stderr, &clone_log)?;
     let vm_timeout = cfg.vm_timeout()?;
     let no_address = || {
         Error::blocked(format!(
@@ -202,25 +232,12 @@ pub fn up(run: &Run, startup: Startup, id: &Identity) -> Result<()> {
 fn clone_confirmed(record: &RunState) -> bool {
     // Neither an observed absence nor an uncertain delete permits a
     // subsequent cleanup to claim a VM that reused the same name.
-    if record.tart_delete_pending == Some(true) {
-        return false;
-    }
-    if let Some(confirmed) = record.tart_clone_confirmed {
-        return confirmed;
-    }
-    // Shell rollback could leave "cleanup_failed" and an owner even when
-    // clone lost a race to somebody else's VM.
-    if record
-        .blocked_reason
-        .as_deref()
-        .is_some_and(|reason| reason.starts_with("Tart could not clone "))
-    {
-        return false;
-    }
-    crate::run::legacy_clone_confirmation(record)
+    record.tart_clone_confirmed == Some(true) && record.tart_delete_pending != Some(true)
 }
 
-pub fn down(run: &Run, keep: bool, id: &Identity) -> Result<()> {
+pub fn down(run: &Run, keep: bool) -> Result<()> {
+    let id = &run.identity;
+    run.state()?;
     let binary = doctor::binary(&run.config)?;
     let initial = inventory(&run.config, &binary)?.power(&id.vm);
     if !clone_confirmed(&run.state()?) {
@@ -234,11 +251,6 @@ pub fn down(run: &Run, keep: bool, id: &Identity) -> Result<()> {
     if initial == Power::Absent {
         run.edit(|s| s.tart_delete_pending = Some(true))?;
     } else {
-        let _ = logged(
-            run,
-            Command::new(launchctl).args(["disable", &domain_label(&id.label)]),
-            &log_file,
-        );
         let grace = if keep { "30" } else { "5" };
         let _ = logged(
             run,
@@ -272,7 +284,7 @@ pub fn down(run: &Run, keep: bool, id: &Identity) -> Result<()> {
         Power::Stopped => (),
     }
     crate::lock::require_owner(run)?;
-    if run.cleanup_identity()? != *id || !clone_confirmed(&run.state()?) {
+    if !clone_confirmed(&run.state()?) {
         return Err(Error::blocked("Tart ownership changed during teardown"));
     }
     run.edit(|s| s.tart_delete_pending = Some(true))?;
@@ -367,6 +379,7 @@ fn macos_ready(run: &Run, output: Output, peekaboo: String) -> Result<Guest> {
     }
 
     Ok(Guest {
+        ready_at: crate::now(),
         architecture: architecture.into(),
         guest_version: version.into(),
         guest_session: None,
@@ -396,33 +409,24 @@ mod tests {
     }
 
     #[test]
-    fn historical_cleanup_needs_positive_post_clone_evidence() {
-        let at = "2026-01-01T00:00:00Z";
+    fn deleted_or_uncertain_clone_cannot_reclaim_a_reused_name() {
         let mut state = RunState::for_test();
-        state.recovery_only = true;
-        state.status = crate::Status::CleanupFailed;
-        assert!(!clone_confirmed(&state));
-        for invalid in [Value::Null, json!(true), json!("invalid"), json!(1)] {
-            let mut raw = json!(&state);
-            raw["vm_start_at"] = invalid;
-            assert!(!serde_json::from_value::<RunState>(raw).is_ok_and(|s| clone_confirmed(&s)));
-        }
-        state.vm_start_at = Some(at.into());
+        state.tart_clone_confirmed = Some(true);
         assert!(clone_confirmed(&state));
-        state.blocked_reason = Some("Tart could not clone a-template".into());
+        state.tart_delete_pending = Some(true);
         assert!(!clone_confirmed(&state));
-        state.blocked_reason = None;
-        state.vm_start_at = None;
-        state.ready_at = Some(at.into());
-        assert!(clone_confirmed(&state));
+        state.begin(crate::now()).unwrap();
+        state.stop().unwrap();
+        state.finish(crate::Status::CleanupFailed).unwrap();
+        assert!(!clone_confirmed(&state));
     }
 
     #[test]
-    fn modern_start_timestamp_cannot_replace_clone_confirmation() {
+    fn start_timestamp_cannot_replace_clone_confirmation() {
         let at = "2026-01-01T00:00:00Z";
         let mut state = RunState::for_test();
-        state.vm_start_at = Some(at.into());
-        state.ready_at = Some(at.into());
+        state.begin(at.into()).unwrap();
+        state.ready(crate::lifecycle::Guest::for_test()).unwrap();
         assert!(!clone_confirmed(&state));
         state.start_requested_at = Some(at.into());
         assert!(!clone_confirmed(&state));

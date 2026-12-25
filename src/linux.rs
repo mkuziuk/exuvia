@@ -11,7 +11,7 @@ use crate::{
 const ID: &[&str] = &["/usr/bin/id", "-u", "admin"];
 
 pub fn ui_path() -> String {
-    env_or("MACLAB_LINUX_UI", "/usr/local/bin/maclab-linux-ui")
+    env_or("EXUVIA_LINUX_UI", "/usr/local/bin/exuvia-linux-ui")
 }
 
 fn checked_uid(value: Option<u64>) -> Result<u64> {
@@ -260,7 +260,7 @@ fn capture(run: &Run, env: &[String]) -> Result<()> {
             "-c",
             r#"/usr/bin/scrot --overwrite "$1" >/dev/null && /usr/bin/identify -format "$2" "$1""#,
             "sh",
-            "/tmp/maclab-readiness.png",
+            "/tmp/exuvia-readiness.png",
             "%wx%h %k %[fx:standard_deviation]",
         ],
     );
@@ -317,11 +317,11 @@ pub fn readiness(run: &Run, machine: &[u8]) -> Result<crate::lifecycle::Guest> {
     }
     if run.linux_x64 {
         let probe = Deadline::new(run.config.session_timeout()?)
-            .output(run, &["/usr/local/libexec/maclab/check-linux-x64"])?;
+            .output(run, &["/usr/local/libexec/exuvia/check-linux-x64"])?;
         atomic_write(&run.results()?.join("linux-x64-ready.txt"), &probe.stdout)?;
         atomic_write(&run.results()?.join("linux-x64.stderr.log"), &probe.stderr)?;
         let token = probe.stdout.strip_suffix(b"\n").unwrap_or(&probe.stdout);
-        if !probe.status.success() || token != b"maclab-rosetta-x86_64" {
+        if !probe.status.success() || token != b"exuvia-rosetta-x86_64" {
             return Err(Error::blocked(
                 "Linux x64 runtime did not execute the translated loader",
             ));
@@ -350,9 +350,10 @@ pub fn readiness(run: &Run, machine: &[u8]) -> Result<crate::lifecycle::Guest> {
         }));
     }
     Ok(crate::lifecycle::Guest {
+        ready_at: crate::now(),
         architecture: expected.into(),
         guest_version: os_version(&String::from_utf8_lossy(&output.stdout)),
-        guest_session: Some("x11"),
+        guest_session: Some("x11".into()),
         ui_driver_version: None,
         fusion: None,
     })
@@ -365,7 +366,7 @@ pub fn blocked_evidence(run: &Run, index: u64) -> Result<()> {
         ));
     }
     let env = desktop_env(run)?;
-    let remote = format!("/tmp/maclab-post-launch-blocked-{index}.png");
+    let remote = format!("/tmp/exuvia-post-launch-blocked-{index}.png");
     let screenshot = format!("evidence/post-launch-blocked-{index}.png");
     let windows = format!("evidence/post-launch-blocked-{index}-windows.json");
     let png = safe_relative(run.results()?, &screenshot)?;

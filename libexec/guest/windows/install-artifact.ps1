@@ -519,7 +519,7 @@ function Resolve-MsiExecutable(
 }
 
 function New-MsiInstallLogPath([string] $Id) {
-    $directory = Join-Path $env:ProgramData "maclab\runs\$Id\install"
+    $directory = Join-Path $env:ProgramData "exuvia\runs\$Id\install"
     [void] (New-Item -ItemType Directory -Path $directory -Force)
     return [System.IO.Path]::GetFullPath((Join-Path $directory 'msiexec.log'))
 }
@@ -553,7 +553,7 @@ if ($artifactItem.PSIsContainer -or (($artifactItem.Attributes -band [System.IO.
     Exit-Blocked 'artifact must be a regular non-reparse-point file'
 }
 $artifactPath = $artifactItem.FullName
-$staging = Join-Path $env:ProgramData "maclab\runs\$RunId\staging"
+$staging = Join-Path $env:ProgramData "exuvia\runs\$RunId\staging"
 if (-not $artifactPath.StartsWith($staging + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
     Exit-Blocked 'artifact is outside its run staging directory'
 }
@@ -582,7 +582,7 @@ switch ($extension) {
         if ($env:PROCESSOR_ARCHITECTURE -eq 'AMD64' -and $architecture -ne 'x64') {
             Exit-Blocked 'ARM64 artifacts cannot run in the native x64 guest'
         }
-        $appsDirectory = Join-Path $env:ProgramData "maclab\runs\$RunId\apps"
+        $appsDirectory = Join-Path $env:ProgramData "exuvia\runs\$RunId\apps"
         [void] (New-Item -ItemType Directory -Path $appsDirectory -Force)
         $installedPath = Join-Path $appsDirectory ($AppName + '.exe')
         Copy-Item -LiteralPath $artifactPath -Destination $installedPath -Force

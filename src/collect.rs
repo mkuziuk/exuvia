@@ -96,18 +96,11 @@ pub fn collect(run: &Run, app: &str, bundle_id: &str) -> Result<()> {
             .then(|| Directory::open(run, "crashes"))
             .transpose()?,
         sensitive,
-        parallel: matches!(state.hypervisor, Some(Backend::Tart | Backend::Fusion))
-            && state.execution_host.as_deref() == Some("local"),
+        parallel: matches!(run.backend, Backend::Tart | Backend::Fusion),
     };
     let description = match run.platform {
-        Platform::Macos => diagnostics.macos(app, bundle_id, transport::user(run, &state)?)?,
-        Platform::Linux => {
-            let since = state
-                .started_at
-                .as_deref()
-                .ok_or_else(|| Error::blocked("missing run start time"))?;
-            diagnostics.linux(since)?
-        }
+        Platform::Macos => diagnostics.macos(app, bundle_id, transport::user(&state)?)?,
+        Platform::Linux => diagnostics.linux(&state.context()?.started_at)?,
         Platform::Windows => diagnostics.windows()?,
     };
     check_interrupted()?;
@@ -310,7 +303,7 @@ impl Diagnostics<'_> {
                 "Collected lifecycle, process, network, guest-version, Bridge, and permission evidence; application logs and crash archives were omitted.",
             );
         }
-        let archive = "/tmp/maclab-diagnostic-reports.tar.gz";
+        let archive = "/tmp/exuvia-diagnostic-reports.tar.gz";
         if self
             .optional(&["/usr/bin/tar", "-czf", archive, "-C", &reports, "."])?
             .is_none()
@@ -368,7 +361,7 @@ impl Diagnostics<'_> {
     }
 
     fn linux(&self, since: &str) -> Result<&'static str> {
-        let unit = format!("maclab-app-{}", self.run.id);
+        let unit = format!("exuvia-app-{}", self.run.id);
         let journal = "/usr/bin/journalctl";
         let recent = |name, args: &[&str]| {
             self.probe(name, &[args, &["--since", since, "--no-pager"]].concat())

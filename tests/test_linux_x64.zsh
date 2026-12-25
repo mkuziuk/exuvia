@@ -1,14 +1,14 @@
 #!/bin/zsh
 # Local Linux translation and template isolation, entirely behind host mocks.
 set -euo pipefail
-unset MACLAB_TARGETS_FILE
-typeset -gr MACLAB_HOME=${0:A:h:h}
-temp=$(mktemp -d /tmp/maclab-linux-x64.XXXXXX)
+unset EXUVIA_TARGETS_FILE
+typeset -gr EXUVIA_HOME=${0:A:h:h}
+temp=$(mktemp -d /tmp/exuvia-linux-x64.XXXXXX)
 trap '/bin/rm -rf "$temp"' EXIT INT TERM
-source "$MACLAB_HOME/tests/platform_test_helpers.zsh"
+source "$EXUVIA_HOME/tests/platform_test_helpers.zsh"
 platform_test_setup
-export MACLAB_UI_TIMEOUT_SECONDS=5 MACLAB_SSH_TIMEOUT_SECONDS=5
-export MACLAB_RUNNER_SSH_BIN=/usr/bin/false
+export EXUVIA_UI_TIMEOUT_SECONDS=5 EXUVIA_SSH_TIMEOUT_SECONDS=5
+export EXUVIA_RUNNER_SSH_BIN=/usr/bin/false
 
 # Exercise the guest installer with only its system desktop directory
 # relocated. Stubs intercept package queries and every privileged operation.
@@ -17,10 +17,10 @@ mkdir -p "$MOCK_DEB_ROOT/applications"
 touch "$MOCK_DEB_ROOT/artifact.deb"
 printf '%s\n' '[Desktop Entry]' 'Name=Fixture' 'Exec=fixture' > "$MOCK_DEB_ROOT/applications/fixture.desktop"
 sed "s|/usr/share/applications/|$MOCK_DEB_ROOT/applications/|g" \
-  "$MACLAB_HOME/libexec/guest/linux/install-artifact.sh" > "$MOCK_DEB_ROOT/install.sh"
+  "$EXUVIA_HOME/libexec/guest/linux/install-artifact.sh" > "$MOCK_DEB_ROOT/install.sh"
 guest_install() {
   : > "$MOCK_DEB_ROOT/invocations"
-  BASH_ENV="$MACLAB_HOME/tests/mocks/linux-deb-env.bash" bash "$MOCK_DEB_ROOT/install.sh" "$MOCK_DEB_ROOT/artifact.deb" Fixture "$@"
+  BASH_ENV="$EXUVIA_HOME/tests/mocks/linux-deb-env.bash" bash "$MOCK_DEB_ROOT/install.sh" "$MOCK_DEB_ROOT/artifact.deb" Fixture "$@"
 }
 for arch in arm64 all; do
   MOCK_DEB_ARCH=$arch guest_install >/dev/null
@@ -61,12 +61,12 @@ PY
 # controller's preflight. sudo is the same logging stub as for the DEBs.
 guest_image() {
   : > "$MOCK_DEB_ROOT/invocations"
-  BASH_ENV="$MACLAB_HOME/tests/mocks/linux-deb-env.bash" bash "$MOCK_DEB_ROOT/install.sh" "$temp/$1.AppImage" Fixture "${@:2}"
+  BASH_ENV="$EXUVIA_HOME/tests/mocks/linux-deb-env.bash" bash "$MOCK_DEB_ROOT/install.sh" "$temp/$1.AppImage" Fixture "${@:2}"
 }
 guest_image x64 --linux-x64 > "$temp/translated-image"
 assert_file_contains "$temp/translated-image" 'ARCHITECTURE=x86_64'
-assert_file_contains "$temp/translated-image" 'INSTALLED_APP=exec:/opt/maclab/apps/Fixture.AppImage'
-assert_file_contains "$MOCK_DEB_ROOT/invocations" "/usr/bin/install -m 0755 $temp/x64.AppImage /opt/maclab/apps/Fixture.AppImage"
+assert_file_contains "$temp/translated-image" 'INSTALLED_APP=exec:/opt/exuvia/apps/Fixture.AppImage'
+assert_file_contains "$MOCK_DEB_ROOT/invocations" "/usr/bin/install -m 0755 $temp/x64.AppImage /opt/exuvia/apps/Fixture.AppImage"
 expect_exit 65 guest_image x64
 [[ ! -s "$MOCK_DEB_ROOT/invocations" ]]
 for rejected in arm64 elf; do
@@ -80,7 +80,7 @@ for platform in macos windows; do
   expect_exit 64 exuvia template verify --platform "$platform" --linux-x64
 done
 print -r -- '{"linux":{"host":"mock.invalid","architecture":"x86_64","hypervisor":"kvm"}}' > "$temp/other.json"
-MACLAB_TARGETS_FILE="$temp/other.json" expect_exit 2 new_translated invalid
+EXUVIA_TARGETS_FILE="$temp/other.json" expect_exit 2 new_translated invalid
 [[ ! -e "$(state_path invalid)" ]]
 expect_exit 2 exuvia doctor --linux-x64
 expect_exit 64 exuvia doctor --linux-x64 --all
@@ -89,19 +89,19 @@ expect_exit 64 exuvia template prepare --platform windows --fresh-staging
 
 # Preserve only a stopped interrupted staging guest under its own reservation.
 (
-  typeset -g MACLAB_SELECTED_LINUX_X64=true MACLAB_JQ_BIN=/usr/bin/jq
-  tart_bin() { print -r -- "$MACLAB_TART_BIN"; }
-  source "$MACLAB_HOME/libexec/template/linux/bootstrap-template.zsh"
+  typeset -g EXUVIA_SELECTED_LINUX_X64=true EXUVIA_JQ_BIN=/usr/bin/jq
+  tart_bin() { print -r -- "$EXUVIA_TART_BIN"; }
+  source "$EXUVIA_HOME/libexec/template/linux/bootstrap-template.zsh"
   stage=$LINUX_TEMPLATE_STAGING_NAME
   print -r -- "$stage" >> "$mock_root/vms"
   linux_template_claim_lock
-  if linux_template_preserve_staging "$MACLAB_TART_BIN"; then exit 1; fi
+  if linux_template_preserve_staging "$EXUVIA_TART_BIN"; then exit 1; fi
   linux_template_release_command
   linux_template_claim_lock
-  if MOCK_TART_RUNNING_VM="$stage" linux_template_preserve_staging "$MACLAB_TART_BIN"; then exit 1; fi
-  if MOCK_TART_RENAME_FAIL=1 linux_template_preserve_staging "$MACLAB_TART_BIN"; then exit 1; fi
+  if MOCK_TART_RUNNING_VM="$stage" linux_template_preserve_staging "$EXUVIA_TART_BIN"; then exit 1; fi
+  if MOCK_TART_RENAME_FAIL=1 linux_template_preserve_staging "$EXUVIA_TART_BIN"; then exit 1; fi
   grep -Fxq "$stage" "$mock_root/vms"
-  retained=$(linux_template_preserve_staging "$MACLAB_TART_BIN")
+  retained=$(linux_template_preserve_staging "$EXUVIA_TART_BIN")
   [[ "$retained" == "RETAINED_STAGING=$stage-interrupted-"* ]]
   grep -Fxq "${retained#*=}" "$mock_root/vms"
   if grep -Fxq "$stage" "$mock_root/vms"; then exit 1; fi
@@ -114,7 +114,7 @@ expect_exit 64 exuvia template prepare --platform windows --fresh-staging
 native="$state/template-manifest-linux.json"
 manifest="$state/template-manifest-linux-x64.json"
 cp "$native" "$temp/native.json"
-print -r -- "$MACLAB_LINUX_X64_TEMPLATE_STAGING_NAME" >> "$mock_root/vms"
+print -r -- "$EXUVIA_LINUX_X64_TEMPLATE_STAGING_NAME" >> "$mock_root/vms"
 verify=(exuvia template verify --platform linux --linux-x64)
 MOCK_LINUX_UPDATED_AT=invalid expect_exit 2 "${verify[@]}"
 [[ ! -e "$manifest" ]]
@@ -134,17 +134,17 @@ MOCK_X64_WRONG_TEXT=1 expect_exit 2 "${verify[@]}"
 "${verify[@]}" >/dev/null
 [[ ! -e "$state/active/linux" && ! -e "$state/template-linux/command-lock" ]]
 cmp "$native" "$temp/native.json"
-jq -e --arg name "$MACLAB_LINUX_X64_TEMPLATE_NAME" '
+jq -e --arg name "$EXUVIA_LINUX_X64_TEMPLATE_NAME" '
   .template == $name and .architecture == "aarch64" and .translation == "rosetta" and
   .updated_at == "2026-01-01T00:00:00Z" and
   .x64_proof == "passed" and .ui_proof == "passed" and (.fixture_sha256 | length == 64)' "$manifest" >/dev/null
 exuvia doctor --linux-x64 > "$temp/doctor"
-assert_file_contains "$temp/doctor" "TEMPLATE=$MACLAB_LINUX_X64_TEMPLATE_NAME"
-assert_file_contains "$mock_root/launchctl-commands" "--rosetta=maclab-rosetta $MACLAB_LINUX_X64_TEMPLATE_STAGING_NAME"
+assert_file_contains "$temp/doctor" "TEMPLATE=$EXUVIA_LINUX_X64_TEMPLATE_NAME"
+assert_file_contains "$mock_root/launchctl-commands" "--rosetta=exuvia-rosetta $EXUVIA_LINUX_X64_TEMPLATE_STAGING_NAME"
 
 new_translated x64-deb
 file=$(state_path x64-deb)
-jq -e --arg name "$MACLAB_LINUX_X64_TEMPLATE_NAME" '
+jq -e --arg name "$EXUVIA_LINUX_X64_TEMPLATE_NAME" '
   .linux_x64 and .platform == "linux" and .execution_host == "local" and
   .hypervisor == "tart" and .expected_architecture == "aarch64" and .template_name == $name' "$file" >/dev/null
 expect_exit 64 exuvia doctor --run-id x64-deb --linux-x64
@@ -160,14 +160,15 @@ done
 new_run_for linux native >/dev/null
 expect_exit 2 exuvia start --run-id native --artifact "$temp/x64.AppImage"
 expect_exit 2 exuvia start --run-id native --artifact "$temp/amd64.deb"
-export MACLAB_TARGETS_FILE="$temp/other.json"
+export EXUVIA_TARGETS_FILE="$temp/other.json"
 exuvia start --run-id x64-deb --artifact "$temp/amd64.deb" >/dev/null
-assert_file_contains "$mock_root/tart-commands" "clone $MACLAB_LINUX_X64_TEMPLATE_NAME maclab2-run-linux-x64-deb"
-assert_file_contains "$mock_root/launchctl-commands" "--no-clipboard --rosetta=maclab-rosetta maclab2-run-linux-x64-deb"
+assert_file_contains "$mock_root/tart-commands" "clone $EXUVIA_LINUX_X64_TEMPLATE_NAME exuvia-run-linux-x64-deb"
+assert_file_contains "$mock_root/launchctl-commands" "--no-clipboard --rosetta=exuvia-rosetta exuvia-run-linux-x64-deb"
 assert_file_contains "$mock_root/ssh-commands" '--linux-x64'
-jq -e '.app_launched and .architecture == "aarch64" and .artifact_architecture == "amd64" and .x64_emulated_smoke' "$file" >/dev/null
+jq -e '.session.guest.architecture == "aarch64" and .application.status == "launched"
+  and (.application.installation | .architecture == "amd64" and .x64_emulated)' "$file" >/dev/null
 hash=$(/usr/bin/shasum -a 256 "$temp/amd64.deb" | awk '{print $1}')
-jq -e --arg hash "$hash" '.artifact_transferred_sha256 == $hash' "$file" >/dev/null
+jq -e --arg hash "$hash" '.application.installation.transferred_sha256 == $hash' "$file" >/dev/null
 jq -e --arg hash "$hash" '.verified == "guest-sha256-readback" and .sha256 == $hash' \
   "$(result_for x64-deb)/install/transfer-proof.json" >/dev/null
 expect_exit 2 exuvia up --run-id native
@@ -180,19 +181,20 @@ assert_file_contains "$report" 'Artifact architecture: `amd64`'
 assert_file_contains "$report" 'x64-emulated smoke: `true`'
 jq -e '.outcome == "PASS" and .status == "deleted"' "$file" >/dev/null
 exuvia down --run-id native >/dev/null
-unset MACLAB_TARGETS_FILE
+unset EXUVIA_TARGETS_FILE
 
 new_translated x64-image
 exuvia start --run-id x64-image --artifact "$temp/x64.AppImage" >/dev/null
-jq -e '.artifact_architecture == "x86_64" and .x64_emulated_smoke and .app_launched
-  and .installed_app == "exec:/opt/maclab/apps/artifact.AppImage"' "$(state_path x64-image)" >/dev/null
+jq -e '.application | .status == "launched" and .launch.token == .installation.token
+  and (.installation | .architecture == "x86_64" and .x64_emulated
+    and .token == "exec:/opt/exuvia/apps/artifact.AppImage")' "$(state_path x64-image)" >/dev/null
 exuvia down --run-id x64-image >/dev/null
 
 new_translated unavailable
 : > "$mock_root/ssh-commands"
 MOCK_X64_RUNTIME_RESULT=unproved expect_exit 2 exuvia up --run-id unavailable
 expect_exit 1 /usr/bin/grep -q 'list-sessions' "$mock_root/ssh-commands"
-jq -e '.status == "deleted" and (.ready_at == null)' "$(state_path unavailable)" >/dev/null
+jq -e '.status == "deleted" and .session.finished_at and .session.guest == null' "$(state_path unavailable)" >/dev/null
 [[ ! -e "$state/active/linux" ]]
 new_translated invalid-guest
 : > "$mock_root/ssh-commands"
@@ -207,8 +209,8 @@ expect_exit 2 exuvia install --run-id invalid-guest --artifact "$temp/all.deb"
 MOCK_LINUX_INSTALL_ARCH=arm64 expect_exit 2 exuvia install --run-id invalid-guest --artifact "$temp/amd64.deb"
 file=$(state_path invalid-guest)
 install_dir="$(result_for invalid-guest)/install"
-jq -e '.installed_at == null and .x64_emulated_smoke == null and
-  .artifact_sha256 == null and .artifact_transferred_sha256 == null' "$file" >/dev/null
+jq -e '.application | .status == "installing" and .installer_exited
+  and .previous == null and .installation == null' "$file" >/dev/null
 [[ ! -e "$install_dir/artifact.sha256" && ! -e "$install_dir/transfer-proof.json" ]]
 
 # A failed replacement must not attribute an AppImage's bytes to the last
@@ -221,15 +223,20 @@ remote=$(jq -er .guest_path "$install_dir/transfer-proof.json")
 [[ $(grep -Fc -- "sha256sum $remote" "$mock_root/ssh-commands") == 1 ]]
 [[ $(grep -Fc -- "install-artifact.sh $remote " "$mock_root/ssh-commands") == 1 ]]
 jq -e --arg hash "$hash" --arg artifact "${temp:A}/amd64.deb" '
-  .artifact == $artifact and .artifact_sha256 == $hash and .artifact_transferred_sha256 == $hash and
-  .artifact_architecture == "amd64" and .installed_app == "desktop:com.maclab.fixture"' "$file" >/dev/null
-fields='{artifact, artifact_sha256, artifact_transferred_sha256, artifact_architecture,
-  installed_app, install_start_at, installed_at, x64_emulated_smoke}'
-installed=$(jq -Sc "$fields" "$file")
+  .application.status == "installed" and (.application.installation |
+    .artifact == $artifact and .sha256 == $hash and .transferred_sha256 == $hash and
+    .architecture == "amd64" and .token == "desktop:com.exuvia.fixture" and .x64_emulated)' "$file" >/dev/null
+installed=$(jq -Sc .application.installation "$file")
 cp "$install_dir"/{artifact.sha256,transfer-proof.json} "$temp/"
-for fault in MACLAB_SCP_BIN=/usr/bin/false MOCK_X64_BAD_TRANSFER=1 MOCK_LINUX_INSTALL_ARCH=arm64; do
-  expect_exit 2 env "$fault" "$MACLAB_HOME/bin/exuvia" install --run-id invalid-guest --artifact "$temp/x64.AppImage"
-  [[ $(jq -Sc "$fields" "$file") == "$installed" ]]
+for fault in EXUVIA_SCP_BIN=/usr/bin/false MOCK_X64_BAD_TRANSFER=1 MOCK_LINUX_INSTALL_ARCH=arm64; do
+  expect_exit 2 env "$fault" "$EXUVIA_HOME/bin/exuvia" install --run-id invalid-guest --artifact "$temp/x64.AppImage"
+  if [[ $fault == MOCK_LINUX_INSTALL_ARCH=* ]]; then
+    jq -e --argjson installed "$installed" '.application | .status == "installing" and .installer_exited
+      and .previous == $installed and .installation == null' "$file" >/dev/null
+  else
+    jq -e --argjson installed "$installed" '.application | .status == "installed"
+      and .installation == $installed' "$file" >/dev/null
+  fi
   cmp "$temp/artifact.sha256" "$install_dir/artifact.sha256"
   cmp "$temp/transfer-proof.json" "$install_dir/transfer-proof.json"
 done

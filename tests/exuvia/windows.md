@@ -1,24 +1,23 @@
-# Windows GUI acceptance — maclab fixture
+# Exuvia fixture on Windows ARM64
 
-Platform: **windows**. This protocol is Windows-only; do not run it elsewhere.
+Use one fresh Windows 11 ARM64 guest on local Fusion. Follow the [runbook](../../docs/runner.md) and keep Fusion open through cleanup.
 
 ## Objective
 
-Prove the Windows adapter can install a portable ARM64 executable, launch it,
-read its UI, drive it, and observe the resulting state change — the full
-checkpoint loop an application test depends on.
+Install and launch the portable ARM64 executable, enter text and verify
+the status after invoking the button.
 
 ## Artifact
 
-Already built. **Do not rebuild it.**
+Use the existing artifact. Check its SHA-256 and PE machine before boot.
+Report `BLOCKED` if it is missing or differs. Do not rebuild it.
 
-- Path: `dist/windows/MaclabFixture.exe`
+- Path: `dist/windows/ExuviaFixture.exe`
 - Self-contained single-file ARM64 portable GUI executable
-- SHA-256: `39932aa9109b139d66232c145f6b925b5c4ed7f9278196da36d6fa41063b8657`
+- SHA-256: `0cf2df3d29a706df5fade6a7407645e06327179f0444f9933ee06915f7061bce`
 
-Install it as a portable PE with `--app-name MaclabFixture`. There is no MSI for
-this fixture and one must not be created: no deterministic MSI toolchain is
-pinned, so it is deliberately skipped rather than inferred.
+Install it as a portable PE with `--app-name ExuviaFixture`. Do not create an
+MSI or run an installer.
 
 This is an owned, disposable fixture. It has no network behaviour, no
 credentials, no persistence, and no external side effects. Nothing here
@@ -26,8 +25,7 @@ authorizes any action outside its own window.
 
 ## Driver notes
 
-- Exactly one HWND. The window title is exactly `Maclab Fixture`; duplicate
-  titles are ambiguous and must fail rather than be resolved by picking one.
+- Require exactly one HWND titled `Exuvia Fixture`. Stop on ambiguity.
 - Prefer the `AutomationId` selectors below over coordinates, and re-inspect
   before each action because runtime IDs go stale.
 - Screenshot paths must be Windows paths under the existing `C:\Windows\Temp\`.
@@ -35,34 +33,31 @@ authorizes any action outside its own window.
 
 | AutomationId | Initial value | Purpose |
 | --- | --- | --- |
-| `fixture-status` | `maclab fixture ready` | Visible state assertion |
+| `fixture-status` | `exuvia fixture ready` | Visible state assertion |
 | `fixture-input` | `Fixture input` | Editable text field |
 | `fixture-change-state` | `Change state` | State-change button |
 
 ## Steps
 
 Capture a screenshot and accessibility snapshot at each checkpoint, inspect the
-pulled PNG, and add a timeline entry for each. Use `observe --run-id <id> --name ready --window-title 'Maclab Fixture'` and `timeline add --name ready`. Repeat with fresh names after input and after invoking the button. Use the exact HWND and positional WinApp arguments in `docs/runner.md`.
+pulled PNG, and add a timeline entry for each. Use `observe --run-id <id> --name ready --window-title 'Exuvia Fixture'` and `timeline add --name ready`. Repeat with fresh names after input and after invoking the button. Use the exact HWND and positional WinApp arguments in `docs/runner.md`.
 
-1. Create a local Windows run. Use `start` with `--app-name MaclabFixture` to install and launch. Verify `local`, `fusion` and ARM64, then observe the
-   `Maclab Fixture` window.
-   **Expected:** one window titled exactly `Maclab Fixture`.
+1. Create a local Windows run. Use `start` with `--app-name ExuviaFixture` to
+   install and launch. Verify `local`, `fusion`, guest and artifact architecture
+   `arm64` and `application.installation.x64_emulated = false`. Observe the `Exuvia Fixture` window.
 
-2. Read `fixture-status`.
-   **Expected:** it reads exactly `maclab fixture ready`.
+2. Verify `fixture-status` reads exactly `exuvia fixture ready`.
 
-3. Set `fixture-input` to exactly `accepted`.
-   **Expected:** `fixture-input` reads exactly `accepted`.
+3. Use `set-value` to enter `accepted` in `fixture-input`. Verify it reads
+   exactly `accepted`.
 
-4. Invoke `fixture-change-state`.
-   **Expected:** the invoke reports success.
+4. Invoke `fixture-change-state` and require a successful invocation.
 
-5. Read `fixture-status` again.
-   **Expected:** it reads exactly `maclab fixture changed: accepted`.
+5. Verify `fixture-status` reads exactly `exuvia fixture changed: accepted`.
 
 ## Finishing state
 
-Leave the fixture window open; teardown closes the guest. Use `finish` with the request and details, then verify the guest is deleted and the platform lock released.
+Leave the fixture window open for guest shutdown. Use `finish` with the request and details, then verify the guest is deleted and the platform lock released. Clean up the owned guest even on failure.
 
 ## Budget
 
@@ -71,9 +66,6 @@ that is not a failure — do not retry steps that are merely taking time.
 
 ## Fidelity
 
-The guest is Windows 11 **ARM**. This artifact is a native arm64 PE, so this run
-is not exercising x64 emulation — but the harness is not a native x64 release
-gate either way, and any report must say so. Windows can emulate x64 user-mode
-applications but not x64 kernel drivers; drivers, shell extensions,
-architecture-specific native libraries, GPU behaviour and performance all
-require native target coverage.
+Report this as native ARM64 coverage. Emulated applications and native x64
+hardware require separate runs. Drivers, shell extensions, native libraries,
+GPU behaviour and performance require coverage on the target hardware.

@@ -23,7 +23,7 @@ fi
 focus_field() {
   # The host checked the original bounds. Recheck the live role and focus
   # instead of trusting an old position or a reused accessibility path.
-  /usr/local/bin/maclab-linux-ui click \
+  /usr/local/bin/exuvia-linux-ui click \
     --element-id "$element_id" "${target[@]}" --require-password --json </dev/null >/dev/null 2>&1
 }
 

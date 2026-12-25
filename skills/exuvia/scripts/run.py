@@ -19,7 +19,7 @@ RECORDING = 'evidence/recording.mp4'
 
 def default_harness():
     # Resolve a linked skill before walking up from <checkout>/skills/exuvia.
-    # Older installs copied the folder and used the conventional checkout.
+    # A standalone skill uses the user's conventional checkout.
     skill = Path(__file__).resolve().parent.parent
     if skill == (Path.home() / '.agents/skills').resolve() / 'exuvia':
         return Path.home() / 'Projects/exuvia'
@@ -77,7 +77,7 @@ def lstat_or_none(path):
 
 def state_directory(harness):
     """Mirror libexec/state-dir.zsh without executing anything during a preview."""
-    override = os.environ.get('MACLAB_STATE_DIR')
+    override = os.environ.get('EXUVIA_STATE_DIR')
     if override:
         return harness / Path(override).expanduser()
     location = harness / 'config/state-dir.local'
@@ -94,6 +94,36 @@ def state_directory(harness):
     return root
 
 
+def receipt(record, key):
+    """Only named JSON objects can supply fields for a receipt."""
+    value = record.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+def has_text(record, *keys):
+    return all(isinstance(record.get(k), str) and record[k].strip() for k in keys)
+
+
+def secret_bearing(state):
+    credentials = receipt(state, 'credentials')
+    if credentials == {'status': 'unused'}:
+        return False
+    if credentials == {'status': 'omitted'} and state.get('video') == {'status': 'omitted'}:
+        return True
+    status, uses = credentials.get('status'), credentials.get('uses')
+    if status not in ('pending', 'cleared') or not isinstance(uses, list) or not uses:
+        raise ValueError('Unconfirmed credential or video policy')
+    for use in uses:
+        if (not isinstance(use, dict) or not has_text(use, 'alias', 'used_at', 'field')
+                or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', use['alias'])
+                or not re.fullmatch('[a-f0-9]{64}', use['field'])
+                or ('cleared_at' in use and not has_text(use, 'cleared_at'))):
+            raise ValueError('Invalid credential receipt')
+    if all('cleared_at' in use for use in uses) != (status == 'cleared'):
+        raise ValueError('Credential history does not match the recorded status')
+    return True
+
+
 def verify_video(state):
     """Validate opt-in video evidence without following a supplied path."""
     video = state.get('video')
@@ -106,7 +136,7 @@ def verify_video(state):
     if not path.is_absolute() or '..' in path.parts or any(p.is_symlink() for p in reversed(path.parents)):
         raise ValueError('Unsafe video evidence directory')
     info = lstat_or_none(path)
-    if state.get('secret_bearing') is True:
+    if secret_bearing(state):
         work = result / '.video'
         if (video != {'status': 'omitted'} or info is not None or work.is_symlink() or not work.is_dir()
                 or not all((work / name).is_file() and not (work / name).is_symlink()
@@ -115,50 +145,103 @@ def verify_video(state):
                        for name in ('partial.mp4', 'frame.png', 'complete', 'failure.json'))):
             raise ValueError('Secret-bearing run must omit and remove the video')
         return
-    if (state.get('secret_bearing') is not False or video.get('status') != 'saved'
+    if (video.get('status') != 'saved'
             or video.get('path') != RECORDING or info is None or not stat.S_ISREG(info.st_mode)
             or info.st_size == 0 or type(video.get('bytes')) is not int or video['bytes'] != info.st_size
             or video.get('sha256') != file_sha256(path)):
         raise ValueError('Missing or inconsistent video recording for this run')
 
 
-def verify_pass(request, result):
-    """Only publish a pass backed by the launched run and its cleanup proof."""
+def verify_installation(state, artifact):
+    """Previous or in-flight installations cannot prove the tested build."""
+    application = receipt(state, 'application')
+    installed = receipt(application, 'installation')
+    if (installed.get('artifact') != artifact or not has_text(installed, 'token', 'started_at', 'installed_at')
+            or not isinstance(installed.get('architecture'), str)
+            or not isinstance(installed.get('sha256'), str) or not re.fullmatch('[a-f0-9]{64}', installed['sha256'])):
+        raise ValueError('Missing installation receipt for the supplied artifact')
+    setup = receipt(application, 'setup')
+    manual = setup == {'status': 'manual'}
+    if application.get('status') == 'installed' and manual and 'launch' not in application:
+        return installed
+    launch = receipt(application, 'launch')
+    confirmed = setup.get('status') == 'confirmed' and has_text(setup, 'requested_at', 'completed_at')
+    if (application.get('status') != 'launched' or not (manual or confirmed)
+            or not has_text(launch, 'app', 'launched_at') or launch.get('token') != installed['token']):
+        raise ValueError('Application setup or launch was not confirmed')
+    return installed
+
+
+def verify_record(request, result, state):
+    """Verify the pinned run without consulting any later target configuration."""
     for key in ('run_id', 'platform'):
         if result.get(key) != request[key]:
             raise ValueError(f'Pass belongs to a different {key}')
-    path = Path(request['state_dir']) / 'runs' / request['run_id'] / 'state.json'
-    state, _ = read_record(path)
-    if any(state.get(k) != request[k] for k in ('run_id', 'platform')):
+    if not state or any(state.get(k) != request[k] for k in ('run_id', 'platform', 'repo')):
         raise ValueError('Run record does not match the launch')
-    if (type(state.get('state_schema')) is not int or state['state_schema'] != 1
-            or state.get('recovery_only') is not False):
+    if (type(state.get('state_schema')) is not int or state['state_schema'] != 2
+            or 'identity_schema' in state or 'recovery_only' in state):
         raise ValueError('Only a current functional run can produce a new pass')
-    if state.get('status') != 'deleted' or state.get('outcome') != result['status']:
+    session = receipt(state, 'session')
+    guest = receipt(session, 'guest')
+    if (state.get('status') != 'deleted' or state.get('outcome') != result['status']
+            or not has_text(session, 'vm_start_at', 'finished_at') or not has_text(guest, 'ready_at', 'guest_version')):
         raise ValueError('The recorded outcome and verified deletion do not support this pass')
-    if request.get('record_video'):
-        verify_video(state)
-    if request['platform'] == 'linux':
-        # Older native runs have no translation fields. An executor may never
-        # substitute one Linux mode for the other, even with matching run IDs.
-        x64 = request.get('linux_x64', False)
-        if state.get('linux_x64', False) is not x64 or state.get('x64_emulated_smoke', False) is not x64:
+    secret = secret_bearing(state)
+    if request['record_video']:
+        if receipt(state, 'video').get('status') != ('omitted' if secret else 'saved'):
+            raise ValueError('Missing or inconsistent video receipt')
+    elif 'video' in state:
+        raise ValueError('Unexpected video receipt')
+    installed = verify_installation(state, request['artifact'])
+    platform, run_id = request['platform'], request['run_id']
+    label = '' if platform == 'windows' else f'com.exuvia.run.{platform}.{run_id}'
+    if state.get('vm_name') != f'exuvia-run-{platform}-{run_id}' or state.get('launch_label') != label:
+        raise ValueError('VM identity does not match the launch')
+    host = state.get('execution_host')
+    backend = state.get('hypervisor')
+    if host == 'local':
+        target = 'fusion' if platform == 'windows' else 'tart'
+        arch = 'aarch64' if platform == 'linux' else 'arm64'
+    elif (platform in ('linux', 'windows') and isinstance(host, str)
+          and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', host)):
+        target, arch = 'kvm', 'x86_64'
+    else:
+        raise ValueError('Invalid recorded execution host')
+    if backend != target or state.get('expected_architecture') != arch or guest.get('architecture') != arch:
+        raise ValueError(f'{platform.title()} guest does not match the recorded target')
+    if platform == 'linux':
+        x64 = request['linux_x64']
+        if type(x64) is not bool or state.get('linux_x64') is not x64:
             raise ValueError('Recorded Linux emulation mode does not match the launch')
         if x64:
-            if (state.get('execution_host') != 'local' or state.get('hypervisor') != 'tart'
-                    or state.get('architecture') != 'aarch64'):
-                raise ValueError('Linux x64 emulation requires a local ARM64 Tart guest')
+            if backend != 'tart' or installed.get('x64_emulated') is not True:
+                raise ValueError('Linux x64 emulation requires a verified local ARM64 Tart guest')
             expected = {'.deb': 'amd64', '.appimage': 'x86_64'}[Path(request['artifact']).suffix.lower()]
-            if state.get('artifact_architecture') != expected:
+            if installed['architecture'] != expected:
                 raise ValueError('Linux x64 artifact architecture does not match the requested format')
-    if request['platform'] == 'windows' or request.get('linux_x64') or state.get('hypervisor') == 'kvm':
+        elif 'x64_emulated' in installed:
+            raise ValueError('Native Linux must not record an emulation receipt')
+    elif 'linux_x64' in state:
+        raise ValueError('Unexpected Linux translation flag')
+    return installed
+
+
+def verify_pass(request, result):
+    """Only publish a pass backed by the launched run and its cleanup proof."""
+    path = Path(request['state_dir']) / 'runs' / request['run_id'] / 'state.json'
+    state, _ = read_record(path)
+    installed = verify_record(request, result, state)
+    if request['record_video']:
+        verify_video(state)
+    if request['platform'] == 'windows' or request['linux_x64'] or state['hypervisor'] == 'kvm':
         platform = 'Windows' if request['platform'] == 'windows' else 'Linux'
         artifact = result.get('artifact')
-        arch = state.get('artifact_architecture')
+        arch = installed['architecture']
         if not arch or not isinstance(artifact, dict) or artifact.get('architecture') != arch:
             raise ValueError(f'{platform} result does not match the installed artifact architecture')
         digest = file_sha256(request['artifact'])
-        if (state.get('artifact_transferred_sha256') != digest or state.get('artifact_sha256') != digest
+        if (installed.get('transferred_sha256') != digest or installed['sha256'] != digest
                 or artifact.get('sha256') != digest):
             raise ValueError(f'{platform} transfer or reported checksum differs from the supplied artifact')
     directory = Path(state['result_dir'])
@@ -183,11 +266,11 @@ def worker(directory):
         with (directory / 'prompt.txt').open('rb') as prompt, \
                 (directory / 'codex.jsonl').open('wb') as events, \
                 (directory / 'codex.err').open('wb') as errors:
-            # bin/exuvia honors MACLAB_HOME. Keep it aligned with the selected
+            # bin/exuvia honors EXUVIA_HOME. Keep it aligned with the selected
             # runbook and schema even when the caller uses another checkout.
             child = subprocess.Popen(request['argv'], cwd=request['repo'], stdin=prompt,
-                                     env={**os.environ, 'MACLAB_HOME': request['harness'],
-                                          'MACLAB_STATE_DIR': request['state_dir']},
+                                     env={**os.environ, 'EXUVIA_HOME': request['harness'],
+                                          'EXUVIA_STATE_DIR': request['state_dir']},
                                      stdout=events, stderr=errors)
             record['codex_pid'] = child.pid
             write_json(directory / 'process.json', record)
@@ -312,7 +395,7 @@ def main():
         target += ' --linux-x64'
         target_checks = [
             'Require an amd64 DEB or x86_64 AppImage under Rosetta on local ARM64 Ubuntu (Tart, X11).',
-            'Confirm x64_emulated_smoke is true. Report the actual guest architecture. '
+            'Confirm application.installation.x64_emulated is true. Report session.guest.architecture. '
             'If translation is unavailable, report BLOCKED. '
             'Never switch modes.',
         ]
@@ -324,8 +407,9 @@ def main():
         )
     if args.platform in ('linux', 'windows'):
         target_checks.append(
-            'Copy the installed artifact_architecture into artifact.architecture and the verified '
-            'artifact_transferred_sha256 (or artifact_sha256 for native Tart) into artifact.sha256.'
+            'Copy application.installation.architecture into artifact.architecture and the verified '
+            'application.installation.transferred_sha256 (or application.installation.sha256 for native Tart) '
+            'into artifact.sha256.'
         )
     if args.record_video:
         target += ' --record-video'
@@ -371,7 +455,7 @@ def main():
         print(json.dumps({**request, 'prompt': prompt, 'generated_protocol': generated}, indent=2))
         return 0
     controller = harness / 'target/release/exuvia'
-    if (harness / 'Cargo.toml').is_file() and not (controller.is_file() and os.access(controller, os.X_OK)):
+    if not controller.is_file() or not os.access(controller, os.X_OK):
         parser.error(f'Build the controller in {harness} with cargo build --locked --release --target-dir target')
     os.umask(0o077)
     directory.mkdir(parents=True, exist_ok=False)

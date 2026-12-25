@@ -16,7 +16,7 @@ pub use normalize::normalize;
 pub use readiness::{prepare_console, readiness};
 pub(crate) use ui::{Window, ui};
 
-const GUEST_ROOT: &str = r"C:\ProgramData\maclab";
+const GUEST_ROOT: &str = r"C:\ProgramData\exuvia";
 const BRIDGE: &str = "bridge-client.ps1";
 const INSTALLER: &str = "install-artifact.ps1";
 const RUNNER: &str = "interactive-runner.ps1";
@@ -117,24 +117,24 @@ pub fn bridge(
     }
     let state = run.state()?;
     let client = helpers::resolve(&run.id, state.windows_runtime_helpers.as_deref(), BRIDGE)?;
-    let root = env_or("MACLAB_WINDOWS_GUEST_ROOT", GUEST_ROOT);
-    let winapp = env_or("MACLAB_WINDOWS_UI", &format!(r"{root}\winapp.exe"));
-    let expected_user = transport::user(run, &state)?;
+    let root = env_or("EXUVIA_WINDOWS_GUEST_ROOT", GUEST_ROOT);
+    let winapp = env_or("EXUVIA_WINDOWS_UI", &format!(r"{root}\winapp.exe"));
+    let expected_user = transport::user(&state)?;
     let request = STANDARD.encode(serde_json::to_vec(&json!({
         "version":1, "action":action, "arguments":args, "winappPath":winapp
     }))?);
-    let task_path = env_or("MACLAB_WINDOWS_BRIDGE_TASK_PATH", r"\Maclab\");
-    let task_name = env_or("MACLAB_WINDOWS_BRIDGE_TASK_NAME", "Interactive");
-    let pipe = env_or("MACLAB_WINDOWS_BRIDGE_PIPE", "maclab-interactive-v1");
+    let task_path = env_or("EXUVIA_WINDOWS_BRIDGE_TASK_PATH", r"\Exuvia\");
+    let task_name = env_or("EXUVIA_WINDOWS_BRIDGE_TASK_NAME", "Interactive");
+    let pipe = env_or("EXUVIA_WINDOWS_BRIDGE_PIPE", "exuvia-interactive-v1");
     let timeout = timeout.min(60);
     let millis = (timeout * 1000).to_string();
     let mut command = vec![&client, "-RequestBase64", &request, "-TimeoutMs", &millis];
     // The verified client reads winappPath from the request. Pass only
     // overrides for its other defaults to keep the SSH command short.
     for (flag, value, default) in [
-        ("-TaskPath", task_path.as_str(), r"\Maclab\"),
+        ("-TaskPath", task_path.as_str(), r"\Exuvia\"),
         ("-TaskName", task_name.as_str(), "Interactive"),
-        ("-PipeName", pipe.as_str(), "maclab-interactive-v1"),
+        ("-PipeName", pipe.as_str(), "exuvia-interactive-v1"),
         ("-ExpectedUser", expected_user, "admin"),
     ] {
         if value != default {
@@ -261,10 +261,10 @@ mod tests {
 
     #[test]
     fn only_a_proven_recording_console_accepts_ui_calls_and_never_credentials() {
+        use crate::state::Credentials;
         use crate::video::Video;
         let id = "0123456789abcdef0123456789abcdef";
         let mut state = crate::state::RunState::for_test();
-        state.secret_bearing = Some(false);
         state.video = Some(
             serde_json::from_value(json!({
                 "status":"recording","console":{"id":id,"pid":4242}
@@ -277,13 +277,15 @@ mod tests {
         );
         assert!(console(&state, "secret-type").is_err());
         assert!(console(&state, "secret-clear").is_err());
-        state.secret_bearing = Some(true);
+        state.credentials = Some(Credentials::Omitted {});
         assert!(console(&state, "health").is_err());
-        state.secret_bearing = Some(false);
+        state.credentials = None;
+        assert!(console(&state, "health").is_err());
+        state.credentials = Some(Credentials::Unused {});
         state.video = Some(Video::Recording { console: None });
         assert!(console(&state, "launch").is_err());
         assert!(console(&state, "winapp").is_err());
-        state.video = Some(Video::Omitted {});
+        state.omit_video();
         assert_eq!(console(&state, "secret-type").unwrap(), None);
     }
 }

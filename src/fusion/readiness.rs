@@ -10,10 +10,10 @@ use std::{path::Path, time::Duration};
 
 const CONSOLE: &str = r#"
 $ProgressPreference="SilentlyContinue"
-$task = Get-ScheduledTask -TaskPath "\Maclab\" -TaskName Interactive
+$task = Get-ScheduledTask -TaskPath "\Exuvia\" -TaskName Interactive
 $info = $task | Get-ScheduledTaskInfo
 $user = Get-LocalUser -Name admin
-$scripts = foreach ($file in @($args[0], "C:\ProgramData\maclab\interactive-runner.ps1")) {
+$scripts = foreach ($file in @($args[0], "C:\ProgramData\exuvia\interactive-runner.ps1")) {
   $tokens = $errors = $null
   [void][System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$errors)
   [ordered]@{ name=[IO.Path]::GetFileName($file); errors=@($errors | ForEach-Object {
@@ -103,9 +103,10 @@ pub(super) fn system(run: &Run) -> Result<crate::lifecycle::Guest> {
         raw.as_bytes(),
     )?;
     Ok(crate::lifecycle::Guest {
+        ready_at: crate::now(),
         architecture: system.architecture,
         guest_version: format!("{} {}", system.caption, system.version),
-        guest_session: Some("interactive-console"),
+        guest_session: Some("interactive-console".into()),
         ui_driver_version: Some(pins::WINAPP_VERSION.into()),
         fusion: Some(super::GuestDetails {
             guest_build: system.build,

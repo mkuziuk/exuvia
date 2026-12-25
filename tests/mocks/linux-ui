@@ -19,10 +19,10 @@ case "$command" in
     }
     # Odd width and height on purpose: a web-view field is rarely an even number
     # of pixels, and its half-pixel centre is what broke real credential entry.
-    print -r -- '{"success":true,"data":{"snapshot_id":"sha256:fixture","app":"Maclab Fixture","window_title":"Maclab Fixture","window_bounds":{"x":20,"y":40,"width":900,"height":700},"image_path":"/tmp/fixture.png","ui_elements":[{"id":"atspi:0/1/4","name":"Password","role":"password text","role_description":"secure text field","is_actionable":true,"bounds":{"x":957,"y":394,"width":243,"height":37}}]}}'
+    print -r -- '{"success":true,"data":{"snapshot_id":"sha256:fixture","app":"Exuvia Fixture","window_title":"Exuvia Fixture","window_bounds":{"x":20,"y":40,"width":900,"height":700},"image_path":"/tmp/fixture.png","ui_elements":[{"id":"atspi:0/1/4","name":"Password","role":"password text","role_description":"secure text field","is_actionable":true,"bounds":{"x":957,"y":394,"width":243,"height":37}}]}}'
     ;;
   windows)
-    print -r -- '{"success":true,"data":{"applications":[{"id":"atspi:0/0","name":"Maclab Fixture","role":"application","pid":5150,"windows":[{"id":"atspi:0/0/0","title":"Maclab Fixture","role":"frame","pid":5150,"bounds":{"x":20,"y":40,"width":900,"height":700}}]}],"ewmh_client_ids":["4194307"]}}'
+    print -r -- '{"success":true,"data":{"applications":[{"id":"atspi:0/0","name":"Exuvia Fixture","role":"application","pid":5150,"windows":[{"id":"atspi:0/0/0","title":"Exuvia Fixture","role":"frame","pid":5150,"bounds":{"x":20,"y":40,"width":900,"height":700}}]}],"ewmh_client_ids":["4194307"]}}'
     ;;
   click)
     print -r -- '{"success":true,"data":{"action":"click","element_id":"atspi:0/1/4"}}'
@@ -35,7 +35,7 @@ case "$command" in
     ;;
   app)
     [[ ${1:-} == launch ]] || exit 64
-    print -r -- '{"success":true,"data":{"action":"launch","app":"Maclab Fixture","unit":"maclab-app-fixture"}}'
+    print -r -- '{"success":true,"data":{"action":"launch","app":"Exuvia Fixture","unit":"exuvia-app-fixture"}}'
     ;;
   *)
     print -r -- '{"success":false,"error":{"code":"unsupported_command","message":"unsupported mock command"}}'

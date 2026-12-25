@@ -52,17 +52,17 @@ $ProgressPreference = 'SilentlyContinue'
 # only channel available before the guest has a network. Public grants Users
 # modify, so both the elevated writer and the filtered reader can use it.
 $markerRoot = 'C:\Users\Public'
-$statusPath = Join-Path $markerRoot 'maclab-provision-status.json'
+$statusPath = Join-Path $markerRoot 'exuvia-provision-status.json'
 $buildId = ''
-$logPath = Join-Path $markerRoot 'maclab-provision.log'
-$stage2TaskPath = '\Maclab\'
+$logPath = Join-Path $markerRoot 'exuvia-provision.log'
+$stage2TaskPath = '\Exuvia\'
 $stage2TaskName = 'ProvisionStage2'
 # Written once, by the failure path only, and never while provisioning is
 # running. The console viewer opens this and nothing else: pointing it at a file
 # the driver still writes means Notepad holds the handle and the next write
 # fails with a sharing violation, which is a failure invented by the diagnostic
 # rather than reported by it.
-$verdictPath = 'C:\Users\Public\maclab-verdict.txt'
+$verdictPath = 'C:\Users\Public\exuvia-verdict.txt'
 
 function Write-Status {
     param([string] $State, [string] $Detail = '', $Servicing = $null)
@@ -112,7 +112,7 @@ function Find-DriveContaining {
 
 function Resolve-ToolsDrive {
     $drive = Find-DriveContaining -LeafName 'prepare-guest.ps1'
-    if (-not $drive) { throw 'The maclab tools volume was not found on any drive letter.' }
+    if (-not $drive) { throw 'The exuvia tools volume was not found on any drive letter.' }
     return $drive
 }
 
@@ -128,8 +128,8 @@ foreach ($code in 68..90) {
   $letter = [char] $code
   if (Test-Path -LiteralPath "${letter}:\autounattend-provision.ps1" -PathType Leaf) { $drive = "${letter}:"; break }
 }
-if (-not $drive) { throw 'The maclab tools volume was not found on any drive letter.' }
-& { & "$drive\autounattend-provision.ps1" -ToolsDrive $drive -Stage 2 } *>> C:\Users\Public\maclab-provision-stage2.log
+if (-not $drive) { throw 'The exuvia tools volume was not found on any drive letter.' }
+& { & "$drive\autounattend-provision.ps1" -ToolsDrive $drive -Stage 2 } *>> C:\Users\Public\exuvia-provision-stage2.log
 '@
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($stage2Script))
     $account = "$env:COMPUTERNAME\admin"
@@ -230,7 +230,7 @@ if ($Stage -eq '1') {
     # because the parts that make the guest reachable are exactly the parts that
     # do land. Asking for every feature removes the guesswork about which subset
     # a silent install chooses.
-    $installerScript = Join-Path $env:TEMP 'maclab-install-tools.cmd'
+    $installerScript = Join-Path $env:TEMP 'exuvia-install-tools.cmd'
     Set-Content -LiteralPath $installerScript -Encoding ASCII `
         -Value ('"{0}" /S /v"/qn REBOOT=R ADDLOCAL=ALL"' -f $toolsSetup)
     Write-Log "installer command: $(Get-Content -LiteralPath $installerScript -Raw)"
@@ -296,7 +296,7 @@ $bundle = Get-Content -LiteralPath "$toolsDrive\bundle-manifest.json" -Raw | Con
 $buildId = [string] $bundle.build_id
 # The public console log is only a diagnostic. Keep servicing progress and
 # the receipt in the elevated provisioner's directory.
-$root = 'C:\ProgramData\maclab'
+$root = 'C:\ProgramData\exuvia'
 New-Item -ItemType Directory -Path $root -Force | Out-Null
 $statusPath = Join-Path $root 'windows-update.json'
 $checkpoint = Join-Path $root 'windows-update-checkpoint.json'
@@ -417,7 +417,7 @@ if (-not (Test-Path -LiteralPath $checkpoint -PathType Leaf)) {
     # read-only attribute every ISO9660 file carries. Left set, it blocks the
     # harness from replacing a run-time helper later — which is exactly the failure
     # that made a helper edit look like a permissions problem.
-    foreach ($helper in (Get-ChildItem -LiteralPath 'C:\ProgramData\maclab' -Filter '*.ps1' -File -ErrorAction SilentlyContinue)) {
+    foreach ($helper in (Get-ChildItem -LiteralPath 'C:\ProgramData\exuvia' -Filter '*.ps1' -File -ErrorAction SilentlyContinue)) {
         if ($helper.IsReadOnly) { $helper.IsReadOnly = $false }
     }
 
@@ -426,7 +426,7 @@ if (-not (Test-Path -LiteralPath $checkpoint -PathType Leaf)) {
     # why. Provisioning succeeded, so remove it: left in place every clone would
     # open Notepad on the console the harness is about to drive.
     Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' `
-        -Name 'MaclabProvisionLog' -ErrorAction SilentlyContinue
+        -Name 'ExuviaProvisionLog' -ErrorAction SilentlyContinue
     Write-Log 'removed the logon-time provisioning log viewer'
 
     [ordered] @{
@@ -470,7 +470,7 @@ if ((New-Object -ComObject Microsoft.Update.SystemInfo).RebootRequired) {
 Unregister-ScheduledTask -TaskPath $stage2TaskPath -TaskName $stage2TaskName -Confirm:$false
 Remove-Item -LiteralPath $checkpoint -Force
 Write-Status -State 'provisioned' -Servicing $servicing
-$ack = "C:\Windows\Temp\maclab-serviced-$buildId"
+$ack = "C:\Windows\Temp\exuvia-serviced-$buildId"
 $deadline = (Get-Date).AddSeconds(300)
 while (-not (Test-Path -LiteralPath $ack -PathType Leaf)) {
     if ((Get-Date) -ge $deadline) { throw 'Host did not acknowledge the Windows Update receipt.' }

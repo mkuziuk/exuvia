@@ -99,12 +99,45 @@ pub enum Startup {
 
 /// Observations from a successful platform probe, committed together with
 /// the transition to running. The expected architecture alone is no proof.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Guest {
+    #[serde(deserialize_with = "crate::state::timestamp")]
+    pub ready_at: String,
     pub architecture: String,
     pub guest_version: String,
-    pub guest_session: Option<&'static str>,
+    #[serde(
+        default,
+        deserialize_with = "crate::state::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub guest_session: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::state::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub ui_driver_version: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::state::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub fusion: Option<fusion::GuestDetails>,
+}
+
+#[cfg(test)]
+impl Guest {
+    pub fn for_test() -> Self {
+        Self {
+            ready_at: now(),
+            architecture: "arm64".into(),
+            guest_version: "test".into(),
+            guest_session: None,
+            ui_driver_version: None,
+            fusion: None,
+        }
+    }
 }
 
 /// Keep the adapter's reservation alive through the SSH and desktop gates.
@@ -147,7 +180,7 @@ pub fn verify_guest(
 }
 
 pub fn up(run: &Run, state: &RunState, startup: Startup) -> Result<()> {
-    let identity = run.startup_identity(state)?;
+    run.check_startup(state)?;
     let target = state.checked_target()?;
     if let Some(video) = &state.video {
         if run.backend == Backend::Kvm
@@ -177,7 +210,7 @@ pub fn up(run: &Run, state: &RunState, startup: Startup) -> Result<()> {
             Backend::Fusion => fusion::up,
             Backend::Kvm => kvm::up,
         };
-        launch(run, startup, &identity)?;
+        launch(run, startup)?;
         check_interrupted()?;
         if state.video.is_some() {
             video::start(run)?;
@@ -191,13 +224,13 @@ pub fn up(run: &Run, state: &RunState, startup: Startup) -> Result<()> {
             io::stdout(),
             "RUN_ID={}\nVM_NAME={}\nIP={ip}\nRESULT_DIR={}",
             run.id,
-            identity.vm,
+            run.identity.vm,
             run.results()?.display()
         )?;
         Ok(())
     };
     if let Err(failure) = start() {
-        if run.state()?.status == Status::Created {
+        if run.state()?.status() == Status::Created {
             lock::release(run)?;
         } else {
             // Optional diagnostics must never prevent an attempted teardown.
@@ -206,10 +239,7 @@ pub fn up(run: &Run, state: &RunState, startup: Startup) -> Result<()> {
                 &run.recovery_dir().join("blocked.txt"),
                 format!("{reason}\n").as_bytes(),
             );
-            let _ = run.edit(|state| {
-                state.status = Status::Blocked;
-                state.blocked_reason = Some(reason.clone());
-            });
+            let _ = run.modify(|state| state.block_start(reason.clone()));
             let _ = run.event("VM startup blocked", reason, Outcome::Blocked);
             if let Err(cleanup) = down(run, false) {
                 return Err(Error::blocked(format!(
@@ -229,12 +259,8 @@ pub fn down(run: &Run, keep: bool) -> Result<()> {
 
 fn teardown(run: &Run, keep: bool) -> Result<()> {
     let state = run.state()?;
-    if keep && state.recovery_only {
-        return Err(Error::blocked("an older run may only be cleaned up"));
-    }
     if keep
         && (state.unconfirmed_credential()
-            || state.untracked_credential()
             || (state.secret_bearing()? && !state.secret_cleanup_safe()))
     {
         return Err(Error::blocked(
@@ -242,7 +268,7 @@ fn teardown(run: &Run, keep: bool) -> Result<()> {
         ));
     }
     let owned = lock::owns(run)?;
-    if matches!(state.status, Status::Created | Status::Deleted) {
+    if matches!(state.status(), Status::Created | Status::Deleted) {
         return confirm_absence(run, &state, owned, keep);
     }
     if !owned {
@@ -250,7 +276,7 @@ fn teardown(run: &Run, keep: bool) -> Result<()> {
     }
 
     // Retire the SSH endpoint before shutting down the recorder or guest.
-    run.edit(|state| state.status = Status::Stopping)?;
+    run.modify(RunState::stop)?;
     if let Err(e) = video::shutdown(run, &state) {
         let _ = writeln!(io::stderr(), "BLOCKED: {e}. Continuing VM cleanup.");
     }
@@ -284,20 +310,15 @@ fn teardown(run: &Run, keep: bool) -> Result<()> {
 }
 
 fn finish(run: &Run, status: Status) -> Result<()> {
-    run.edit(|state| {
-        state.status = status;
-        state.extra.remove("finished_at");
-        state.finished_at = Some(now());
-    })
+    run.modify(|state| state.finish(status))
 }
 
 /// A refused start or an already deleted guest conveys no authority to
 /// remove a matching destination, even when its old lock still exists.
 fn confirm_absence(run: &Run, state: &RunState, owned: bool, keep: bool) -> Result<()> {
-    let identity = run.cleanup_identity()?;
-    let preflight = state.status == Status::Created;
+    let preflight = state.status() == Status::Created;
     let absent = match run.backend {
-        Backend::Tart => tart::absent(run, &identity)?,
+        Backend::Tart => tart::absent(run)?,
         Backend::Fusion => fusion::absent(run)?,
         Backend::Kvm if preflight => {
             if owned {
@@ -337,9 +358,8 @@ fn confirm_absence(run: &Run, state: &RunState, owned: bool, keep: bool) -> Resu
 
 fn stop_guest(run: &Run, keep: bool) -> Result<()> {
     lock::require_owner(run)?;
-    let identity = run.cleanup_identity()?;
     match run.backend {
-        Backend::Tart => tart::down(run, keep, &identity),
+        Backend::Tart => tart::down(run, keep),
         Backend::Fusion => fusion::down(run, keep),
         Backend::Kvm => kvm::down(run, keep),
     }

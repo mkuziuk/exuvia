@@ -1,8 +1,8 @@
 [CmdletBinding()]
 param(
-    [string] $PipeName = 'maclab-interactive-v1',
+    [string] $PipeName = 'exuvia-interactive-v1',
     [string] $ExpectedUser = 'admin',
-    [string] $WinAppPath = 'C:\ProgramData\maclab\winapp.exe',
+    [string] $WinAppPath = 'C:\ProgramData\exuvia\winapp.exe',
     [ValidateRange(1000, 60000)] [int] $ConnectTimeoutMs = 15000,
     [string] $VideoPipeName = '',
     [uint32] $VideoSessionId = 0
@@ -27,7 +27,7 @@ using System.Security.Principal;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 
-public static class MaclabInteractiveNative {
+public static class ExuviaInteractiveNative {
     private const uint PIPE_ACCESS_DUPLEX = 0x00000003;
     private const uint FILE_FLAG_FIRST_PIPE_INSTANCE = 0x00080000;
     private const uint FILE_FLAG_OVERLAPPED = 0x40000000;
@@ -75,7 +75,7 @@ public static class MaclabInteractiveNative {
             if (handle == null || handle.IsInvalid) {
                 int error = Marshal.GetLastWin32Error();
                 if (handle != null) handle.Dispose();
-                throw new Win32Exception(error, "Could not create the hardened maclab named pipe");
+                throw new Win32Exception(error, "Could not create the hardened exuvia named pipe");
             }
             return new NamedPipeServerStream(PipeDirection.InOut, true, false, handle);
         } finally {
@@ -133,7 +133,7 @@ public static class MaclabInteractiveNative {
         var info = StartInfo(new[] {
             Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
             "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-            "-File", @"C:\ProgramData\maclab\interactive-runner.ps1", "-PipeName", pipeName,
+            "-File", @"C:\ProgramData\exuvia\interactive-runner.ps1", "-PipeName", pipeName,
             "-VideoSessionId", session.ToString()
         }, false);
         info.CreateNoWindow = true;
@@ -206,7 +206,7 @@ function Invoke-ObservationStep([string[]] $Arguments, [DateTime] $Deadline) {
     $remaining = [int] ($Deadline - [DateTime]::UtcNow).TotalMilliseconds
     if ($remaining -le 0) { throw 'WinApp observation timed out' }
     $code = 0
-    $captured = [MaclabInteractiveNative]::Run(
+    $captured = [ExuviaInteractiveNative]::Run(
         (@($WinAppPath, 'ui') + $Arguments), $remaining, 524288, [ref] $code)
     if ($code -ne 0 -or [string]::IsNullOrWhiteSpace($captured[0])) { throw 'WinApp observation failed' }
     return $captured[0]
@@ -364,7 +364,7 @@ function Resolve-AllowedExecutable([string] $Path) {
         }
     }
     if ($null -eq $allowedRoot) {
-        $runsRoot = [System.IO.Path]::GetFullPath((Join-Path $env:ProgramData 'maclab\runs')).TrimEnd('\')
+        $runsRoot = [System.IO.Path]::GetFullPath((Join-Path $env:ProgramData 'exuvia\runs')).TrimEnd('\')
         $relative = $canonical.Substring([Math]::Min($canonical.Length, $runsRoot.Length)).TrimStart('\')
         $parts = @($relative -split '\\')
         if (-not $canonical.StartsWith($runsRoot + '\', [System.StringComparison]::OrdinalIgnoreCase) -or
@@ -445,22 +445,22 @@ if ($identity.User -isnot [System.Security.Principal.SecurityIdentifier]) { exit
 $actualUser = $identity.Name
 $actualLeaf = ($actualUser -split '\\')[-1]
 $sessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
-$activeSessionId = [MaclabInteractiveNative]::WTSGetActiveConsoleSessionId()
+$activeSessionId = [ExuviaInteractiveNative]::WTSGetActiveConsoleSessionId()
 if ($actualLeaf -ine $ExpectedUser -or $sessionId -le 0 -or $sessionId -ne $activeSessionId) { exit 70 }
 
 # The verified interactive child captures frames on one private pipe. A
 # second first-instance, local SID-restricted pipe accepts a single fixed
 # operation: start one console-free UI worker on the same desktop.
 if ($VideoPipeName -ne '') {
-    if ($VideoPipeName -cnotmatch '^maclab-video-[a-f0-9]{32}$' -or $VideoSessionId -ne $sessionId) { exit 64 }
+    if ($VideoPipeName -cnotmatch '^exuvia-video-[a-f0-9]{32}$' -or $VideoSessionId -ne $sessionId) { exit 64 }
     Add-Type -AssemblyName System.Drawing
-    $stream = [MaclabInteractiveNative]::CreateServer($VideoPipeName, $identity.User)
+    $stream = [ExuviaInteractiveNative]::CreateServer($VideoPipeName, $identity.User)
     $bitmap = $graphics = $jpeg = $control = $worker = $null
     try {
         $wait = $stream.BeginWaitForConnection($null, $null)
         if (-not $wait.AsyncWaitHandle.WaitOne($ConnectTimeoutMs)) { exit 71 }
         $stream.EndWaitForConnection($wait)
-        $control = [MaclabInteractiveNative]::CreateServer("$VideoPipeName-ui", $identity.User)
+        $control = [ExuviaInteractiveNative]::CreateServer("$VideoPipeName-ui", $identity.User)
         $pending = $control.BeginWaitForConnection($null, $null)
         # Per-clone readiness has already proved this exact fixed display.
         $bitmap = [System.Drawing.Bitmap]::new(1440, 900)
@@ -477,7 +477,7 @@ if ($VideoPipeName -ne '') {
                 $stream.Flush()
                 exit 0
             }
-            if ($op -ne 1 -or [MaclabInteractiveNative]::WTSGetActiveConsoleSessionId() -ne $sessionId) { exit 70 }
+            if ($op -ne 1 -or [ExuviaInteractiveNative]::WTSGetActiveConsoleSessionId() -ne $sessionId) { exit 70 }
             if ($pending.IsCompleted) {
                 $control.EndWaitForConnection($pending)
                 if ((Read-Exact $control 1)[0] -ne 1) { exit 74 }
@@ -485,7 +485,7 @@ if ($VideoPipeName -ne '') {
                     if (-not $worker.HasExited) { exit 74 }
                     $worker.Dispose()
                 }
-                $worker = [MaclabInteractiveNative]::StartUiWorker("$VideoPipeName-worker", $sessionId)
+                $worker = [ExuviaInteractiveNative]::StartUiWorker("$VideoPipeName-worker", $sessionId)
                 $control.Write([BitConverter]::GetBytes([uint32] $worker.Id), 0, 4)
                 $control.Flush()
                 if ((Read-Exact $control 1)[0] -ne 0) { exit 74 }
@@ -514,7 +514,7 @@ if ($VideoPipeName -ne '') {
 
 $videoWorker = $VideoSessionId -ne 0
 if ($videoWorker -and ($sessionId -ne $VideoSessionId -or
-    $PipeName -cnotmatch '^maclab-video-[a-f0-9]{32}-worker\z')) { exit 70 }
+    $PipeName -cnotmatch '^exuvia-video-[a-f0-9]{32}-worker\z')) { exit 70 }
 
 $pipe = $null
 $requestBytes = $null
@@ -523,7 +523,7 @@ $requestId = ''
 $exitCode = 1
 $output = $null
 try {
-    $pipe = [MaclabInteractiveNative]::CreateServer($PipeName, $identity.User)
+    $pipe = [ExuviaInteractiveNative]::CreateServer($PipeName, $identity.User)
     $waiting = $pipe.BeginWaitForConnection($null, $null)
     if (-not $waiting.AsyncWaitHandle.WaitOne($ConnectTimeoutMs)) { exit 71 }
     $pipe.EndWaitForConnection($waiting)
@@ -548,24 +548,24 @@ try {
 
     switch ($command) {
         'health' {
-            $versionCapture = [MaclabInteractiveNative]::Run(
+            $versionCapture = [ExuviaInteractiveNative]::Run(
                 @($WinAppPath, '--version'), 10000, 65536, [ref] $exitCode)
             if ($exitCode -ne 0 -or [string]::IsNullOrWhiteSpace($versionCapture[0])) {
                 throw 'pinned WinApp version check failed'
             }
             $output = @{
-                task = '\Maclab\Interactive'; interactive = $true
+                task = '\Exuvia\Interactive'; interactive = $true
                 pipeName = $PipeName; pipeFirstInstance = $true
                 pipeRejectRemoteClients = $true; pipeInstances = 1
                 pipeAclSids = @($identity.User.Value, 'S-1-5-18')
                 winappVersion = $versionCapture[0].Trim()
             }
         }
-        'maclab-video' {
-            if ($PSCommandPath -ine 'C:\ProgramData\maclab\interactive-runner.ps1') { throw 'unexpected runner path' }
+        'exuvia-video' {
+            if ($PSCommandPath -ine 'C:\ProgramData\exuvia\interactive-runner.ps1') { throw 'unexpected runner path' }
             $videoArguments = @(
                 '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-                '-File', $PSCommandPath, '-VideoPipeName', "maclab-video-$requestId",
+                '-File', $PSCommandPath, '-VideoPipeName', "exuvia-video-$requestId",
                 '-VideoSessionId', [string] $sessionId
             )
             $recorder = Start-Process -FilePath "$PSHOME\powershell.exe" -WindowStyle Hidden -ArgumentList $videoArguments -PassThru
@@ -574,7 +574,7 @@ try {
         'exec' {
             $argv = @(Get-ValidatedArgv $request.argv)
             $argv[0] = Resolve-AllowedExecutable $argv[0]
-            $launchedProcessId = [MaclabInteractiveNative]::Start($argv)
+            $launchedProcessId = [ExuviaInteractiveNative]::Start($argv)
             $output = @{ processId = $launchedProcessId; filePath = $argv[0]; hwnd = $null; windowTitle = $null }
         }
         'launch' {
@@ -584,7 +584,7 @@ try {
             if ($argv.Count -ne 1) { throw 'launch requires one installed executable' }
             $argv[0] = Resolve-AllowedExecutable $argv[0]
             $deadline = [DateTime]::UtcNow.AddMilliseconds([Math]::Max(1000, $timeoutMs - 5000))
-            $process = [MaclabInteractiveNative]::StartProcess($argv)
+            $process = [ExuviaInteractiveNative]::StartProcess($argv)
             try {
                 $probes = [Collections.ArrayList]::new()
                 $output = @{ processId = $process.Id; probes = $probes
@@ -604,11 +604,11 @@ try {
             if ($parts.Count -ne 1 -or $parts[0] -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') {
                 throw 'invalid readiness request'
             }
-            $marker = 'maclab windows per-run proof ' + $parts[0]
-            $imagePath = 'C:\ProgramData\maclab\runs\' + $parts[0] + '\readiness.png'
+            $marker = 'exuvia windows per-run proof ' + $parts[0]
+            $imagePath = 'C:\ProgramData\exuvia\runs\' + $parts[0] + '\readiness.png'
             $output = @{ error = @{ code = 'readiness_failed'; message = 'launch-fixture' } }
-            $fixture = Resolve-AllowedExecutable 'C:\ProgramData\maclab\runs\template\apps\notepad.exe'
-            $process = [MaclabInteractiveNative]::StartProcess(@($fixture))
+            $fixture = Resolve-AllowedExecutable 'C:\ProgramData\exuvia\runs\template\apps\notepad.exe'
+            $process = [ExuviaInteractiveNative]::StartProcess(@($fixture))
             try {
                 $output.error.message = 'fixture-window'
                 $remaining = [int] ($deadline - [DateTime]::UtcNow).TotalMilliseconds
@@ -676,7 +676,7 @@ try {
             if (-not (Test-Path -LiteralPath $WinAppPath -PathType Leaf)) { throw 'pinned WinApp executable is unavailable' }
             $uiArgv = @(Get-ValidatedArgv $request.argv)
             $argv = @($WinAppPath, 'ui') + $uiArgv
-            $captured = [MaclabInteractiveNative]::Run($argv, $timeoutMs, 524288, [ref] $exitCode)
+            $captured = [ExuviaInteractiveNative]::Run($argv, $timeoutMs, 524288, [ref] $exitCode)
             if ([string]::IsNullOrWhiteSpace($captured[0])) { $output = $null }
             else { $output = $captured[0] | ConvertFrom-Json }
             if ($exitCode -ne 0) { throw 'WinApp command failed' }

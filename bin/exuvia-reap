@@ -1,0 +1,3 @@
+#!/bin/sh
+set -eu
+printf '%s' '{"protocol":1,"action":"reap"}' | "$(dirname "$0")/exuvia-runner"

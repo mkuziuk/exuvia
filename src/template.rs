@@ -76,18 +76,18 @@ pub fn execute(cfg: &Config, options: Options) -> Result<()> {
     };
     let mut command = Command::new(cfg.home.join(path));
     command
-        .env("MACLAB_HOME", &cfg.home)
-        .env("MACLAB_STATE_DIR", &cfg.state_input)
+        .env("EXUVIA_HOME", &cfg.home)
+        .env("EXUVIA_STATE_DIR", &cfg.state_input)
         .arg(action);
     if platform == Platform::Linux {
         command
-            .env("MACLAB_SELECTED_LINUX_X64", linux_x64.to_string())
-            .env("MACLAB_SSH_KEY", &cfg.ssh_key)
-            .env("MACLAB_SSH_BIN", &cfg.ssh_bin)
-            .env("MACLAB_SCP_BIN", &cfg.scp_bin)
-            .env("MACLAB_LAUNCHCTL_BIN", &cfg.launchctl)
-            .env("MACLAB_VM_TIMEOUT_SECONDS", cfg.vm_timeout()?.to_string())
-            .env("MACLAB_SSH_TIMEOUT_SECONDS", cfg.ssh_timeout()?.to_string())
+            .env("EXUVIA_SELECTED_LINUX_X64", linux_x64.to_string())
+            .env("EXUVIA_SSH_KEY", &cfg.ssh_key)
+            .env("EXUVIA_SSH_BIN", &cfg.ssh_bin)
+            .env("EXUVIA_SCP_BIN", &cfg.scp_bin)
+            .env("EXUVIA_LAUNCHCTL_BIN", &cfg.launchctl)
+            .env("EXUVIA_VM_TIMEOUT_SECONDS", cfg.vm_timeout()?.to_string())
+            .env("EXUVIA_SSH_TIMEOUT_SECONDS", cfg.ssh_timeout()?.to_string())
             .args([replace.to_string(), fresh_staging.to_string()]);
     } else {
         command.args(["--platform", platform.as_str()]);

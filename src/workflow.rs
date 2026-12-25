@@ -9,11 +9,11 @@ mod staging;
 
 pub use artifact::Format;
 pub use checkpoint::{checkpoint_name, observe, pull_png};
-pub use staging::{InstallReceipt, StagedArtifact};
+pub use staging::{InstallerReply, StagedArtifact};
 
 use crate::{
     Error, Outcome, Platform, Result, Run, Status, atomic_write, check_interrupted, lifecycle,
-    linux, now, safe_relative, state::RunState, transport, windows,
+    linux, safe_relative, state::RunState, transport, windows,
 };
 use serde_json::Value;
 use std::io::{self, Write};
@@ -26,7 +26,7 @@ pub fn install(run: &Run, state: &RunState, path: &Path, app_name: &str) -> Resu
 }
 
 pub fn start(run: &Run, state: &RunState, artifact: &Path, app_name: &str) -> Result<()> {
-    run.startup_identity(state)?;
+    run.check_startup(state)?;
     let artifact = StagedArtifact::new(run, state, artifact, app_name)?;
     check_interrupted()?;
     lifecycle::up(run, &run.state()?, lifecycle::Startup::Application)?;
@@ -57,7 +57,7 @@ pub fn start(run: &Run, state: &RunState, artifact: &Path, app_name: &str) -> Re
 fn confirm_start(run: &Run, app: &str) -> Result<()> {
     writeln!(io::stdout(), "APP={app}")?;
     check_interrupted()?;
-    run.edit(|s| s.app_start_completed_at = Some(now()))?;
+    run.modify(|s| s.confirm_app_start(app))?;
     check_interrupted()
 }
 
@@ -95,12 +95,14 @@ fn install_and_launch(run: &Run, artifact: StagedArtifact) -> Result<String> {
     Ok(app)
 }
 
+pub(crate) fn valid_identity(value: &str) -> bool {
+    !value.trim().is_empty() && !value.chars().any(char::is_control)
+}
+
 pub(crate) fn installed_field<'a>(output: &'a str, prefix: &str) -> Result<&'a str> {
     let mut tokens = output.lines().filter_map(|line| line.strip_prefix(prefix));
     match (tokens.next(), tokens.next()) {
-        (Some(token), None) if !token.trim().is_empty() && !token.contains(['\r', '\0']) => {
-            Ok(token)
-        }
+        (Some(token), None) if valid_identity(token) => Ok(token),
         _ => Err(Error::blocked(format!(
             "expected exactly one {prefix} value from the installer"
         ))),
@@ -200,22 +202,16 @@ fn send_ui(run: &Run, timeout: u64, args: &[&str], save: Option<&str>) -> Result
             "expected a UI command and a timeout of 1–999 seconds",
         ));
     }
-    let state = run.state()?;
-    if state.status != Status::Running {
+    if run.state()?.status() != Status::Running {
         return Err(Error::blocked("ui requires a running guest"));
     }
     let launch = match args {
-        ["app", "launch", token, ..] if !token.trim().is_empty() => Some(*token),
+        ["app", "launch", token, ..] if valid_identity(token) => Some(*token),
         ["app", "launch", ..] => {
             return Err(Error::usage("app launch requires an application token"));
         }
         _ => None,
     };
-    if launch.is_some() && state.install_pending.is_some() {
-        return Err(Error::blocked(
-            "the last guest installation was never confirmed",
-        ));
-    }
     // Reserve before dispatch and hold both inodes across the guest call.
     let saved = if let Some(name) = save {
         let directory = crate::evidence::Directory::pin(run, "evidence")?;
@@ -228,8 +224,10 @@ fn send_ui(run: &Run, timeout: u64, args: &[&str], save: Option<&str>) -> Result
     // Only a structured reply can establish a fresh launch receipt.
     let confirm_launch =
         launch.filter(|_| run.platform != Platform::Macos || args.contains(&"--json"));
-    if launch.is_some() && run.platform != Platform::Windows {
-        run.edit(|state| run.retire_launch(state, true))?;
+    if let Some(token) = launch
+        && run.platform != Platform::Windows
+    {
+        run.modify(|state| state.begin_launch(token))?;
     }
     let response = match run.platform {
         Platform::Macos => macos::ui(run, timeout, args).map(UiOutput::raw),
@@ -253,12 +251,10 @@ fn send_ui(run: &Run, timeout: u64, args: &[&str], save: Option<&str>) -> Result
             };
             // Publish the identity and timestamp together after saving the reply.
             check_interrupted()?;
-            run.edit(|s| {
+            run.modify(|s| {
+                s.confirm_launch(token, &app)?;
                 response.record_target(s);
-                s.app_launched = true;
-                s.app_launched_at = Some(now());
-                s.launched_app = Some(app.clone());
-                s.launch_token = Some(Some(token.to_owned()));
+                Ok(())
             })?;
             response.launched_app = Some(app);
         }
@@ -278,9 +274,7 @@ pub(crate) fn launch_identity(bytes: &[u8]) -> Result<String> {
     }
     let data = &reply["data"];
     match first([&data["app_name"], &data["app"]]) {
-        Value::String(name) if !name.trim().is_empty() && !name.chars().any(char::is_control) => {
-            Ok(name.clone())
-        }
+        Value::String(name) if valid_identity(name) => Ok(name.clone()),
         Value::Null if data["processId"].as_u64().is_some_and(|id| id > 0) => {
             Ok(data["processId"].to_string())
         }
@@ -290,7 +284,7 @@ pub(crate) fn launch_identity(bytes: &[u8]) -> Result<String> {
 
 fn linux_ui(run: &Run, timeout: u64, args: &[&str]) -> Result<Vec<u8>> {
     let mut prefix = linux::desktop_env(run)?;
-    prefix.push(format!("MACLAB_RUN_ID={}", run.id));
+    prefix.push(format!("EXUVIA_RUN_ID={}", run.id));
     prefix.push(linux::ui_path());
     let mut command: Vec<_> = prefix.iter().map(String::as_str).collect();
     command.extend_from_slice(args);
@@ -313,7 +307,7 @@ fn posix_ui(run: &Run, timeout: u64, command: &[&str]) -> Result<Vec<u8>> {
 fn failed_ui(run: &Run, launch: bool) -> Result<()> {
     check_interrupted()?;
     let state = run.state()?;
-    if !launch && !state.app_launched {
+    if !launch && state.launch().is_none() {
         return Ok(());
     }
     if state.secret_bearing()? {

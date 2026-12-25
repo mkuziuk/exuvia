@@ -10,8 +10,8 @@ use std::{
 use crate::state::{Access, DirectoryId};
 
 use crate::{
-    Backend, Config, Error, Identity, Outcome, Platform, Result, Status, identity, now, pins,
-    read_json, safe_name, safe_relative, state::RunState, timeline, write_json,
+    Backend, Config, Error, Identity, Outcome, Platform, Result, Status, identity, now, read_json,
+    safe_name, safe_relative, state::RunState, timeline, write_json,
 };
 
 pub(crate) fn directory_id(metadata: &fs::Metadata) -> DirectoryId {
@@ -19,18 +19,6 @@ pub(crate) fn directory_id(metadata: &fs::Metadata) -> DirectoryId {
         dev: metadata.dev().to_string(),
         ino: metadata.ino().to_string(),
     }
-}
-
-/// Shell controllers recorded a start time only *after* a successful clone.
-/// A preflight lock or a failed rollback alone grants no deletion authority.
-pub(crate) fn legacy_clone_confirmation(record: &RunState) -> bool {
-    record.recovery_only
-        && record.start_requested_at.is_none()
-        && record
-            .vm_start_at
-            .as_ref()
-            .or(record.ready_at.as_ref())
-            .is_some_and(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok())
 }
 
 #[derive(Debug)]
@@ -43,7 +31,7 @@ pub struct Run {
     pub backend: Backend,
     pub host: String,
     pub linux_x64: bool,
-    recovery_only: bool,
+    pub identity: Identity,
     access: Access,
     result_identity: Option<(File, DirectoryId)>,
     directory: File,
@@ -88,7 +76,7 @@ impl Run {
 
     pub fn check_guest(&self, state: &RunState) -> Result<()> {
         self.check_operational(state)?;
-        if state.status != Status::Running {
+        if state.status() != Status::Running {
             return Err(Error::blocked("this command requires a running guest"));
         }
         if state.unconfirmed_credential() {
@@ -101,15 +89,13 @@ impl Run {
 
     fn check_operational(&self, state: &RunState) -> Result<()> {
         if self.backend == Backend::Fusion {
-            crate::fusion::checked_vmx(self, state, false)?;
-        } else {
-            checked_identity(state, self.platform, &self.id, false)?;
+            crate::fusion::checked_vmx(self, state)?;
         }
         Ok(())
     }
 
-    /// Retention requires a complete modern record. Explicit deletion may
-    /// migrate old records and recover even if the evidence directory is gone.
+    /// Retention requires a complete record. Deletion can still recover
+    /// a proved clone when its evidence directory is gone.
     pub fn for_cleanup(cfg: &Config, id: &str, keep: bool) -> Result<Self> {
         let access = if keep {
             Access::Normal
@@ -126,15 +112,20 @@ impl Run {
             Access::Normal
         };
         let (run, state) = Self::claim(cfg, id, access)?;
+        // A lost readiness receipt retires the endpoint immediately. The
+        // owned guest still needs deletion when its field cannot be cleared.
+        if run.access == Access::OwnershipOnly {
+            crate::lock::require_owner(&run)?;
+            run.require_complete(clearing)?;
+        }
         run.check_guest(&state)?;
-        run.require_complete(clearing)?;
         Ok(run)
     }
 
     pub fn for_finish(cfg: &Config, id: &str) -> Result<(Self, Status)> {
         let (run, state) = Self::claim(cfg, id, Access::Guarded)?;
         run.require_complete(false)?;
-        Ok((run, state.status))
+        Ok((run, state.status()))
     }
 
     /// Keep ownership locked if damaged evidence prevents a requested field
@@ -169,11 +160,10 @@ impl Run {
         directory
             .try_lock()
             .map_err(|e| Error::blocked(format!("cannot claim run {id} for this command: {e}")))?;
-        let mut raw = Self::read_locked(cfg, id, &directory)?;
-        let migrating = access == Access::Cleanup && RunState::migrate(&mut raw, id)?;
+        let raw = Self::read_locked(cfg, id, &directory)?;
         let (record, access) = RunState::decode(raw, id, access)?;
         let target = record.target()?;
-        let linux_x64 = record.linux_x64.unwrap_or_default();
+
         let result = &record.result_dir;
         if target.backend == Backend::Fusion {
             cfg.validate_state_root()?;
@@ -192,24 +182,22 @@ impl Run {
             })
             .and_then(|dir| dir.metadata().ok().map(|m| (dir, directory_id(&m))))
             .filter(|(_, stamp)| record.result_directory.as_ref() == Some(stamp));
-        if migrating {
-            write_json(&file, &record)?;
-        }
         let run = Self {
             id: id.into(),
             file,
             config: cfg.clone(),
             directory,
             result: record.result_dir.clone(),
-            recovery_only: record.recovery_only,
+            identity: identity(target.platform, id),
             access,
             result_identity,
             platform: target.platform,
             backend: target.backend,
             host: target.host,
-            linux_x64,
+            linux_x64: record.linux_x64 == Some(true),
             writer: Mutex::new(()),
         };
+        run.validate(&record)?;
         Ok((run, record))
     }
 
@@ -247,17 +235,24 @@ impl Run {
     }
 
     fn validate(&self, record: &RunState) -> Result<()> {
-        let target = record.target()?;
-        if target.platform != self.platform
-            || target.backend != self.backend
-            || target.host != self.host
-            || record.linux_x64.unwrap_or_default() != self.linux_x64
+        if record.platform != self.platform
+            || record.hypervisor != self.backend
+            || record.execution_host != self.host
+            || record.linux_x64 != (self.platform == Platform::Linux).then_some(self.linux_x64)
             || record.result_dir != self.result
-            || record.recovery_only != self.recovery_only
         {
             return Err(Error::blocked(
                 "recorded execution mode changed during command",
             ));
+        }
+        if record.run_id != self.id
+            || record.vm_name != self.identity.vm
+            || record.launch_label != self.identity.label
+        {
+            return Err(Error::blocked(format!(
+                "invalid recorded {} identity for {}",
+                self.platform, self.id
+            )));
         }
         Ok(())
     }
@@ -297,99 +292,18 @@ impl Run {
         })
     }
 
-    /// Retire the verified window and capture before invoking an installer or
-    /// launcher. Null requires a new receipt, absence permits install-only use.
-    pub fn retire_launch(&self, state: &mut RunState, launching: bool) {
-        if launching || state.app_launched {
-            state.launch_token = Some(None);
-        }
-        state.app_launched = false;
-        state.app_launched_at = None;
-        state.launched_app = None;
-        state.secure_snapshot_sha256 = None;
-        if self.platform == Platform::Windows {
-            state.windows_hwnd = Some(None);
-            state.windows_window_title = Some(None);
-            state.windows_app = Some(None);
-        }
-    }
-
     pub fn secret_bearing(&self) -> Result<bool> {
         self.state()?.secret_bearing()
     }
 
-    pub fn requires_transfer_proof(&self) -> bool {
-        self.platform == Platform::Windows || self.backend == Backend::Kvm || self.linux_x64
-    }
-
-    pub fn startup_identity(&self, record: &RunState) -> Result<Identity> {
-        if record.status != Status::Created {
+    pub fn check_startup(&self, record: &RunState) -> Result<()> {
+        if record.status() != Status::Created {
             return Err(Error::blocked(format!(
                 "run {} is not in created status",
                 self.id
             )));
         }
-        checked_identity(record, self.platform, &self.id, false)
-    }
-
-    pub fn cleanup_identity(&self) -> Result<Identity> {
-        let record = self.state()?;
-        let identity = checked_identity(&record, self.platform, &self.id, true)?;
-        if self.backend == Backend::Tart && record.identity_schema != Some(2) {
-            self.check_legacy_collision(&identity)?;
-        }
-        Ok(identity)
-    }
-
-    // Old Mac IDs linux-X and linux.X collide with the VM name and
-    // launch label, respectively, of Linux run X. Check both namespaces
-    // even if the competing run has lost its reservation.
-    fn check_legacy_collision(&self, identity: &Identity) -> Result<()> {
-        let check = |platform, id: &str| -> Result<()> {
-            if id == self.id || !safe_name(id, 128) {
-                return Ok(());
-            }
-            let path = safe_relative(&self.config.state, &format!("runs/{id}/state.json"))?;
-            let owned = crate::lock::reserved(&self.config, platform, id)?;
-            let conflict = if path.try_exists()? {
-                let other = read_json(&path)?;
-                (other["vm_name"] == identity.vm || other["launch_label"] == identity.label)
-                    && (owned || other["status"] != "deleted")
-            } else {
-                owned
-            };
-            if conflict {
-                return Err(Error::blocked(
-                    "another historical run may own this Tart VM or launch label",
-                ));
-            }
-            Ok(())
-        };
-        if let Some(id) = identity.vm.strip_prefix("maclab-linux-") {
-            check(Platform::Linux, id)?;
-        }
-        if let Some(id) = identity.label.strip_prefix("com.maclab.vm.linux.") {
-            check(Platform::Linux, id)?;
-        }
-        if let Some(id) = identity.vm.strip_prefix("maclab-") {
-            check(Platform::Macos, id)?;
-        }
-        if let Some(label) = identity.label.strip_prefix("com.maclab.vm.") {
-            check(Platform::Macos, label)?;
-            // Before the platform field, a Mac label lost underscores.
-            // Filter by name before opening any candidate record.
-            if label.contains('-') {
-                for entry in fs::read_dir(self.config.state.join("runs"))? {
-                    if let Some(id) = entry?.file_name().to_str()
-                        && id.contains('_')
-                        && id.replace('_', "-") == label
-                    {
-                        check(Platform::Macos, id)?;
-                    }
-                }
-            }
-        }
-        Ok(())
+        self.validate(record)
     }
 
     pub fn begin_with(
@@ -400,11 +314,11 @@ impl Run {
         crate::check_interrupted()?;
         crate::lock::require_owner(self)?;
         self.modify(|state| {
-            self.startup_identity(state)?;
-            state.status = Status::Starting;
-            state.vm_start_at = Some(now());
+            self.check_startup(state)?;
+            let at = now();
+            state.begin(at.clone())?;
             if matches!(startup, crate::lifecycle::Startup::Application) {
-                state.app_start_requested_at.clone_from(&state.vm_start_at);
+                state.request_app_start(at)?;
             }
             reserve(state);
             Ok(())
@@ -414,28 +328,7 @@ impl Run {
     pub fn ready(&self, guest: crate::lifecycle::Guest) -> Result<()> {
         crate::check_interrupted()?;
         self.results()?;
-        self.modify(|state| {
-            if state.status != Status::Starting {
-                return Err(Error::blocked("cannot mark a guest ready before startup"));
-            }
-            if guest.architecture != state.checked_target()?.architecture {
-                return Err(Error::blocked(
-                    "guest architecture differs from its recorded target",
-                ));
-            }
-            state.status = Status::Running;
-            state.ready_at = Some(now());
-            state.architecture = Some(guest.architecture);
-            state.guest_version = Some(guest.guest_version);
-            state.guest_session = guest.guest_session.map(String::from);
-            state.ui_driver_version = guest.ui_driver_version;
-            if let Some(details) = guest.fusion {
-                state.guest_build = Some(details.guest_build);
-                state.guest_update_level = Some(details.guest_update_level);
-                state.guest_tools_version = Some(details.guest_tools_version);
-            }
-            Ok(())
-        })
+        self.modify(|state| state.ready(guest))
     }
 
     pub fn event(&self, title: &str, description: &str, outcome: Outcome) -> Result<()> {
@@ -448,78 +341,45 @@ impl Run {
     }
 }
 
-fn protected_template(name: &str) -> bool {
-    [
-        pins::TEMPLATE_NAME,
-        pins::TEMPLATE_STAGING_NAME,
-        pins::LINUX_TEMPLATE_NAME,
-        pins::LINUX_TEMPLATE_STAGING_NAME,
-        pins::LINUX_X64_TEMPLATE_NAME,
-        pins::LINUX_X64_TEMPLATE_STAGING_NAME,
-    ]
-    .iter()
-    .any(|pin| {
-        name.strip_prefix(pin).is_some_and(|s| {
-            s.is_empty() || s.starts_with("-backup-") || s.starts_with("-interrupted-")
-        })
-    })
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pins;
 
-pub(crate) fn checked_identity(
-    record: &RunState,
-    platform: Platform,
-    id: &str,
-    cleanup: bool,
-) -> Result<Identity> {
-    let invalid = || Error::blocked(format!("invalid recorded {platform} identity for {id}"));
-    let expected = if record.identity_schema == Some(2) {
-        identity(platform, id)
-    } else {
-        if !cleanup
-            || record
-                .identity_schema
-                .is_some_and(|schema| platform == Platform::Windows || schema > 1)
-        {
-            return Err(invalid());
+    #[test]
+    fn claims_and_subsequent_reads_reject_identity_drift() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap();
+        let cfg = Config::load(path.clone(), path.clone()).unwrap();
+        let dir = path.join("runs/fixture");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("state.json");
+        let mut state = RunState::for_test();
+        state.result_dir = path.join("results/fixture");
+        write_json(&file, &state).unwrap();
+        let run = Run::for_cleanup(&cfg, "fixture", false).unwrap();
+        assert!(run.state().is_ok());
+        assert!(run.edit(|s| s.launch_label.clear()).is_err());
+        for name in [
+            pins::TEMPLATE_NAME,
+            pins::TEMPLATE_STAGING_NAME,
+            pins::LINUX_TEMPLATE_NAME,
+            pins::LINUX_TEMPLATE_STAGING_NAME,
+            pins::LINUX_X64_TEMPLATE_NAME,
+            pins::LINUX_X64_TEMPLATE_STAGING_NAME,
+            "exuvia-run-linux-fixture",
+            "exuvia-run-macos-other",
+        ] {
+            state.vm_name = name.into();
+            write_json(&file, &state).unwrap();
+            assert!(run.state().is_err(), "{name}");
         }
-        match platform {
-            Platform::Macos => {
-                let vm = format!("maclab-{id}");
-                if protected_template(&vm) {
-                    return Err(Error::blocked(
-                        "refusing to clean up a pinned Tart template",
-                    ));
-                }
-                // Only records from before the platform field used a lossy label.
-                let label = if record.platform.is_none() {
-                    id.replace('_', "-")
-                } else {
-                    id.to_owned()
-                };
-                Identity {
-                    vm,
-                    label: format!("com.maclab.vm.{label}"),
-                }
-            }
-            Platform::Linux => Identity {
-                vm: format!("maclab-linux-{id}"),
-                label: format!("com.maclab.vm.linux.{id}"),
-            },
-            Platform::Windows => Identity {
-                vm: format!("maclab-windows-{id}"),
-                label: String::new(),
-            },
-        }
-    };
-    if record.vm_name != expected.vm
-        || record
-            .launch_label
-            .as_deref()
-            .map_or(platform != Platform::Windows, |label| {
-                label != expected.label
-            })
-    {
-        return Err(invalid());
+        drop(run);
+        state.vm_name = "exuvia-run-macos-fixture".into();
+        state.launch_label = "com.exuvia.run.macos.other".into();
+        write_json(&file, &state).unwrap();
+        let before = fs::read(&file).unwrap();
+        assert!(Run::for_cleanup(&cfg, "fixture", false).is_err());
+        assert_eq!(fs::read(&file).unwrap(), before);
     }
-    Ok(expected)
 }

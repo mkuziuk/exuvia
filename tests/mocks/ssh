@@ -4,18 +4,18 @@ set -euo pipefail
 joined="$*"
 [[ ${MOCK_SSH_FAIL:-0} != 1 ]] || exit 255
 [[ -z ${MOCK_SSH_SLEEP:-} ]] || /bin/sleep "$MOCK_SSH_SLEEP"
-print -r -- "$joined" >> "${MOCK_MACLAB_ROOT:?}/ssh-commands"
-if [[ ${MOCK_SSH_MISS_ONCE:-0} == 1 && ( ${argv[-1]:-} == /usr/bin/true || ${argv[-1]:-} == '/usr/bin/uname -m && /usr/bin/sw_vers' ) ]]; then
-  [[ -s "$MOCK_MACLAB_ROOT/ssh-probes" ]] || { print -r -- miss > "$MOCK_MACLAB_ROOT/ssh-probes"; exit 255; }
-  print -r -- ready >> "$MOCK_MACLAB_ROOT/ssh-probes"
+print -r -- "$joined" >> "${MOCK_EXUVIA_ROOT:?}/ssh-commands"
+if [[ ${MOCK_SSH_MISS_ONCE:-0} == 1 && ${argv[-1]:-} == '/usr/bin/uname -m && /usr/bin/sw_vers' ]]; then
+  [[ -s "$MOCK_EXUVIA_ROOT/ssh-probes" ]] || { print -r -- miss > "$MOCK_EXUVIA_ROOT/ssh-probes"; exit 255; }
+  print -r -- ready >> "$MOCK_EXUVIA_ROOT/ssh-probes"
 fi
 
-if [[ "$joined" == *'maclab-type-secret.zsh type'* ]]; then
-  /bin/cat > "$MOCK_MACLAB_ROOT/secret-stdin"
-  print -r -- "$joined" > "$MOCK_MACLAB_ROOT/secret-argv"
+if [[ "$joined" == *'exuvia-type-secret.zsh type'* ]]; then
+  /bin/cat > "$MOCK_EXUVIA_ROOT/secret-stdin"
+  print -r -- "$joined" > "$MOCK_EXUVIA_ROOT/secret-argv"
   [[ ${MOCK_SECRET_TYPE_FAIL:-0} != 1 ]] || exit 70
-elif [[ "$joined" == *'maclab-type-secret.zsh clear'* ]]; then
-  print -r -- "$joined" >> "$MOCK_MACLAB_ROOT/secret-clear-argv"
+elif [[ "$joined" == *'exuvia-type-secret.zsh clear'* ]]; then
+  print -r -- "$joined" >> "$MOCK_EXUVIA_ROOT/secret-clear-argv"
   [[ ${MOCK_SECRET_CLEAR_FAIL:-0} != 1 ]] || exit 71
 elif [[ "$joined" == *'/bin/test -S'* ]]; then
   [[ ${MOCK_BRIDGE_FAIL:-0} != 1 ]]
@@ -24,7 +24,7 @@ elif [[ "$joined" == *'bridge status --json'* ]]; then
     print -r -- '{"success":true,"data":{"selected":{"source":"local"}}}'
   else
     printf '{"success":true,"data":{"selected":{"source":"remote","handshake":{"build":"%s (mock)","hostKind":"gui"}}}}\n' \
-      "${MOCK_PEEKABOO_VERSION:-3.9.8}"
+      "${MOCK_PEEKABOO_VERSION:-3.10.0}"
   fi
 elif [[ "$joined" == *'permissions status --json'* && "$joined" != *'--all-sources'* ]]; then
   if [[ ${MOCK_DUPLICATE_PERMISSION:-0} == 1 ]]; then
@@ -42,8 +42,8 @@ elif [[ "$joined" == *'peekaboo list apps --json'* ]]; then
     ]}}'
   fi
 elif [[ "$joined" == *'peekaboo app launch com.apple.finder --wait-until-ready --json'* ]]; then
-  [[ -n ${MOCK_MAC_LOGIN:-} && ! -e "$MOCK_MACLAB_ROOT/finder-open" ]] || exit 1
-  touch "$MOCK_MACLAB_ROOT/finder-open"
+  [[ -n ${MOCK_MAC_LOGIN:-} && ! -e "$MOCK_EXUVIA_ROOT/finder-open" ]] || exit 1
+  touch "$MOCK_EXUVIA_ROOT/finder-open"
   pid=396
   [[ $MOCK_MAC_LOGIN != wrong-pid ]] || pid=397
   printf '{"success":true,"data":{"bundle_id":"com.apple.finder","app_name":"Finder","action":"launch","pid":%s,"is_ready":true}}\n' "$pid"
@@ -55,8 +55,8 @@ elif [[ "$joined" == *'peekaboo see '* ]]; then
       success:true,
       data:{
         screenshot_raw:$image, snapshot_id:"snapshot-login",
-        application_name:"Maclab Fixture",
-        window_title:"Maclab Fixture",
+        application_name:"Exuvia Fixture",
+        window_title:"Exuvia Fixture",
         ui_elements:[
           {id:"elem-secure",is_actionable:true,role_description:"secure text field",bounds:{x:100,y:200,width:300,height:30}},
           {id:"elem-plain",is_actionable:true,role_description:"text field",bounds:{x:100,y:100,width:300,height:30}},
@@ -65,7 +65,7 @@ elif [[ "$joined" == *'peekaboo see '* ]]; then
       }
     }'
   elif [[ "$joined" == *'--mode screen'* ]]; then
-    if [[ -n ${MOCK_MAC_LOGIN:-} && ! -e "$MOCK_MACLAB_ROOT/finder-open" ]]; then
+    if [[ -n ${MOCK_MAC_LOGIN:-} && ! -e "$MOCK_EXUVIA_ROOT/finder-open" ]]; then
       print -r -- '{"success":false,"error":{"code":"WINDOW_NOT_FOUND","message":"Accessibility has no windows or dialogs"}}'
       exit 1
     fi
@@ -73,9 +73,9 @@ elif [[ "$joined" == *'peekaboo see '* ]]; then
     [[ ${MOCK_MAC_LOGIN:-} != lost-focus ]] || app=Terminal
     dialog=false
     elements='[]'
-    if [[ ! -e "$MOCK_MACLAB_ROOT/consent-clicked" && ${MOCK_CONSENT:-none} != none &&
-          ( ${MOCK_CONSENT:-none} != activation || -e "$MOCK_MACLAB_ROOT/activation-attempted" ) &&
-          ( ${MOCK_CONSENT:-none} != install || -e "$MOCK_MACLAB_ROOT/installed" ) ]]; then
+    if [[ ! -e "$MOCK_EXUVIA_ROOT/consent-clicked" && ${MOCK_CONSENT:-none} != none &&
+          ( ${MOCK_CONSENT:-none} != activation || -e "$MOCK_EXUVIA_ROOT/activation-attempted" ) &&
+          ( ${MOCK_CONSENT:-none} != install || -e "$MOCK_EXUVIA_ROOT/installed" ) ]]; then
       app=UserNotificationCenter
       dialog=true
       elements='[{"id":"elem_5","role":"other","label":"“Peekaboo” is requesting to bypass the system private window picker and directly access your screen and audio."},{"id":"elem_4","role":"button","label":"Allow","is_actionable":true}]'
@@ -85,61 +85,61 @@ elif [[ "$joined" == *'peekaboo see '* ]]; then
     jq -cn --arg image "$image" --arg app "$app" --argjson dialog "$dialog" --argjson elements "$elements" \
       '{success:true,data:{screenshot_raw:$image,snapshot_id:"1234-56",application_name:$app,is_dialog:$dialog,ui_elements:$elements}}'
   else
-    jq -cn --arg image "$image" '{success:true,data:{screenshot_raw:$image,snapshot_id:"1234-78",application_name:"Maclab Fixture",
-      window_title:"Maclab Fixture",observation:{target:{window_id:49}},ui_elements:[{id:"elem_2",role:"button",label:"Change state"}]}}'
+    jq -cn --arg image "$image" '{success:true,data:{screenshot_raw:$image,snapshot_id:"1234-78",application_name:"Exuvia Fixture",
+      window_title:"Exuvia Fixture",observation:{target:{window_id:49}},ui_elements:[{id:"elem_2",role:"button",label:"Change state"}]}}'
   fi
 elif [[ "$joined" == *'click --app UserNotificationCenter --on elem_4 --snapshot 1234-56 '* ]]; then
-  touch "$MOCK_MACLAB_ROOT/consent-clicked"
+  touch "$MOCK_EXUVIA_ROOT/consent-clicked"
   print -r -- '{"success":true}'
 elif [[ "$joined" == *'peekaboo click '* ]]; then
-  jq -cn --arg app "${MOCK_MACOS_CLICK_TARGET:-Maclab Fixture}" '{success:true,data:{targetApp:$app,targetWindowId:49}}'
+  jq -cn --arg app "${MOCK_MACOS_CLICK_TARGET:-Exuvia Fixture}" '{success:true,data:{targetApp:$app,targetWindowId:49}}'
 elif [[ "$joined" == *'peekaboo type '* ]]; then
-  touch "$MOCK_MACLAB_ROOT/mac-typed"
+  touch "$MOCK_EXUVIA_ROOT/mac-typed"
   print -r -- '{"success":true}'
 elif [[ "$joined" == *'peekaboo hotkey '* || "$joined" == *'peekaboo press '* ]]; then
-  touch "$MOCK_MACLAB_ROOT/mac-key"
+  touch "$MOCK_EXUVIA_ROOT/mac-key"
   print -r -- '{"success":true,"data":{"success":true,"deliveryMode":"foreground"}}'
 elif [[ "$joined" == *'peekaboo window focus --app '*'--window-id 49 --verify --json'* ]]; then
-  [[ ${MOCK_FINDER_RETRY:-0} != 0 && -e "$MOCK_MACLAB_ROOT/activation-finder" ]] || exit 1
-  touch "$MOCK_MACLAB_ROOT/activation-retry"
+  [[ ${MOCK_FINDER_RETRY:-0} != 0 && -e "$MOCK_EXUVIA_ROOT/activation-finder" ]] || exit 1
+  touch "$MOCK_EXUVIA_ROOT/activation-retry"
   print -r -- '{"success":true}'
 elif [[ "$joined" == *'peekaboo app switch '* && ${MOCK_CONSENT:-none} == activation ]]; then
-  touch "$MOCK_MACLAB_ROOT/activation-attempted"
+  touch "$MOCK_EXUVIA_ROOT/activation-attempted"
   owner=UserNotificationCenter
-  if [[ -e "$MOCK_MACLAB_ROOT/consent-clicked" ]]; then
+  if [[ -e "$MOCK_EXUVIA_ROOT/consent-clicked" ]]; then
     owner=Finder
-    touch "$MOCK_MACLAB_ROOT/activation-finder"
+    touch "$MOCK_EXUVIA_ROOT/activation-finder"
   fi
   jq -cn --arg owner "$owner" '{success:false,error:{message:("App switch verification failed: frontmost is " + $owner)}}'
   exit 1
 elif [[ "$joined" == *'peekaboo app launch '* || "$joined" == *'peekaboo app switch '* ]]; then
-  [[ ${MOCK_CONSENT:-none} != install || -e "$MOCK_MACLAB_ROOT/consent-clicked" ]] || exit 1
-  print -r -- '{"success":true,"data":{"app_name":"Maclab Fixture"}}'
+  [[ ${MOCK_CONSENT:-none} != install || -e "$MOCK_EXUVIA_ROOT/consent-clicked" ]] || exit 1
+  print -r -- '{"success":true,"data":{"app_name":"Exuvia Fixture"}}'
 elif [[ "$joined" == *'peekaboo list windows '* ]]; then
   front=true
-  if [[ ${MOCK_MACOS_BACKGROUND:-0} == 1 || ( ${MOCK_CONSENT:-none} != none && ! -e "$MOCK_MACLAB_ROOT/consent-clicked" ) ]]; then
+  if [[ ${MOCK_MACOS_BACKGROUND:-0} == 1 || ( ${MOCK_CONSENT:-none} != none && ! -e "$MOCK_EXUVIA_ROOT/consent-clicked" ) ]]; then
     front=false
   fi
   window=49
-  if [[ ${MOCK_FINDER_RETRY:-0} != 0 && -e "$MOCK_MACLAB_ROOT/activation-retry" ]]; then
+  if [[ ${MOCK_FINDER_RETRY:-0} != 0 && -e "$MOCK_EXUVIA_ROOT/activation-retry" ]]; then
     front=true
     window=$MOCK_FINDER_RETRY
   fi
   jq -cn --argjson front "$front" --argjson window "$window" --arg duplicate "${MOCK_MACOS_DUPLICATE_WINDOW:-0}" '
-    {window_id:$window,title:"Maclab Fixture",layer:0,isOnScreen:true,isMinimized:false,isFrontmost:$front,isKeyWindow:true,subrole:"AXStandardWindow"} as $w |
+    {window_id:$window,title:"Exuvia Fixture",layer:0,isOnScreen:true,isMinimized:false,isFrontmost:$front,isKeyWindow:true,subrole:"AXStandardWindow"} as $w |
     {success:true,data:{windows:([
       {window_id:48,title:"",layer:0,isOnScreen:true},
       ($w + {window_id:47,isOnScreen:false}),
       ($w + {window_id:46,isMinimized:true}), $w
     ] + (if $duplicate == "1" then [($w + {window_id:50})] else [] end))}}'
 elif [[ "$joined" == *'install-artifact.zsh'* && "$joined" != *'/bin/chmod'* ]]; then
-  [[ ${MOCK_CONSENT:-none} != install ]] || touch "$MOCK_MACLAB_ROOT/installed"
-  print -r -- 'INSTALLED_APP=/Applications/Maclab Fixture.app'
-  print -r -- 'BUNDLE_ID=com.maclab.fixture'
+  [[ ${MOCK_CONSENT:-none} != install ]] || touch "$MOCK_EXUVIA_ROOT/installed"
+  print -r -- 'INSTALLED_APP=/Applications/Exuvia Fixture.app'
+  print -r -- 'BUNDLE_ID=com.exuvia.fixture'
   print -r -- 'SHORT_VERSION=1.0'
   print -r -- 'BUNDLE_VERSION=1'
   print -r -- 'EXECUTABLE=applet'
-  print -r -- '/Applications/Maclab Fixture.app/Contents/MacOS/applet: Mach-O 64-bit executable arm64'
+  print -r -- '/Applications/Exuvia Fixture.app/Contents/MacOS/applet: Mach-O 64-bit executable arm64'
 elif [[ "$joined" == *'/usr/bin/sw_vers'* ]]; then
   [[ "$joined" != *'/usr/bin/uname'* ]] || print -r -- "${MOCK_MACOS_ARCHITECTURE:-arm64}"
   print -r -- 'ProductName: macOS'

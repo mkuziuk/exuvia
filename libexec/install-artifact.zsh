@@ -8,7 +8,7 @@ fi
 
 artifact=$1
 wanted_name=${2:-}
-work_dir=$(mktemp -d /tmp/maclab-install.XXXXXX)
+work_dir=$(mktemp -d /tmp/exuvia-install.XXXXXX)
 mount_point=""
 
 cleanup() {

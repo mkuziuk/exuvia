@@ -27,7 +27,7 @@ fn service(scope: &str) -> Result<String> {
     if scope.len() != 24 || !scope.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Error::blocked("invalid repository secret scope"));
     }
-    Ok(format!("com.maclab.secret.{scope}"))
+    Ok(format!("com.exuvia.secret.{scope}"))
 }
 
 pub fn set(cfg: &Config, repo: &Path, name: &str) -> Result<()> {
@@ -259,7 +259,7 @@ impl<'a> Field<'a> {
         let cfg = &run.config;
         let mut command = match run.platform {
             Platform::Macos => {
-                let helper = "/tmp/maclab-type-secret.zsh";
+                let helper = "/tmp/exuvia-type-secret.zsh";
                 transport::push(run, &cfg.home.join("libexec/type-secret.zsh"), helper)?;
                 transport::remote(run, &["/bin/chmod", "700", helper])?;
                 transport::command(
@@ -280,8 +280,8 @@ impl<'a> Field<'a> {
             Platform::Linux => {
                 let env = linux::desktop_env(run)?;
                 let helper = env_or(
-                    "MACLAB_LINUX_SECRET_HELPER",
-                    "/usr/local/libexec/maclab/type-secret.sh",
+                    "EXUVIA_LINUX_SECRET_HELPER",
+                    "/usr/local/libexec/exuvia/type-secret.sh",
                 );
                 let (x, y) = (self.x.to_string(), self.y.to_string());
                 let mut args: Vec<_> = env.iter().map(String::as_str).collect();
@@ -378,8 +378,7 @@ fn read_snapshot(
         return Err(Error::usage("secret snapshot does not exist"));
     }
     let bytes = std::fs::read(path).map_err(|_| invalid_field())?;
-    if state.install_pending.is_some()
-        || state.launch_token == Some(None)
+    if !state.can_target_form()
         || state.secure_snapshot_sha256.as_deref() != Some(&crate::sha256(bytes.trim_ascii_end()))
     {
         return Err(Error::blocked(
@@ -417,14 +416,7 @@ pub fn action(
     let snapshot = snapshot?;
     let field = Field::select(run.platform, &state, &snapshot, app, element_id)?;
     validate_name(name)?;
-    let scope = state.secret_scope.as_deref();
-    let service = service(scope.unwrap_or_default())?;
-    state.secret_bearing()?; // Fail closed on a malformed omission policy.
-    if state.untracked_credential() {
-        return Err(Error::blocked(
-            "earlier credential fields are unknown. Use cleanup to delete this guest",
-        ));
-    }
+    let service = service(&state.context()?.secret_scope)?;
     video::before_credential(run)?;
     collect::purge(run)?;
     let value = lookup(&run.config, &service, name)?;
@@ -454,6 +446,8 @@ pub fn action(
         Ok(writeln!(io::stdout(), "PASS")?)
     });
     if confirmed.and_then(|_| check_interrupted()).is_err() {
+        // Only a published entry can start a clear. An interruption before
+        // that receipt instead takes the unsafe deletion path in clear().
         clear(run, Some(&field))?;
         let _ = run.event(
             "Credential entry blocked",

@@ -90,8 +90,8 @@ fn see(run: &Run, timeout: u64, args: &[&str]) -> Result<UiOutput> {
     // A no-wait launch has no proven window. A name match alone could
     // resolve to the old process when both instances are still running.
     if state.windows_hwnd == Some(None) {
-        let launched = state.launched_app.as_deref().ok_or_else(invalid)?;
-        if pid.map(|n| n.to_string()).as_deref() != Some(launched) {
+        let launch = state.launch().ok_or_else(invalid)?;
+        if pid.map(|n| n.to_string()).as_ref() != Some(&launch.app) {
             return Err(invalid());
         }
     }
@@ -217,15 +217,7 @@ fn launch(run: &Run, timeout: u64, args: &[&str]) -> Result<UiOutput> {
         "exec"
     };
     let deadline = Instant::now() + Duration::from_secs(timeout);
-    run.modify(|state| {
-        if state.installed_app.as_deref() != Some(executable) {
-            return Err(Error::blocked(
-                "Windows launch requires the current installer token",
-            ));
-        }
-        run.retire_launch(state, true);
-        Ok(())
-    })?;
+    run.modify(|state| state.begin_launch(executable))?;
     let response = bridge(run, timeout, action, &[executable], None);
     if action == "launch" {
         let failed;

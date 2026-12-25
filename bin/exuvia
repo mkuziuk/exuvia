@@ -2,19 +2,19 @@
 # Pin the checkout without changing the app's working directory. Most callers
 # already supply both paths, so the common case only needs shell builtins.
 set -eu
-if [ -z "${MACLAB_HOME:-}" ]; then
+if [ -z "${EXUVIA_HOME:-}" ]; then
   script=$0
   if [ -L "$script" ] || [ "$script" = "${script%/*}" ]; then
     script=$(/usr/bin/readlink -f -- "$script")
   fi
   # The trailing slash protects newlines in the checkout name from $(...).
   home=$(CDPATH= cd -P -- "${script%/*}/.." && printf '%s/' "$PWD")
-  export MACLAB_HOME="${home%/}"
+  export EXUVIA_HOME="${home%/}"
 fi
 
-controller="$MACLAB_HOME/target/release/exuvia"
-if [ -z "${MACLAB_STATE_DIR:-}" ]; then
-  file="$MACLAB_HOME/config/state-dir.local"
+controller="$EXUVIA_HOME/target/release/exuvia"
+if [ -z "${EXUVIA_STATE_DIR:-}" ]; then
+  file="$EXUVIA_HOME/config/state-dir.local"
   if [ -e "$file" ] || [ -L "$file" ]; then
     # The built controller validates configured roots itself. Avoid launching a
     # second shell for each command in an installed checkout.
@@ -22,21 +22,21 @@ if [ -z "${MACLAB_STATE_DIR:-}" ]; then
       exec "$controller" "$@"
     fi
     # state-dir remains available during bootstrap.
-    MACLAB_STATE_DIR=$(/bin/zsh -efuc '
-      source "$MACLAB_HOME/libexec/state-dir.zsh"
-      print -r -- "$MACLAB_STATE_DIR"
+    EXUVIA_STATE_DIR=$(/bin/zsh -efuc '
+      source "$EXUVIA_HOME/libexec/state-dir.zsh"
+      print -r -- "$EXUVIA_STATE_DIR"
     ')
   else
-    MACLAB_STATE_DIR="$MACLAB_HOME/.state"
+    EXUVIA_STATE_DIR="$EXUVIA_HOME/.state"
   fi
-  export MACLAB_STATE_DIR
+  export EXUVIA_STATE_DIR
 fi
 if [ "$#" = 1 ] && [ "$1" = state-dir ]; then
-  printf '%s\n' "$MACLAB_STATE_DIR"
+  printf '%s\n' "$EXUVIA_STATE_DIR"
   exit 0
 fi
 if [ ! -x "$controller" ]; then
-  printf 'BLOCKED: build the Exuvia controller in %s with cargo build --locked --release --target-dir target\n' "$MACLAB_HOME" >&2
+  printf 'BLOCKED: build the Exuvia controller in %s with cargo build --locked --release --target-dir target\n' "$EXUVIA_HOME" >&2
   exit 2
 fi
 exec "$controller" "$@"

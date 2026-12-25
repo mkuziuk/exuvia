@@ -4,11 +4,11 @@
 # also be sourced to test the template reservation and recovery functions.
 if [[ $ZSH_EVAL_CONTEXT == toplevel ]]; then
   set -uo pipefail
-  source "$MACLAB_HOME/config/pins.zsh"
-  : ${MACLAB_JQ_BIN:=/usr/bin/jq}
+  source "$EXUVIA_HOME/config/pins.zsh"
+  : ${EXUVIA_JQ_BIN:=/usr/bin/jq}
 fi
 
-source "$MACLAB_HOME/libexec/template/tart.zsh"
+source "$EXUVIA_HOME/libexec/template/tart.zsh"
 
 fail() {
   print -u2 -r -- "$1"
@@ -16,37 +16,37 @@ fail() {
 }
 
 tart_bin() {
-  if [[ -n ${MACLAB_TART_BIN:-} && -x ${MACLAB_TART_BIN} ]]; then
-    print -r -- "$MACLAB_TART_BIN"
+  if [[ -n ${EXUVIA_TART_BIN:-} && -x ${EXUVIA_TART_BIN} ]]; then
+    print -r -- "$EXUVIA_TART_BIN"
     return
   fi
-  local bundled="$MACLAB_HOME/.tools/tart-$MACLAB_TART_VERSION/tart.app/Contents/MacOS/tart"
+  local bundled="$EXUVIA_HOME/.tools/tart-$EXUVIA_TART_VERSION/tart.app/Contents/MacOS/tart"
   if [[ -x "$bundled" ]]; then
     print -r -- "$bundled"
     return
   fi
   local discovered
   discovered=$(command -v tart 2>/dev/null || true)
-  [[ -n "$discovered" ]] || fail "BLOCKED: Tart is not installed; run $MACLAB_HOME/bin/bootstrap-host" 2
+  [[ -n "$discovered" ]] || fail "BLOCKED: Tart is not installed; run $EXUVIA_HOME/bin/bootstrap-host" 2
   print -r -- "$discovered"
 }
 
-typeset -gr MACLAB_LINUX_UI=${MACLAB_LINUX_UI:-/usr/local/bin/maclab-linux-ui}
+typeset -gr EXUVIA_LINUX_UI=${EXUVIA_LINUX_UI:-/usr/local/bin/exuvia-linux-ui}
 
 # Pick one immutable profile from new-run's recorded choice or an explicit
 # template command. Both profiles share the Linux VM slot.
-if [[ ${MACLAB_SELECTED_LINUX_X64:-false} == true ]]; then
+if [[ ${EXUVIA_SELECTED_LINUX_X64:-false} == true ]]; then
   typeset -gr LINUX_TEMPLATE_KIND=linux-x64 LINUX_TEMPLATE_FLAG=' --linux-x64'
-  typeset -gr LINUX_TEMPLATE_NAME=$MACLAB_LINUX_X64_TEMPLATE_NAME
-  typeset -gr LINUX_TEMPLATE_STAGING_NAME=$MACLAB_LINUX_X64_TEMPLATE_STAGING_NAME
-  typeset -gra LINUX_RUNTIME_ARGS=(--rosetta=maclab-rosetta)
+  typeset -gr LINUX_TEMPLATE_NAME=$EXUVIA_LINUX_X64_TEMPLATE_NAME
+  typeset -gr LINUX_TEMPLATE_STAGING_NAME=$EXUVIA_LINUX_X64_TEMPLATE_STAGING_NAME
+  typeset -gra LINUX_RUNTIME_ARGS=(--rosetta=exuvia-rosetta)
 else
   typeset -gr LINUX_TEMPLATE_KIND=linux LINUX_TEMPLATE_FLAG=''
-  typeset -gr LINUX_TEMPLATE_NAME=$MACLAB_LINUX_TEMPLATE_NAME
-  typeset -gr LINUX_TEMPLATE_STAGING_NAME=$MACLAB_LINUX_TEMPLATE_STAGING_NAME
+  typeset -gr LINUX_TEMPLATE_NAME=$EXUVIA_LINUX_TEMPLATE_NAME
+  typeset -gr LINUX_TEMPLATE_STAGING_NAME=$EXUVIA_LINUX_TEMPLATE_STAGING_NAME
   typeset -gra LINUX_RUNTIME_ARGS=()
 fi
-typeset -gr LINUX_TEMPLATE_MANIFEST="${MACLAB_STATE_DIR:A}/template-manifest-$LINUX_TEMPLATE_KIND.json"
+typeset -gr LINUX_TEMPLATE_MANIFEST="${EXUVIA_STATE_DIR:A}/template-manifest-$LINUX_TEMPLATE_KIND.json"
 
 linux_env_prefix() {
   local uid=$1
@@ -64,11 +64,11 @@ platform_has_vm() {
 
 linux_verified_manifest() {
   local manifest=$1 template=$2 kind=$3
-  "$MACLAB_JQ_BIN" -e \
+  "$EXUVIA_JQ_BIN" -e \
     --arg template "$template" \
-    --arg source "$MACLAB_UBUNTU_SOURCE" \
-    --arg tart "$MACLAB_TART_VERSION" \
-    --arg display "$MACLAB_LINUX_DISPLAY" \
+    --arg source "$EXUVIA_UBUNTU_SOURCE" \
+    --arg tart "$EXUVIA_TART_VERSION" \
+    --arg display "$EXUVIA_LINUX_DISPLAY" \
     --arg profile "$kind" \
     '.template == $template and .source == $source and .tart_version == $tart
      and .display == $display and .architecture == "aarch64"
@@ -81,20 +81,25 @@ linux_verified_manifest() {
 }
 
 linux_template_paths() {
-  typeset -g LINUX_TEMPLATE_DIR="$MACLAB_STATE_DIR/template-$LINUX_TEMPLATE_KIND"
+  typeset -g LINUX_TEMPLATE_DIR="$EXUVIA_STATE_DIR/template-$LINUX_TEMPLATE_KIND"
   typeset -g LINUX_TEMPLATE_KNOWN_HOSTS="$LINUX_TEMPLATE_DIR/known_hosts"
-  typeset -g LINUX_TEMPLATE_LABEL="com.maclab.template.$LINUX_TEMPLATE_KIND.staging"
-  mkdir -p "$LINUX_TEMPLATE_DIR" "$MACLAB_STATE_DIR/template-linux" "$MACLAB_STATE_DIR/active"
+  typeset -g LINUX_TEMPLATE_LABEL="com.exuvia.template.$LINUX_TEMPLATE_KIND.staging"
+  mkdir -p "$LINUX_TEMPLATE_DIR" "$EXUVIA_STATE_DIR/template-linux" "$EXUVIA_STATE_DIR/active"
   touch "$LINUX_TEMPLATE_KNOWN_HOSTS"
   chmod 600 "$LINUX_TEMPLATE_KNOWN_HOSTS"
 }
 
 linux_template_claim_lock() {
+  [[ ! -L "$EXUVIA_STATE_DIR/active" && ! -L "$EXUVIA_STATE_DIR/active/linux" &&
+     ! -L "$EXUVIA_STATE_DIR/template-linux" && ! -L "$EXUVIA_STATE_DIR/template-$LINUX_TEMPLATE_KIND" &&
+     ! -L "$EXUVIA_STATE_DIR/template-linux/command-lock" && ! -L "$EXUVIA_STATE_DIR/template-linux/command-lock/owner" &&
+     ! -L "$EXUVIA_STATE_DIR/template-$LINUX_TEMPLATE_KIND/known_hosts" ]] \
+    || fail "BLOCKED: unsafe Linux template state directory" 2
   linux_template_paths
   typeset -g LINUX_TEMPLATE_LOCK_OWNER='template:linux'
   typeset -g LINUX_TEMPLATE_RESUMING=false
   typeset -g LINUX_TEMPLATE_COMMAND_OWNER="template-linux-command-$$"
-  typeset -g LINUX_TEMPLATE_COMMAND_LOCK="$MACLAB_STATE_DIR/template-linux/command-lock"
+  typeset -g LINUX_TEMPLATE_COMMAND_LOCK="$EXUVIA_STATE_DIR/template-linux/command-lock"
   if ! /bin/mkdir "$LINUX_TEMPLATE_COMMAND_LOCK" 2>/dev/null; then
     local command_owner=unknown
     [[ -f "$LINUX_TEMPLATE_COMMAND_LOCK/owner" ]] && command_owner=$(<"$LINUX_TEMPLATE_COMMAND_LOCK/owner")
@@ -104,12 +109,12 @@ linux_template_claim_lock() {
   # In zsh an EXIT trap installed here fires when this helper returns. Keep
   # the command lock through provisioning or verification in the caller.
   trap 'linux_template_release_command' EXIT
-  local lock="$MACLAB_STATE_DIR/active/linux" owner=unknown profile=linux
+  local lock="$EXUVIA_STATE_DIR/active/linux" owner=unknown profile
   if ! /bin/mkdir "$lock" 2>/dev/null; then
-    [[ -f "$lock/owner" ]] && owner=$(<"$lock/owner")
+    [[ -f "$lock/owner" && ! -L "$lock/owner" ]] && owner=$(<"$lock/owner")
     [[ "$owner" == "$LINUX_TEMPLATE_LOCK_OWNER" ]] || fail "BLOCKED: Linux run $owner owns the platform lock" 2
-    # A reservation made before profiles existed belongs to native Linux.
-    [[ ! -f "$lock/profile" ]] || profile=$(<"$lock/profile")
+    [[ -f "$lock/profile" && ! -L "$lock/profile" ]] || fail "BLOCKED: missing or unsafe Linux template profile" 2
+    profile=$(<"$lock/profile")
     [[ "$profile" == "$LINUX_TEMPLATE_KIND" ]] || fail "BLOCKED: finish the pending $profile template first" 2
     typeset -g LINUX_TEMPLATE_RESUMING=true
   else
@@ -149,12 +154,12 @@ linux_template_write_initial_askpass() {
 }
 
 linux_template_public_key_basename() {
-  print -r -- "${MACLAB_SSH_KEY:t}.pub"
+  print -r -- "${EXUVIA_SSH_KEY:t}.pub"
 }
 
 linux_template_release_reservation() {
-  local lock="$MACLAB_STATE_DIR/active/linux" owner=""
-  [[ -f "$lock/owner" ]] && owner=$(<"$lock/owner")
+  local lock="$EXUVIA_STATE_DIR/active/linux" owner=""
+  [[ ! -L "$EXUVIA_STATE_DIR/active" && ! -L "$lock" && ! -L "$lock/owner" && -f "$lock/owner" ]] && owner=$(<"$lock/owner")
   if [[ -n ${LINUX_TEMPLATE_LOCK_OWNER:-} && "$owner" == "$LINUX_TEMPLATE_LOCK_OWNER" ]]; then
     /bin/rm -f "$lock/profile" "$lock/owner"
     /bin/rmdir "$lock" 2>/dev/null || true
@@ -162,16 +167,15 @@ linux_template_release_reservation() {
 }
 
 linux_template_reject() {
-  # Keep a pinned prepare-to-verify handoff on a mistyped retry. A legacy
-  # unprofiled reservation still follows its original preflight cleanup rule.
-  if [[ "$LINUX_TEMPLATE_RESUMING" != true || ! -f "$MACLAB_STATE_DIR/active/linux/profile" ]]; then
+  # Keep a pinned prepare-to-verify handoff on a mistyped retry.
+  if [[ "$LINUX_TEMPLATE_RESUMING" != true ]]; then
     linux_template_release_reservation
   fi
   fail "BLOCKED: $1" 2
 }
 
 linux_template_ssh_args() {
-  printf '%s\n' -i "$MACLAB_SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=8 \
+  printf '%s\n' -i "$EXUVIA_SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=8 \
     -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
     -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$LINUX_TEMPLATE_KNOWN_HOSTS"
 }
@@ -183,31 +187,25 @@ linux_template_ssh() {
   local quoted="" arg
   options=("${(@f)$(linux_template_ssh_args)}")
   for arg in "$@"; do quoted+="${(q)arg} "; done
-  "$MACLAB_SSH_BIN" "${options[@]}" "admin@$ip" "$quoted"
+  "$EXUVIA_SSH_BIN" "${options[@]}" "admin@$ip" "$quoted"
 }
 
 linux_template_start() {
   local binary=$1 graphics=${2:-false}
-  "$MACLAB_LAUNCHCTL_BIN" remove "$LINUX_TEMPLATE_LABEL" >/dev/null 2>&1 || true
   local -a args
   args=(run --no-audio --no-clipboard)
   [[ "$graphics" == true ]] || args+=(--no-graphics)
   args+=("${LINUX_RUNTIME_ARGS[@]}" "$LINUX_TEMPLATE_STAGING_NAME")
-  "$MACLAB_LAUNCHCTL_BIN" enable "gui/$(id -u)/$LINUX_TEMPLATE_LABEL" >/dev/null 2>&1 || return 1
-  "$MACLAB_LAUNCHCTL_BIN" submit -l "$LINUX_TEMPLATE_LABEL" \
-    -o "$LINUX_TEMPLATE_DIR/tart.stdout.log" -e "$LINUX_TEMPLATE_DIR/tart.stderr.log" -- "$binary" "${args[@]}" \
-    || return 1
+  tart_template_launch "$EXUVIA_LAUNCHCTL_BIN" "$LINUX_TEMPLATE_LABEL" "$LINUX_TEMPLATE_DIR" "$binary" "${args[@]}" || return 1
   typeset -g LINUX_TEMPLATE_VM_STARTED=true
-  "$MACLAB_LAUNCHCTL_BIN" disable "gui/$(id -u)/$LINUX_TEMPLATE_LABEL" >/dev/null 2>&1 || true
   return 0
 }
 
 linux_template_stop() {
   local binary=$1
-  "$MACLAB_LAUNCHCTL_BIN" disable "gui/$(id -u)/$LINUX_TEMPLATE_LABEL" >/dev/null 2>&1 || true
   # Let Ubuntu flush pending writes before unloading the process running Tart.
   "$binary" stop "$LINUX_TEMPLATE_STAGING_NAME" --timeout 120 >/dev/null 2>&1 || true
-  "$MACLAB_LAUNCHCTL_BIN" remove "$LINUX_TEMPLATE_LABEL" >/dev/null 2>&1 || true
+  "$EXUVIA_LAUNCHCTL_BIN" remove "$LINUX_TEMPLATE_LABEL" >/dev/null 2>&1 || true
   tart_template_wait_stopped "$binary" "$LINUX_TEMPLATE_STAGING_NAME" "${2:-}" || return 1
   typeset -g LINUX_TEMPLATE_VM_STARTED=false
   return 0
@@ -220,13 +218,13 @@ linux_template_preserve_staging() {
   local binary=$1 staging=$LINUX_TEMPLATE_STAGING_NAME backup
   [[ "$LINUX_TEMPLATE_RESUMING" == true ]] || return 2
   backup="$staging-interrupted-$(date -u +%Y%m%dT%H%M%SZ)"
-  "$binary" list --source local --format json | "$MACLAB_JQ_BIN" -e \
+  "$binary" list --source local --format json | "$EXUVIA_JQ_BIN" -e \
     --arg staging "$staging" --arg backup "$backup" '
       type == "array" and all(.[]; .Name != $backup) and
       ([.[] | select(.Name == $staging)] | length == 1 and .[0].Running == false)
     ' >/dev/null || return 2
   "$binary" rename "$staging" "$backup" || return 2
-  "$binary" list --source local --format json | "$MACLAB_JQ_BIN" -e \
+  "$binary" list --source local --format json | "$EXUVIA_JQ_BIN" -e \
     --arg staging "$staging" --arg backup "$backup" '
       type == "array" and all(.[]; .Name != $staging) and
       ([.[] | select(.Name == $backup)] | length == 1 and .[0].Running == false)
@@ -236,7 +234,7 @@ linux_template_preserve_staging() {
 
 platform_template_prepare() {
   local replace=${1:-false} fresh_staging=${2:-false}
-  "$MACLAB_HOME/bin/bootstrap-host" --platform linux || fail "BLOCKED: Linux host bootstrap failed" 2
+  "$EXUVIA_HOME/bin/bootstrap-host" --platform linux || fail "BLOCKED: Linux host bootstrap failed" 2
   linux_template_claim_lock
   trap 'linux_template_release_command' EXIT
   trap 'exit 130' INT
@@ -270,11 +268,11 @@ platform_template_prepare() {
   if (( staging_status == 1 )); then
     # A verified local desktop avoids another full Ubuntu GNOME download.
     # The clone gets a new MAC and still goes through provisioning and proof.
-    local source_image=$MACLAB_UBUNTU_SOURCE
-    if [[ "$LINUX_TEMPLATE_KIND" == linux-x64 && -f "$MACLAB_STATE_DIR/template-manifest-linux.json" ]]; then
-      if platform_has_vm "$MACLAB_LINUX_TEMPLATE_NAME" &&
-        linux_verified_manifest "$MACLAB_STATE_DIR/template-manifest-linux.json" "$MACLAB_LINUX_TEMPLATE_NAME" linux; then
-        source_image=$MACLAB_LINUX_TEMPLATE_NAME
+    local source_image=$EXUVIA_UBUNTU_SOURCE
+    if [[ "$LINUX_TEMPLATE_KIND" == linux-x64 && -f "$EXUVIA_STATE_DIR/template-manifest-linux.json" ]]; then
+      if platform_has_vm "$EXUVIA_LINUX_TEMPLATE_NAME" &&
+        linux_verified_manifest "$EXUVIA_STATE_DIR/template-manifest-linux.json" "$EXUVIA_LINUX_TEMPLATE_NAME" linux; then
+        source_image=$EXUVIA_LINUX_TEMPLATE_NAME
       fi
     fi
     "$binary" clone "$source_image" "$LINUX_TEMPLATE_STAGING_NAME" \
@@ -283,22 +281,22 @@ platform_template_prepare() {
     # earlier staging generation, never to the fresh clone.
     : > "$LINUX_TEMPLATE_KNOWN_HOSTS" || fail "BLOCKED: cannot initialize Linux staging host keys" 2
     "$binary" set "$LINUX_TEMPLATE_STAGING_NAME" --cpu 4 --memory 8192 \
-      --display "$MACLAB_LINUX_DISPLAY" --no-display-refit --random-mac \
+      --display "$EXUVIA_LINUX_DISPLAY" --no-display-refit --random-mac \
       || fail "BLOCKED: could not configure the Linux staging VM" 2
   fi
   trap 'linux_template_command_cleanup' EXIT
   linux_template_start "$binary" false || fail "BLOCKED: could not start the Linux staging VM" 2
-  ip=$("$binary" ip "$LINUX_TEMPLATE_STAGING_NAME" --wait "$MACLAB_VM_TIMEOUT_SECONDS") \
+  ip=$("$binary" ip "$LINUX_TEMPLATE_STAGING_NAME" --wait "$EXUVIA_VM_TIMEOUT_SECONDS") \
     || fail "BLOCKED: Linux staging VM did not receive an IP" 2
 
-  askpass=$(mktemp /tmp/maclab-linux-askpass.XXXXXX)
+  askpass=$(mktemp /tmp/exuvia-linux-askpass.XXXXXX)
   typeset -g LINUX_TEMPLATE_ASKPASS=$askpass
   linux_template_write_initial_askpass "$askpass"
   local -a password_args key_args
   password_args=(-o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 \
     -o ConnectTimeout=8 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
     -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$LINUX_TEMPLATE_KNOWN_HOSTS")
-  deadline=$(( SECONDS + MACLAB_SSH_TIMEOUT_SECONDS ))
+  deadline=$(( SECONDS + EXUVIA_SSH_TIMEOUT_SECONDS ))
   while true; do
     if linux_template_ssh "$ip" /usr/bin/true >/dev/null 2>&1; then
       provisioning_uses_key=true
@@ -306,7 +304,7 @@ platform_template_prepare() {
       break
     fi
     if DISPLAY=dummy SSH_ASKPASS_REQUIRE=force SSH_ASKPASS="$askpass" \
-      "$MACLAB_SSH_BIN" "${password_args[@]}" "admin@$ip" /usr/bin/true </dev/null >/dev/null 2>&1; then
+      "$EXUVIA_SSH_BIN" "${password_args[@]}" "admin@$ip" /usr/bin/true </dev/null >/dev/null 2>&1; then
       break
     fi
     (( SECONDS < deadline )) || fail "BLOCKED: initial Linux SSH did not become ready" 2
@@ -315,22 +313,22 @@ platform_template_prepare() {
   local item
   local -a provision_files=() provision_args
   provision_args=(/bin/bash /tmp/provision-template.sh "/tmp/$(linux_template_public_key_basename)"
-    /tmp/maclab-linux-ui.py /tmp/install-artifact.sh /tmp/type-secret.sh)
+    /tmp/exuvia-linux-ui.py /tmp/install-artifact.sh /tmp/type-secret.sh)
   if [[ "$LINUX_TEMPLATE_KIND" == linux-x64 ]]; then
-    provision_files+=("$MACLAB_HOME/libexec/template/linux/provision-x64.sh")
+    provision_files+=("$EXUVIA_HOME/libexec/template/linux/provision-x64.sh")
     provision_args+=(/tmp/provision-x64.sh)
   fi
-  for item in "$MACLAB_SSH_KEY.pub" \
-    "$MACLAB_HOME/libexec/guest/linux/provision-template.sh" \
-    "$MACLAB_HOME/libexec/guest/linux/maclab-linux-ui.py" \
-    "$MACLAB_HOME/libexec/guest/linux/install-artifact.sh" \
-    "$MACLAB_HOME/libexec/guest/linux/type-secret.sh" "${provision_files[@]}"; do
+  for item in "$EXUVIA_SSH_KEY.pub" \
+    "$EXUVIA_HOME/libexec/guest/linux/provision-template.sh" \
+    "$EXUVIA_HOME/libexec/guest/linux/exuvia-linux-ui.py" \
+    "$EXUVIA_HOME/libexec/guest/linux/install-artifact.sh" \
+    "$EXUVIA_HOME/libexec/guest/linux/type-secret.sh" "${provision_files[@]}"; do
     if [[ "$provisioning_uses_key" == true ]]; then
-      "$MACLAB_SCP_BIN" "${key_args[@]}" -- "$item" "admin@$ip:/tmp/${item:t}" \
+      "$EXUVIA_SCP_BIN" "${key_args[@]}" -- "$item" "admin@$ip:/tmp/${item:t}" \
         || fail "BLOCKED: could not transfer Linux provisioning input ${item:t}" 2
     else
       DISPLAY=dummy SSH_ASKPASS_REQUIRE=force SSH_ASKPASS="$askpass" \
-        "$MACLAB_SCP_BIN" "${password_args[@]}" -- "$item" "admin@$ip:/tmp/${item:t}" </dev/null \
+        "$EXUVIA_SCP_BIN" "${password_args[@]}" -- "$item" "admin@$ip:/tmp/${item:t}" </dev/null \
         || fail "BLOCKED: could not transfer Linux provisioning input ${item:t}" 2
     fi
   done
@@ -340,21 +338,21 @@ platform_template_prepare() {
   else
     local remote_command="${(j: :)${(q)provision_args[@]}}"
     DISPLAY=dummy SSH_ASKPASS_REQUIRE=force SSH_ASKPASS="$askpass" \
-      "$MACLAB_SSH_BIN" "${password_args[@]}" "admin@$ip" "$remote_command" </dev/null \
+      "$EXUVIA_SSH_BIN" "${password_args[@]}" "admin@$ip" "$remote_command" </dev/null \
       || fail "BLOCKED: Linux guest provisioning failed" 2
   fi
 
   linux_template_stop "$binary" || fail "BLOCKED: could not stop the provisioned Linux staging VM" 2
   linux_template_start "$binary" false || fail "BLOCKED: could not restart the provisioned Linux staging VM" 2
-  ip=$("$binary" ip "$LINUX_TEMPLATE_STAGING_NAME" --wait "$MACLAB_VM_TIMEOUT_SECONDS") \
+  ip=$("$binary" ip "$LINUX_TEMPLATE_STAGING_NAME" --wait "$EXUVIA_VM_TIMEOUT_SECONDS") \
     || fail "BLOCKED: provisioned Linux staging VM did not receive an IP" 2
-  deadline=$(( SECONDS + MACLAB_SSH_TIMEOUT_SECONDS ))
+  deadline=$(( SECONDS + EXUVIA_SSH_TIMEOUT_SECONDS ))
   until linux_template_ssh "$ip" /usr/bin/true >/dev/null 2>&1; do
     (( SECONDS < deadline )) || fail "BLOCKED: key-only Linux SSH did not become ready" 2
     /bin/sleep 2
   done
   if DISPLAY=dummy SSH_ASKPASS_REQUIRE=force SSH_ASKPASS="$askpass" \
-    "$MACLAB_SSH_BIN" "${password_args[@]}" "admin@$ip" /usr/bin/true </dev/null >/dev/null 2>&1; then
+    "$EXUVIA_SSH_BIN" "${password_args[@]}" "admin@$ip" /usr/bin/true </dev/null >/dev/null 2>&1; then
     fail "BLOCKED: Linux template still accepts password SSH" 2
   fi
   /bin/rm -f "$askpass"
@@ -364,9 +362,9 @@ platform_template_prepare() {
   trap - EXIT INT TERM
   print -r -- "PASS: Linux staging template provisioned"
   if [[ "$replace" == true ]]; then
-    print -r -- "NEXT=$MACLAB_HOME/bin/exuvia template verify --platform linux$LINUX_TEMPLATE_FLAG --replace"
+    print -r -- "NEXT=$EXUVIA_HOME/bin/exuvia template verify --platform linux$LINUX_TEMPLATE_FLAG --replace"
   else
-    print -r -- "NEXT=$MACLAB_HOME/bin/exuvia template verify --platform linux$LINUX_TEMPLATE_FLAG"
+    print -r -- "NEXT=$EXUVIA_HOME/bin/exuvia template verify --platform linux$LINUX_TEMPLATE_FLAG"
   fi
 }
 
@@ -395,15 +393,15 @@ platform_template_verify() {
     "$LINUX_TEMPLATE_DIR/linux-ui-health.json"
   trap 'linux_template_command_cleanup' EXIT
   linux_template_start "$binary" false || fail "BLOCKED: could not start the Linux staging VM" 2
-  ip=$("$binary" ip "$LINUX_TEMPLATE_STAGING_NAME" --wait "$MACLAB_VM_TIMEOUT_SECONDS") \
+  ip=$("$binary" ip "$LINUX_TEMPLATE_STAGING_NAME" --wait "$EXUVIA_VM_TIMEOUT_SECONDS") \
     || fail "BLOCKED: Linux staging VM did not receive an IP" 2
-  local deadline=$(( SECONDS + MACLAB_SSH_TIMEOUT_SECONDS ))
+  local deadline=$(( SECONDS + EXUVIA_SSH_TIMEOUT_SECONDS ))
   until linux_template_ssh "$ip" /usr/bin/true >/dev/null 2>&1; do
     (( SECONDS < deadline )) || fail "BLOCKED: Linux staging SSH did not become ready" 2
     /bin/sleep 2
   done
   # A partially upgraded staging guest must never replace a usable image.
-  updated_at=$(linux_template_ssh "$ip" /bin/bash -s -- /usr/local/libexec/maclab/updated-at <<'UPDATES'
+  updated_at=$(linux_template_ssh "$ip" /bin/bash -s -- /usr/local/libexec/exuvia/updated-at <<'UPDATES'
 set -euo pipefail
 audit=$(/usr/bin/dpkg --audit)
 [[ -z $audit ]] || { echo 'Unconfigured packages remain' >&2; exit 1; }
@@ -417,9 +415,9 @@ UPDATES
   uid=$(linux_template_ssh "$ip" /usr/bin/id -u admin)
   local -a env_prefix
   env_prefix=("${(@f)$(linux_env_prefix "$uid")}")
-  deadline=$(( SECONDS + MACLAB_SSH_TIMEOUT_SECONDS ))
+  deadline=$(( SECONDS + EXUVIA_SSH_TIMEOUT_SECONDS ))
   while true; do
-    if health=$(linux_template_ssh "$ip" "${env_prefix[@]}" "$MACLAB_LINUX_UI" health --json \
+    if health=$(linux_template_ssh "$ip" "${env_prefix[@]}" "$EXUVIA_LINUX_UI" health --json \
       2> "$LINUX_TEMPLATE_DIR/linux-ui-health.stderr"); then
       break
     fi
@@ -427,68 +425,68 @@ UPDATES
     /bin/sleep 2
   done
   print -r -- "$health" > "$LINUX_TEMPLATE_DIR/linux-ui-health.json"
-  print -r -- "$health" | "$MACLAB_JQ_BIN" -e --arg display "$MACLAB_LINUX_DISPLAY" \
+  print -r -- "$health" | "$EXUVIA_JQ_BIN" -e --arg display "$EXUVIA_LINUX_DISPLAY" \
     '.success == true and .data.atspi and .data.capture and .data.input and .data.session_type == "x11" and .data.resolution == $display' >/dev/null \
     || fail "BLOCKED: Linux UI health verification failed" 2
   local -a options
   options=("${(@f)$(linux_template_ssh_args)}")
   if [[ "$LINUX_TEMPLATE_KIND" == linux-x64 ]]; then
-    local lib=/usr/local/libexec/maclab sample="$LINUX_TEMPLATE_DIR/fixture-amd64.deb"
+    local lib=/usr/local/libexec/exuvia sample="$LINUX_TEMPLATE_DIR/fixture-amd64.deb"
     proof=$(linux_template_ssh "$ip" "$lib/check-linux-x64") \
-      && [[ "$proof" == maclab-rosetta-x86_64 ]] || fail "BLOCKED: Linux translation failed after reboot" 2
+      && [[ "$proof" == exuvia-rosetta-x86_64 ]] || fail "BLOCKED: Linux translation failed after reboot" 2
     fixture="$lib/l3afpad"
-    env_prefix+=(MACLAB_RUN_ID=template-x64-proof)
+    env_prefix+=(EXUVIA_RUN_ID=template-x64-proof)
     fixture_sha=$(linux_template_ssh "$ip" /usr/bin/sha256sum "$lib/fixture-amd64.deb" | /usr/bin/awk '{ print $1 }') \
       || fail "BLOCKED: could not read the x64 fixture checksum" 2
     typeset -g LINUX_TEMPLATE_SAMPLE_TMP
     LINUX_TEMPLATE_SAMPLE_TMP=$(mktemp "$sample.XXXXXX") || fail "BLOCKED: cannot stage x64 fixture" 2
-    "$MACLAB_SCP_BIN" "${options[@]}" -- "admin@$ip:$lib/fixture-amd64.deb" "$LINUX_TEMPLATE_SAMPLE_TMP" \
+    "$EXUVIA_SCP_BIN" "${options[@]}" -- "admin@$ip:$lib/fixture-amd64.deb" "$LINUX_TEMPLATE_SAMPLE_TMP" \
       && [[ "$fixture_sha" =~ '^[0-9a-f]{64}$' && "$fixture_sha" == "$(/usr/bin/shasum -a 256 "$LINUX_TEMPLATE_SAMPLE_TMP" | /usr/bin/awk '{ print $1 }')" ]] \
       || fail "BLOCKED: failed to verify the x64 fixture transfer" 2
   fi
-  linux_template_ssh "$ip" "${env_prefix[@]}" "$MACLAB_LINUX_UI" app launch "exec:$fixture" --wait-until-ready --json \
+  linux_template_ssh "$ip" "${env_prefix[@]}" "$EXUVIA_LINUX_UI" app launch "exec:$fixture" --wait-until-ready --json \
     > "$LINUX_TEMPLATE_DIR/fixture-launch.json" || fail "BLOCKED: Linux UI fixture did not launch" 2
   if [[ "$LINUX_TEMPLATE_KIND" == linux-x64 ]]; then
-    app=$("$MACLAB_JQ_BIN" -er 'select(.success == true) | .data.app | select(ascii_downcase == "l3afpad")' \
+    app=$("$EXUVIA_JQ_BIN" -er 'select(.success == true) | .data.app | select(ascii_downcase == "l3afpad")' \
       "$LINUX_TEMPLATE_DIR/fixture-launch.json") || fail "BLOCKED: unexpected x64 fixture application" 2
   fi
   local field window
-  linux_template_ssh "$ip" "${env_prefix[@]}" "$MACLAB_LINUX_UI" search --role text --app "$app" --json \
+  linux_template_ssh "$ip" "${env_prefix[@]}" "$EXUVIA_LINUX_UI" search --role text --app "$app" --json \
     > "$LINUX_TEMPLATE_DIR/fixture-search.json" \
-    && field=$("$MACLAB_JQ_BIN" -er 'select(.success == true) | .data.element |
+    && field=$("$EXUVIA_JQ_BIN" -er 'select(.success == true) | .data.element |
       select(.role == "text" and .is_actionable == true) | .id | select(test("^atspi:0(/[0-9]+)+$"))' \
       "$LINUX_TEMPLATE_DIR/fixture-search.json") \
     || fail "BLOCKED: Linux editor has no unique editable control" 2
-  linux_template_ssh "$ip" "${env_prefix[@]}" "$MACLAB_LINUX_UI" click --element-id "$field" --app "$app" --json \
+  linux_template_ssh "$ip" "${env_prefix[@]}" "$EXUVIA_LINUX_UI" click --element-id "$field" --app "$app" --json \
     > "$LINUX_TEMPLATE_DIR/fixture-click.json" \
-    && "$MACLAB_JQ_BIN" -e --arg field "$field" '.success == true and .data.action == "click" and .data.element_id == $field' \
+    && "$EXUVIA_JQ_BIN" -e --arg field "$field" '.success == true and .data.action == "click" and .data.element_id == $field' \
       "$LINUX_TEMPLATE_DIR/fixture-click.json" >/dev/null \
     || fail "BLOCKED: Linux editor field did not receive focus" 2
-  linux_template_ssh "$ip" "${env_prefix[@]}" "$MACLAB_LINUX_UI" type 'maclab linux ui proof' --app "$app" --json \
+  linux_template_ssh "$ip" "${env_prefix[@]}" "$EXUVIA_LINUX_UI" type 'exuvia linux ui proof' --app "$app" --json \
     > "$LINUX_TEMPLATE_DIR/fixture-type.json" || fail "BLOCKED: Linux UI fixture input failed" 2
-  see_json=$(linux_template_ssh "$ip" "${env_prefix[@]}" "$MACLAB_LINUX_UI" see --app "$app" --json --path /tmp/maclab-linux-proof.png) \
+  see_json=$(linux_template_ssh "$ip" "${env_prefix[@]}" "$EXUVIA_LINUX_UI" see --app "$app" --json --path /tmp/exuvia-linux-proof.png) \
     || fail "BLOCKED: Linux UI fixture capture failed" 2
   print -r -- "$see_json" > "$LINUX_TEMPLATE_DIR/fixture-see.json"
-  "$MACLAB_JQ_BIN" -es 'length == 3 and all(.[]; .success == true)' \
+  "$EXUVIA_JQ_BIN" -es 'length == 3 and all(.[]; .success == true)' \
     "$LINUX_TEMPLATE_DIR"/fixture-{launch,type,see}.json >/dev/null \
     || fail "BLOCKED: invalid Linux GUI proof" 2
-  "$MACLAB_SCP_BIN" "${options[@]}" -- "admin@$ip:/tmp/maclab-linux-proof.png" "$LINUX_TEMPLATE_DIR/fixture.png" \
+  "$EXUVIA_SCP_BIN" "${options[@]}" -- "admin@$ip:/tmp/exuvia-linux-proof.png" "$LINUX_TEMPLATE_DIR/fixture.png" \
     || fail "BLOCKED: Linux UI proof could not be pulled" 2
   [[ -s "$LINUX_TEMPLATE_DIR/fixture.png" ]] || fail "BLOCKED: Linux fixture capture is empty" 2
   resolution=$(/usr/bin/sips -g pixelWidth -g pixelHeight "$LINUX_TEMPLATE_DIR/fixture.png" 2>/dev/null | \
     /usr/bin/awk '/pixelWidth/{w=$2}/pixelHeight/{h=$2}END{print w "x" h}')
   [[ "$resolution" == <1->x<1-> ]] || fail "BLOCKED: Linux fixture capture dimensions are unreadable" 2
-  window=$("$MACLAB_JQ_BIN" -er --arg app "$app" '
-    .data | select(.app == $app and .image_path == "/tmp/maclab-linux-proof.png") |
+  window=$("$EXUVIA_JQ_BIN" -er --arg app "$app" '
+    .data | select(.app == $app and .image_path == "/tmp/exuvia-linux-proof.png") |
     .window_id | select(test("^atspi:0(/[0-9]+)+$"))' "$LINUX_TEMPLATE_DIR/fixture-see.json") \
     || fail "BLOCKED: Linux fixture window could not be identified" 2
   proof=$(linux_template_ssh "$ip" "${env_prefix[@]}" /usr/bin/python3 - "$app" "$window" \
-    < "$MACLAB_HOME/libexec/template/linux/verify-editor.py") \
+    < "$EXUVIA_HOME/libexec/template/linux/verify-editor.py") \
     && [[ "$resolution" == "$proof" && "$resolution" == <2->x<2-> ]] \
     || fail "BLOCKED: Linux editor text or painted window could not be verified" 2
   if [[ "$LINUX_TEMPLATE_KIND" == linux-x64 ]]; then
     # Do not let an unsaved proof document hold up guest shutdown.
-    linux_template_ssh "$ip" "${env_prefix[@]}" /usr/bin/systemctl --user stop maclab-app-template-x64-proof.service \
+    linux_template_ssh "$ip" "${env_prefix[@]}" /usr/bin/systemctl --user stop exuvia-app-template-x64-proof.service \
       || fail "BLOCKED: Linux x64 fixture did not stop" 2
   fi
 
@@ -507,10 +505,10 @@ UPDATES
 
   local manifest_partial="$manifest.partial.$$"
   /bin/rm -f "$manifest_partial"
-  "$MACLAB_JQ_BIN" -n \
-    --arg template "$LINUX_TEMPLATE_NAME" --arg source "$MACLAB_UBUNTU_SOURCE" \
-    --arg tart_version "$MACLAB_TART_VERSION" --arg os_release "$os_release" --arg kernel "$kernel" \
-    --arg architecture aarch64 --arg session_type "$session_type" --arg display "$MACLAB_LINUX_DISPLAY" \
+  "$EXUVIA_JQ_BIN" -n \
+    --arg template "$LINUX_TEMPLATE_NAME" --arg source "$EXUVIA_UBUNTU_SOURCE" \
+    --arg tart_version "$EXUVIA_TART_VERSION" --arg os_release "$os_release" --arg kernel "$kernel" \
+    --arg architecture aarch64 --arg session_type "$session_type" --arg display "$EXUVIA_LINUX_DISPLAY" \
     --arg packages "$packages" --arg updated_at "$updated_at" --arg verified_at "$(date -u +%FT%TZ)" --arg fixture "$fixture_sha" \
     '{template:$template,source:$source,tart_version:$tart_version,os_release:$os_release,kernel:$kernel,
       architecture:$architecture,session_type:$session_type,display:$display,packages:$packages,
@@ -528,7 +526,7 @@ UPDATES
       || linux_template_reject "existing final Linux template disappeared during replacement"
     backup_stamp=$(date -u +%Y%m%dT%H%M%SZ)
     backup_name="$LINUX_TEMPLATE_NAME-backup-$backup_stamp"
-    backup_dir="$MACLAB_STATE_DIR/template-backups/$LINUX_TEMPLATE_KIND/$backup_stamp"
+    backup_dir="$EXUVIA_STATE_DIR/template-backups/$LINUX_TEMPLATE_KIND/$backup_stamp"
     backup_manifest="$backup_dir/${manifest:t}"
     platform_has_vm "$backup_name"
     local backup_status=$?

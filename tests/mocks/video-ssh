@@ -2,7 +2,7 @@
 # Intercept only the frame stream. All other calls use the platform's mock.
 set -euo pipefail
 bank=${MOCK_VIDEO_DIR:?}
-if [[ "$*" != *maclab-video* ]]; then
+if [[ "$*" != *exuvia-video* ]]; then
   case "$MOCK_VIDEO_PLATFORM" in
     macos) mock=ssh ;;
     linux) mock=ssh-linux ;;
@@ -15,21 +15,21 @@ if [[ "$*" != *maclab-video* ]]; then
       exit 1
     fi
   fi
-  exec "$MACLAB_HOME/tests/mocks/$mock" "$@"
+  exec "$EXUVIA_HOME/tests/mocks/$mock" "$@"
 fi
 
 [[ "$1" == -T && "$*" == *' -o BatchMode=yes '* && "$*" == *' -o IdentitiesOnly=yes '* ]]
 if [[ "$MOCK_VIDEO_PLATFORM" == windows ]]; then
   run_id=$(jq -er .run_id "$MOCK_VIDEO_RECORD")
-  bridge='C:\ProgramData\maclab\runs\'"$run_id"'\helpers\bridge-client.ps1'
+  bridge='C:\ProgramData\exuvia\runs\'"$run_id"'\helpers\bridge-client.ps1'
   operation="${@[-1]}"
-  prefix="powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $bridge -Command maclab-video"
+  prefix="powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $bridge -Command exuvia-video"
   export MOCK_VIDEO_ID="${operation##* }"
   [[ "${@[-2]}" == admin@192.0.2.20 && "$MOCK_VIDEO_ID" =~ '^[a-f0-9]{32}$' ]]
   jq -e --arg bridge "$bridge" '
     [.windows_runtime_helpers[] | select(.source == "bridge-client.ps1" and .guest_path == $bridge)] | length == 1
   ' "$MOCK_VIDEO_RECORD" >/dev/null
-  grep -Fxq -- "$(jq -er .vmx_path "$MOCK_VIDEO_RECORD")" "$MOCK_MACLAB_ROOT/vmcli-powered"
+  grep -Fxq -- "$(jq -er .vmx_path "$MOCK_VIDEO_RECORD")" "$MOCK_EXUVIA_ROOT/vmcli-powered"
   if [[ "$operation" == "$prefix-stop -VideoId $MOCK_VIDEO_ID" ]]; then
     [[ -e "$bank/session-$MOCK_VIDEO_ID" ]]
     touch "$bank/stop-$MOCK_VIDEO_ID"
@@ -45,7 +45,7 @@ exec python3 -c '
 import os, sys, time
 from pathlib import Path
 bank = Path(os.environ["MOCK_VIDEO_DIR"])
-root = Path(os.environ["MOCK_MACLAB_ROOT"])
+root = Path(os.environ["MOCK_EXUVIA_ROOT"])
 windows = os.environ["MOCK_VIDEO_PLATFORM"] == "windows"
 source, output = sys.stdin.buffer, sys.stdout.buffer
 count = 0

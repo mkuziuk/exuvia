@@ -121,7 +121,7 @@ pub fn safe_relative(root: &Path, relative: &str) -> Result<PathBuf> {
         return Err(Error::usage("expected a nonempty relative path"));
     }
     for component in Path::new(relative).components() {
-        // Existing shell timelines can prefix their evidence with "./".
+        // A leading "./" still names a path inside the run directory.
         if component == Component::CurDir {
             continue;
         }

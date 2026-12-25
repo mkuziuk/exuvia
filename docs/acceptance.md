@@ -84,7 +84,7 @@ On December 24, 2026, separate executors ran the following checks one at a time 
 | Ubuntu ARM64 | amd64 DEB via Rosetta | 19s | 22s | 60s | 34.25s | PASS |
 | Windows 11 ARM64 | Emulated x64 portable EXE | 58s | 84s | 162s | 87.75s | PASS |
 
-On macOS, native Ubuntu and Windows, the executor typed `accepted` into an ordinary field, pressed **Change state** and verified `maclab fixture changed: accepted`. The translated Ubuntu case used L3afpad and verified that typed text appeared and could be cleared. Both Ubuntu guests installed the DEB with `dpkg`. The translated case also verified the uploaded package checksum.
+On macOS, native Ubuntu and Windows, the executor typed `accepted` into an ordinary field, pressed **Change state** and verified that the changed status displayed the entered text. The translated Ubuntu case used L3afpad and verified that typed text appeared and could be cleared. Both Ubuntu guests installed the DEB with `dpkg`. The translated case also verified the uploaded package checksum.
 
 Each run included visual inspection, accessibility evidence and a timeline. All four recordings matched the saved size and SHA-256. Full decoding confirmed the frame count, changing images and one H.264 stream without audio. None of these runs used credentials. The macOS guest showed the expected Peekaboo consent renewal. The Windows evaluation watermark came from the guest image.
 
@@ -124,10 +124,10 @@ Keep the shell open and run one case from the Exuvia checkout. The launcher find
 
 ```sh
 python3 skills/exuvia/scripts/run.py --repo "$repo" --platform macos \
-  --artifact dist/Maclab-Fixture.zip --protocol tests/exuvia/default.md
+  --artifact dist/Exuvia-Fixture.zip --protocol tests/exuvia/default.md
 ```
 
-To test another format after deletion, change the artifact to `'dist/Maclab Fixture.app'` or `dist/Maclab-Fixture.dmg`. Each executor tests only the supplied artifact. The generated protocol checks the local build's checksums. The [reference ZIP protocol](../tests/exuvia/macos-local.md) is reserved for the original pinned ZIP. Packaging and signing a fresh build can change its digest.
+To test another format after deletion, change the artifact to `'dist/Exuvia Fixture.app'` or `dist/Exuvia-Fixture.dmg`. Each executor tests only the supplied artifact. The generated protocol checks the local build's checksums. Use the [reference ZIP protocol](../tests/exuvia/macos-local.md) only for the pinned `dist/macos-routing/Exuvia-Fixture.zip` in the harness checkout. Packaging and signing a fresh build can change its digest.
 
 ### Ubuntu ARM64
 
@@ -139,10 +139,10 @@ python3 tests/build-acceptance-fixtures.py --platform linux
 
 ```sh
 python3 skills/exuvia/scripts/run.py --repo "$PWD" --platform linux \
-  --artifact dist/linux/maclab-fixture_1.0.0_all.deb --protocol tests/exuvia/linux-local.md
+  --artifact dist/linux/exuvia-fixture_1.0.0_all.deb --protocol tests/exuvia/linux-local.md
 ```
 
-For the [x64 editor check](../tests/exuvia/linux-x64.md), use the separate Rosetta template and the package saved by verification. Confirm the guest is `aarch64`, the artifact is `amd64` and `x64_emulated_smoke` is true.
+For the [x64 editor check](../tests/exuvia/linux-x64.md), use the separate Rosetta template and the package saved by verification. Confirm the guest is `aarch64`, the artifact is `amd64` and `application.installation.x64_emulated` is true.
 
 ```sh
 state_dir=$(bin/exuvia state-dir) &&
@@ -162,7 +162,7 @@ pwsh -NoProfile -File tests/create-windows-acceptance-fixture.ps1 -OutputDirecto
 
 ```sh
 python3 skills/exuvia/scripts/run.py --repo "$PWD" --platform windows \
-  --artifact dist/windows/MaclabFixture.exe --protocol tests/exuvia/windows.md
+  --artifact dist/windows/ExuviaFixture.exe --protocol tests/exuvia/windows.md
 ```
 
 For [emulated x64](../tests/exuvia/windows-x64.md), use the x64 build and protocol in a separate session.
@@ -174,7 +174,7 @@ dotnet_path=$(command -v dotnet) &&
 
 ```sh
 python3 skills/exuvia/scripts/run.py --repo "$PWD" --platform windows \
-  --artifact dist/windows-x64/MaclabFixture.exe --protocol tests/exuvia/windows-x64.md
+  --artifact dist/windows-x64/ExuviaFixture.exe --protocol tests/exuvia/windows-x64.md
 ```
 
 Both cases require an unlocked console, one exact window handle, verified WinApp input and a visible status change. Confirm the full clone was deleted. Report the two architectures separately. MSI acceptance requires its own trusted package and explicit protocol.
@@ -195,33 +195,23 @@ For a quick VM-free sample, [build the controller](install.md#build-the-controll
 
 ```sh
 zsh tests/benchmark_workflow.zsh
-zsh tests/benchmark_workflow.zsh --count-jq
+zsh tests/benchmark_workflow.zsh --include-x64
 ```
 
-The first command measures one mock workflow per platform with the installed Codex CLI for the version check. The second counts controller `jq` invocations. Both include SSH and SCP counts. Add `--include-x64` to exercise the translated Ubuntu and Windows app profiles as well.
+The first command measures one mock workflow per platform with the installed Codex CLI for the version check. The second adds translated Ubuntu and Windows app profiles. Both report stage times and SSH and SCP counts.
 
-### Compare the two controllers
+### Compare two release builds
 
-The paired benchmark takes a trusted previous checkout as its argument. Both versions use the same mock programs and version-only Codex stub, with temporary state and recording off. Each controller uses its own helpers and configuration. The driver counts `MACLAB_JQ_BIN` calls during separate warm-up runs, checks that SSH and SCP counts remain stable, then alternates which revision runs first in each pair.
+Set `baseline` to a separate trusted checkout that supports the current state format, guest identities and `EXUVIA_STATE_DIR`. Build both revisions in release mode. The driver uses the same mock programs and version-only Codex stub with temporary state and recording off. Each controller uses its own helpers and configuration. The driver checks SSH and SCP counts against a warm-up run for each build and alternates which revision runs first in each pair.
 
 ```sh
-(
-  set -e
-  cargo build --locked --release --target-dir target
-  baseline=$(mktemp -d)
-  trap 'rm -rf "$baseline"' EXIT
-  mkdir "$baseline/shell" "$baseline/rust"
-  git archive cc9a6ff788a86c97a94d7f6a02789ac702675e01 | tar -xf - -C "$baseline/shell"
-  python3 tests/compare_workflows.py "$baseline/shell" --migration
-  git archive 7219900fb9429751fb553846cd6de9b47fdd184f | tar -xf - -C "$baseline/rust"
-  (cd "$baseline/rust" && cargo build --locked --release --target-dir target)
-  python3 tests/compare_workflows.py "$baseline/rust" --samples 20
-  python3 tests/compare_workflows.py "$baseline/rust" --samples 5 --retry-ssh
-  python3 -B tests/compare_windows_ui.py "$baseline/rust" --samples 12
-)
+baseline=/path/to/trusted/exuvia-checkout
+cargo build --locked --release --target-dir target &&
+  (cd "$baseline" && cargo build --locked --release --target-dir target) &&
+  python3 tests/compare_workflows.py "$baseline" --samples 20 &&
+  python3 tests/compare_workflows.py "$baseline" --samples 5 --retry-ssh &&
+  python3 -B tests/compare_windows_ui.py "$baseline" --samples 12
 ```
-
-The `--migration` check imports unversioned runs after creation, startup or the timeline entry on each of five profiles. All 15 cases require read-only inspection, refusal of guest work and new verdicts, one-way cleanup and a safe repeat cleanup. Use one controller throughout a live run.
 
 The default timing case has an immediately available SSH server. `--retry-ssh` makes the first readiness probe fail once, then requires a successful retry and exactly one additional SSH call. The mock adds no delay. Report this case separately because it measures the controller’s retry schedule.
 
@@ -229,7 +219,15 @@ Add `--json` to the timing command for the individual times and quartiles. Each 
 
 Use these measurements to compare controller overhead. They exclude real VM boot, networking, display rendering and application execution. Measuring those costs requires fresh live runs on the same host.
 
+To include trusted artifact files, set `artifacts` to a directory containing `macos.dmg`, `linux.deb`, `linux-x64.deb`, `windows.exe` and `windows-x64.exe`. The driver hashes each source before timing and checks the recorded SHA-256 after each start. The guests still use simulated installers.
+
+```sh
+python3 -B tests/compare_workflows.py "$baseline" --artifacts "$artifacts" --samples 12 --json
+```
+
 ### Repeat measurements against the first Rust version
+
+The measurements below are historical. The cited revisions used their own benchmark fixtures and a different state format. Use the current driver only with builds that support the current format.
 
 The same Apple M4 Max ran locked release builds of `7219900` and `9234e93` with the [paired driver](https://github.com/mkuziuk/exuvia/blob/9234e932b1704b88785576c85a455b32e9269969/tests/compare_workflows.py). Each cell gives two medians in milliseconds and their ratio. The three scenarios use the same five simulated guest profiles. The revised controller finished first in 185 of 185 [individual pairs](controller-repeat.csv). The [earlier measurements](https://github.com/mkuziuk/exuvia/blob/c19aead083b533052cd989607be92940916367e0/docs/acceptance.md#repeat-measurements-against-the-first-rust-version) used `1c72906` and the previous Windows transport fixture.
 
@@ -243,13 +241,7 @@ The same Apple M4 Max ran locked release builds of `7219900` and `9234e93` with 
 
 With small inputs, `new-run` alone improved by 2.74–2.81×. macOS used one fewer SSH call. Ubuntu and Windows each used two fewer SSH calls. Windows also saved two SCP transfers and macOS saved one. A missed probe benefits from the shorter initial retry delay. A guest that still needs to boot may miss several probes.
 
-To measure the cost of processing actual artifacts, supply a directory of trusted regular files. Run the following inside the comparison subshell after building both versions.
-
-```sh
-python3 -B tests/compare_workflows.py "$baseline/rust" --artifacts "$artifacts" --samples 12 --json
-```
-
-This batch used copies of the [Rillo 1.12.0 DMG](../tests/exuvia/rillo-macos.md) as `macos.dmg`, the [native Linux fixture](../tests/exuvia/linux-local.md) as `linux.deb`, [L3afpad](../tests/exuvia/linux-x64.md) as `linux-x64.deb`, and the [ARM64](../tests/exuvia/windows.md) and [x64](../tests/exuvia/windows-x64.md) fixtures as `windows.exe` and `windows-x64.exe`. The driver computes each source SHA-256 before timing and checks the recorded hash after every start. Guest installation, rendering and input remain simulated. These measurements do not establish an application verdict.
+The supplied files in this batch were the [Rillo 1.12.0 DMG](../tests/exuvia/rillo-macos.md), the native Linux fixture, [L3afpad](../tests/exuvia/linux-x64.md) and the ARM64 and x64 Windows fixtures from the measured revision. Guest installation, rendering and input were simulated. These measurements do not establish an application verdict.
 
 ### Windows accessibility trees
 
@@ -280,6 +272,6 @@ The first two timing columns give the initial medians in milliseconds and the 25
 
 Rust finished faster in all 200 pairs. The `start` command accounted for the largest drop in median time on every profile. The speedup for each profile changed by less than 1% between batches. These results measure the mock workflow on this host.
 
-The Ubuntu fixture uses an architecture-independent DEB by default and an amd64 DEB with Rosetta. The Windows fixtures simulate ARM64 and x64 MSI packages. Both x64 profiles use ARM64 guests. The Linux controller reuses the desktop user ID verified during readiness, saving one SSH call. The jq count covers the controller's configured JSON tool. Mock programs and template maintenance can still use jq.
+The Ubuntu fixture used an architecture-independent DEB by default and an amd64 DEB with Rosetta. The Windows fixtures simulated ARM64 and x64 MSI packages. Both x64 profiles used ARM64 guests. The Linux controller reused the desktop user ID verified during readiness, saving one SSH call. The archived jq count covered only the controller's configured JSON tool. It excluded mock programs and template maintenance.
 
 [Individual timings](controller-benchmark.csv) include the batch, every measured stage, pair number and order within the pair. The separate `report_ms` column is excluded from `total_ms`. Each column is rounded independently to 0.1 ms.

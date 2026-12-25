@@ -117,8 +117,8 @@
       </ImageInstall>
       <UserData>
         <AcceptEula>true</AcceptEula>
-        <FullName>maclab</FullName>
-        <Organization>maclab</Organization>
+        <FullName>exuvia</FullName>
+        <Organization>exuvia</Organization>
       </UserData>
     </component>
   </settings>
@@ -128,7 +128,7 @@
                publicKeyToken="31bf3856ad364e35" language="neutral"
                versionScope="nonSxS"
                xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
-      <ComputerName>MACLAB-WIN</ComputerName>
+      <ComputerName>EXUVIA-WIN</ComputerName>
       <TimeZone>UTC</TimeZone>
     </component>
   </settings>
@@ -208,12 +208,12 @@
         -->
         <SynchronousCommand wcm:action="add">
           <Order>1</Order>
-          <CommandLine>reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v MaclabProvisionLog /t REG_SZ /d "notepad.exe C:\Users\Public\maclab-verdict.txt" /f</CommandLine>
+          <CommandLine>reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v ExuviaProvisionLog /t REG_SZ /d "notepad.exe C:\Users\Public\exuvia-verdict.txt" /f</CommandLine>
           <Description>show the provisioning verdict on every logon until provisioning removes this</Description>
         </SynchronousCommand>
         <SynchronousCommand wcm:action="add">
           <Order>2</Order>
-          <CommandLine>powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "&amp; { 'FIRSTLOGON REACHED' } *&gt;&gt; C:\Users\Public\maclab-provision.log"</CommandLine>
+          <CommandLine>powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "&amp; { 'FIRSTLOGON REACHED' } *&gt;&gt; C:\Users\Public\exuvia-provision.log"</CommandLine>
           <Description>record that FirstLogonCommands ran</Description>
         </SynchronousCommand>
         <!--
@@ -223,8 +223,8 @@
         -->
         <SynchronousCommand wcm:action="add">
           <Order>3</Order>
-          <CommandLine>powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "&amp; { $d=$null; foreach ($x in 68..90) { $p=[char]$x + ':\autounattend-provision.ps1'; if (Test-Path -LiteralPath $p) { $d=[char]$x + ':'; break } }; if (-not $d) { throw 'provisioning driver was not found on any drive letter' }; 'resolved provisioning drive ' + $d; &amp; ($d + '\autounattend-provision.ps1') -ToolsDrive $d } *&gt;&gt; C:\Users\Public\maclab-provision.log"</CommandLine>
-          <Description>maclab guest provisioning</Description>
+          <CommandLine>powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "&amp; { $d=$null; foreach ($x in 68..90) { $p=[char]$x + ':\autounattend-provision.ps1'; if (Test-Path -LiteralPath $p) { $d=[char]$x + ':'; break } }; if (-not $d) { throw 'provisioning driver was not found on any drive letter' }; 'resolved provisioning drive ' + $d; &amp; ($d + '\autounattend-provision.ps1') -ToolsDrive $d } *&gt;&gt; C:\Users\Public\exuvia-provision.log"</CommandLine>
+          <Description>exuvia guest provisioning</Description>
         </SynchronousCommand>
       </FirstLogonCommands>
     </component>

@@ -50,7 +50,7 @@ fn timeout(name: &str, default: u64) -> Result<u64> {
 }
 
 pub fn checkout() -> Result<PathBuf> {
-    if let Some(home) = env::var_os("MACLAB_HOME").filter(|p| !p.is_empty()) {
+    if let Some(home) = env::var_os("EXUVIA_HOME").filter(|p| !p.is_empty()) {
         return Ok(fs::canonicalize(home)?);
     }
     let exe = env::current_exe()?;
@@ -58,7 +58,7 @@ pub fn checkout() -> Result<PathBuf> {
         .skip(1)
         .find(|p| p.join("bin/exuvia").is_file() && p.join("config/pins.zsh").is_file())
         .map(Path::to_owned)
-        .ok_or_else(|| Error::blocked("cannot locate the Exuvia checkout. Set MACLAB_HOME"))
+        .ok_or_else(|| Error::blocked("cannot locate the Exuvia checkout. Set EXUVIA_HOME"))
 }
 
 /// Template tools read the pins from disk. Refuse to start work with a
@@ -74,7 +74,7 @@ pub fn check_pins(home: &Path) -> Result<()> {
 
 /// Keep configured-root selection consistent with bootstrap and template tools.
 pub fn state_dir(home: &Path) -> Result<PathBuf> {
-    if let Some(path) = env::var_os("MACLAB_STATE_DIR").filter(|p| !p.is_empty()) {
+    if let Some(path) = env::var_os("EXUVIA_STATE_DIR").filter(|p| !p.is_empty()) {
         return Ok(path.into());
     }
     let file = home.join("config/state-dir.local");
@@ -112,7 +112,7 @@ impl Config {
     // programs. Reject the normal host configuration even on Apple silicon.
     #[cfg(feature = "ci-fixtures")]
     pub fn supports_local_host(&self, backend: Backend) -> bool {
-        let Some(root) = env::var_os("MOCK_MACLAB_ROOT").map(PathBuf::from) else {
+        let Some(root) = env::var_os("MOCK_EXUVIA_ROOT").map(PathBuf::from) else {
             return false;
         };
         let Some(sandbox) = root.parent() else {
@@ -127,14 +127,14 @@ impl Config {
         }
         let mocks = self.home.join("tests/mocks");
         let tools = match backend {
-            Backend::Tart => ["MACLAB_TART_BIN", "MACLAB_LAUNCHCTL_BIN"],
-            Backend::Fusion => ["MACLAB_VMCLI_BIN", "MACLAB_VMRUN_BIN"],
+            Backend::Tart => ["EXUVIA_TART_BIN", "EXUVIA_LAUNCHCTL_BIN"],
+            Backend::Fusion => ["EXUVIA_VMCLI_BIN", "EXUVIA_VMRUN_BIN"],
             Backend::Kvm => return false,
         };
         // The failure-injection wrappers live beside the mock state.
         tools
             .into_iter()
-            .chain(["MACLAB_SSH_BIN", "MACLAB_SCP_BIN", "MACLAB_SECURITY_BIN"])
+            .chain(["EXUVIA_SSH_BIN", "EXUVIA_SCP_BIN", "EXUVIA_SECURITY_BIN"])
             .all(|key| {
                 let Some(path) = env::var_os(key).map(PathBuf::from) else {
                     return false;
@@ -147,23 +147,23 @@ impl Config {
     // Resolve only the deadlines an operation needs. A bad UI or readiness
     // setting must never prevent status, recovery or a different adapter.
     pub fn vm_timeout(&self) -> Result<u64> {
-        timeout("MACLAB_VM_TIMEOUT_SECONDS", 300)
+        timeout("EXUVIA_VM_TIMEOUT_SECONDS", 300)
     }
 
     pub fn ssh_timeout(&self) -> Result<u64> {
-        timeout("MACLAB_SSH_TIMEOUT_SECONDS", 300)
+        timeout("EXUVIA_SSH_TIMEOUT_SECONDS", 300)
     }
 
     pub fn session_timeout(&self) -> Result<u64> {
-        timeout("MACLAB_SESSION_TIMEOUT_SECONDS", 180)
+        timeout("EXUVIA_SESSION_TIMEOUT_SECONDS", 180)
     }
 
     pub fn bridge_timeout(&self) -> Result<u64> {
-        timeout("MACLAB_BRIDGE_TIMEOUT_SECONDS", 60)
+        timeout("EXUVIA_BRIDGE_TIMEOUT_SECONDS", 60)
     }
 
     pub fn ui_timeout(&self) -> Result<u64> {
-        timeout("MACLAB_UI_TIMEOUT_SECONDS", 15)
+        timeout("EXUVIA_UI_TIMEOUT_SECONDS", 15)
     }
 
     pub fn ssh_public_key(&self) -> PathBuf {
@@ -189,23 +189,23 @@ impl Config {
         };
         checked_path(&state)?;
         let config_dir = path_or(
-            "MACLAB_CONFIG_DIR",
+            "EXUVIA_CONFIG_DIR",
             PathBuf::from(env::var_os("HOME").ok_or_else(|| Error::blocked("HOME is unset"))?)
-                .join(".config/maclab"),
+                .join(".config/exuvia"),
         );
-        let ssh_user = env_or("MACLAB_SSH_USER", "admin");
+        let ssh_user = env_or("EXUVIA_SSH_USER", "admin");
         Ok(Self {
             state,
             state_input,
-            results: path_or("MACLAB_RESULTS_DIR", home.join("results")),
-            ssh_bin: env_or("MACLAB_SSH_BIN", "/usr/bin/ssh"),
-            scp_bin: env_or("MACLAB_SCP_BIN", "/usr/bin/scp"),
-            launchctl: env_or("MACLAB_LAUNCHCTL_BIN", "/bin/launchctl"),
-            security: env_or("MACLAB_SECURITY_BIN", "/usr/bin/security"),
-            ssh_key: path_or("MACLAB_SSH_KEY", config_dir.join("id_ed25519")),
-            peekaboo: env_or("MACLAB_REMOTE_PEEKABOO", "/usr/local/bin/peekaboo"),
+            results: path_or("EXUVIA_RESULTS_DIR", home.join("results")),
+            ssh_bin: env_or("EXUVIA_SSH_BIN", "/usr/bin/ssh"),
+            scp_bin: env_or("EXUVIA_SCP_BIN", "/usr/bin/scp"),
+            launchctl: env_or("EXUVIA_LAUNCHCTL_BIN", "/bin/launchctl"),
+            security: env_or("EXUVIA_SECURITY_BIN", "/usr/bin/security"),
+            ssh_key: path_or("EXUVIA_SSH_KEY", config_dir.join("id_ed25519")),
+            peekaboo: env_or("EXUVIA_REMOTE_PEEKABOO", "/usr/local/bin/peekaboo"),
             bridge: env_or(
-                "MACLAB_REMOTE_BRIDGE",
+                "EXUVIA_REMOTE_BRIDGE",
                 &format!("/Users/{ssh_user}/Library/Application Support/Peekaboo/bridge.sock"),
             ),
             ssh_user,
@@ -251,7 +251,7 @@ impl Config {
             hypervisor: Backend,
             architecture: String,
         }
-        let file = path_or("MACLAB_TARGETS_FILE", self.home.join("config/targets.json"));
+        let file = path_or("EXUVIA_TARGETS_FILE", self.home.join("config/targets.json"));
         let invalid = || {
             Error::blocked(format!(
                 "missing or invalid {platform} execution target in {}",

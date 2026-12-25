@@ -1,7 +1,7 @@
 //! Protocol 1 client. The worker owns the shared slot, domain, lease and
 //! expiry cleanup. Only the worker may decide whether those assets are gone.
 use crate::{
-    Backend, Config, Error, Identity, Platform, Result, Run, Status, env_or, epoch,
+    Backend, Config, Error, Platform, Result, Run, Status, env_or, epoch,
     lifecycle::{self, Guest, Startup},
     linux, safe_name, sha256,
     state::RunState,
@@ -66,7 +66,7 @@ fn call(host: &str, mut request: Value, timeout: Option<Duration>) -> Result<Val
     if frame.len() > 65_536 {
         return Err(Error::blocked("runner request exceeds protocol size limit"));
     }
-    let mut ssh = Command::new(env_or("MACLAB_RUNNER_SSH_BIN", "/usr/bin/ssh"));
+    let mut ssh = Command::new(env_or("EXUVIA_RUNNER_SSH_BIN", "/usr/bin/ssh"));
     ssh.args([
         "-T",
         "-o",
@@ -78,7 +78,7 @@ fn call(host: &str, mut request: Value, timeout: Option<Duration>) -> Result<Val
         "-o",
         "ServerAliveCountMax=3",
         host,
-        "exec .local/share/maclab/bin/maclab-runner",
+        "exec .local/share/exuvia/bin/exuvia-runner",
     ]);
     let output = transport::exchange(&mut ssh, Some(&frame), timeout).map_err(|error| {
         if error.code == 124 {
@@ -132,7 +132,6 @@ impl<'a> WorkerRun<'a> {
             || run.platform == Platform::Macos
             || !host_valid(&run.host)
             || state.run_id != run.id
-            || state.identity_schema != Some(2)
             || state.runner_protocol != Some(PROTOCOL)
         {
             return Err(Error::blocked("invalid recorded runner target"));
@@ -179,7 +178,7 @@ impl<'a> WorkerRun<'a> {
 // every guest connection. The explicit renewal also checks for address drift.
 pub fn proxy(run: &Run, state: &RunState, ip: IpAddr, deadline: Option<Instant>) -> Result<String> {
     let worker = WorkerRun::new(run, state)?;
-    if !matches!(state.status, Status::Starting | Status::Running) {
+    if !matches!(state.status(), Status::Starting | Status::Running) {
         return Err(Error::blocked("no active remote guest"));
     }
     let last = state.runner_lease_at.unwrap_or_default();
@@ -196,7 +195,7 @@ pub fn proxy(run: &Run, state: &RunState, ip: IpAddr, deadline: Option<Instant>)
         run.modify(|current| {
             if WorkerRun::new(run, current)?.owner != worker.owner
                 || current.ip != Some(ip)
-                || current.status != state.status
+                || current.status() != state.status()
             {
                 return Err(Error::blocked(
                     "recorded guest changed during lease renewal",
@@ -209,7 +208,7 @@ pub fn proxy(run: &Run, state: &RunState, ip: IpAddr, deadline: Option<Instant>)
     // All dynamic tokens are validated identifiers, including the canonical
     // UUID. Only the tunnel receives them. A proxy failure has no local retry.
     Ok(format!(
-        "ProxyCommand=/usr/bin/ssh -T -o BatchMode=yes {} .local/share/maclab/bin/maclab-tunnel {} {} %h",
+        "ProxyCommand=/usr/bin/ssh -T -o BatchMode=yes {} .local/share/exuvia/bin/exuvia-tunnel {} {} %h",
         run.host, run.id, worker.owner
     ))
 }
@@ -309,7 +308,7 @@ fn guest_address(worker: &WorkerRun<'_>) -> Result<Ipv4Addr> {
     ))
 }
 
-pub fn up(run: &Run, startup: Startup, identity: &Identity) -> Result<()> {
+pub fn up(run: &Run, startup: Startup) -> Result<()> {
     let payload_sha256 = preflight(&run.config, run.platform, &run.host, Some(run), false)?;
     let state = run.state()?;
     let worker = WorkerRun::new(run, &state)?;
@@ -318,13 +317,11 @@ pub fn up(run: &Run, startup: Startup, identity: &Identity) -> Result<()> {
         .as_deref()
         .filter(|s| crate::lowercase_sha256(s))
         .ok_or_else(|| Error::blocked("missing verified runner template hash"))?;
-    let lease_seconds = state
-        .runner_lease_seconds
-        .filter(|s| (60..=3600).contains(s))
-        .ok_or_else(|| Error::blocked("invalid runner lease duration"))?;
-    // A disconnected SSH client cannot withdraw a request already in flight.
-    // Persist the recovery requirement before handing the worker any bytes.
-    run.begin_with(startup, |s| s.runner_start_fence_required = Some(true))?;
+    let lease_seconds = state.context()?.runner_lease_seconds;
+    if !(60..=3600).contains(&lease_seconds) {
+        return Err(Error::blocked("invalid runner lease duration"));
+    }
+    run.begin_with(startup, |_| {})?;
     let created = worker.call(
         Action::Up {
             payload_sha256,
@@ -335,7 +332,7 @@ pub fn up(run: &Run, startup: Startup, identity: &Identity) -> Result<()> {
     )?;
     write_json(&run.results()?.join("runner-created.json"), &created)?;
     if created["status"] != "starting"
-        || created["vm_name"] != identity.vm
+        || created["vm_name"] != run.identity.vm
         || created["template_sha256"] != template_sha256
     {
         return Err(Error::blocked(
@@ -397,9 +394,10 @@ if ($items.Count -ne 1) { throw "Ambiguous Windows license" }
     windows::prepare_console(run, None)?;
     windows::readiness(run)?;
     Ok(Guest {
+        ready_at: crate::now(),
         architecture: "x86_64".into(),
         guest_version: system.caption,
-        guest_session: Some("interactive-console"),
+        guest_session: Some("interactive-console".into()),
         ui_driver_version: Some(crate::pins::WINAPP_VERSION.into()),
         fusion: None,
     })
@@ -410,8 +408,14 @@ fn cleanup_proven(result: &Value, keep: bool) -> bool {
         return result["status"] == "kept";
     }
     let proof = &result["cleanup_proof"];
+    // A disconnected SSH client cannot withdraw a start request already
+    // in flight. Its cancellation and durable fence are one receipt.
+    let cancellation = (proof.get("never_created"), proof.get("start_fenced"));
     result["status"] == "deleted"
-        && proof.get("never_created").is_none_or(|v| v == true)
+        && matches!(
+            cancellation,
+            (None, None) | (Some(Value::Bool(true)), Some(Value::Bool(true)))
+        )
         && ["domain_absent", "qemu_absent", "disk_absent"]
             .iter()
             .all(|k| proof[k] == true)
@@ -421,17 +425,6 @@ pub fn down(run: &Run, keep: bool) -> Result<()> {
     let state = run.state()?;
     let response = WorkerRun::new(run, &state)?.call(Action::Down { keep }, None)?;
     write_json(&run.recovery_dir().join("runner-cleanup.json"), &response)?;
-    // Protocol 1 workers predating cancellation records could only prove
-    // absence at an instant. A real deleted run already reserves its ID.
-    let proof = &response["cleanup_proof"];
-    if state.runner_start_fence_required.is_some()
-        && proof["never_created"] == true
-        && proof["start_fenced"] != true
-    {
-        return Err(Error::blocked(
-            "runner did not fence the cancelled start. Update the worker and retry cleanup",
-        ));
-    }
     if !cleanup_proven(&response, keep) {
         return Err(Error::blocked("remote runner did not prove cleanup"));
     }
@@ -472,6 +465,20 @@ mod tests {
                 assert!(!cleanup_proven(&corrupted, false));
             }
         }
+        let mut cancelled = proof.clone();
+        cancelled["cleanup_proof"]["never_created"] = json!(true);
+        assert!(!cleanup_proven(&cancelled, false));
+        for invalid in [Value::Null, json!(false), json!("true"), json!(1)] {
+            cancelled["cleanup_proof"]["start_fenced"] = invalid;
+            assert!(!cleanup_proven(&cancelled, false));
+        }
+        cancelled["cleanup_proof"]["start_fenced"] = json!(true);
+        assert!(cleanup_proven(&cancelled, false));
+        cancelled["cleanup_proof"]
+            .as_object_mut()
+            .unwrap()
+            .remove("never_created");
+        assert!(!cleanup_proven(&cancelled, false));
         let kept = json!({"status":"kept"});
         assert!(cleanup_proven(&kept, true));
         assert!(!cleanup_proven(&kept, false));

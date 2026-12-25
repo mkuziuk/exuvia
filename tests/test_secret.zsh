@@ -1,12 +1,12 @@
 #!/bin/zsh
 # Synthetic entries only. Exercise the field binding across controller invocations.
 set -euo pipefail
-typeset -gr MACLAB_HOME=${0:A:h:h}
+typeset -gr EXUVIA_HOME=${0:A:h:h}
 temp=$(mktemp -d /tmp/exuvia-secret.XXXXXX)
 trap '/bin/rm -rf "$temp"' EXIT
-source "$MACLAB_HOME/tests/platform_test_helpers.zsh"
+source "$EXUVIA_HOME/tests/platform_test_helpers.zsh"
 platform_test_setup
-export MACLAB_TARGETS_FILE="$MACLAB_HOME/config/targets.local.json"
+export EXUVIA_TARGETS_FILE="$EXUVIA_HOME/config/targets.local.json"
 
 new_form() {
   platform=$1
@@ -14,9 +14,9 @@ new_form() {
   record=$(state_path "$id")
   result=$(result_for "$id")
   case "$platform" in
-    macos) export MACLAB_SSH_BIN="$MACLAB_HOME/tests/mocks/ssh" ;;
-    linux) export MACLAB_SSH_BIN="$MACLAB_HOME/tests/mocks/ssh-linux" ;;
-    windows) export MACLAB_SSH_BIN="$MACLAB_HOME/tests/mocks/ssh-windows" ;;
+    macos) export EXUVIA_SSH_BIN="$EXUVIA_HOME/tests/mocks/ssh" ;;
+    linux) export EXUVIA_SSH_BIN="$EXUVIA_HOME/tests/mocks/ssh-linux" ;;
+    windows) export EXUVIA_SSH_BIN="$EXUVIA_HOME/tests/mocks/ssh-windows" ;;
   esac
   exuvia up --run-id "$id" >/dev/null
   if [[ "$platform" == windows ]]; then
@@ -47,7 +47,7 @@ clear_field() {
 }
 
 assert_unsafe_deletion() {
-  jq -e '.secret_bearing and .secret_cleanup == "unsafe" and .status == "deleted"' "$record" >/dev/null
+  jq -e '.credentials.status == "unsafe" and .credentials.reason and .status == "deleted"' "$record" >/dev/null
   [[ ! -e "$state/active/$platform" ]]
   expect_exit 2 exuvia report --run-id "$id" --status PASS --summary Unsafe
 }
@@ -72,11 +72,33 @@ mv "$record.tmp" "$record"
 : > "$mock_root/ssh-commands"
 : > "$mock_root/security-args"
 expect_exit 2 clear_field ControlA
-jq -e '.secret_bearing and .secret_cleanup == "unsafe" and .status == "deleted"
+jq -e '.credentials.status == "unsafe" and .credentials.uses[0].alias == "fixture.password" and .status == "deleted"
   and .outcome == "BLOCKED" and .secure_snapshot_sha256 == 42' "$record" >/dev/null
 [[ ! -e "$state/active/$platform" ]]
 expect_exit 1 exuvia report --run-id "$id" --status PASS --summary Unsafe
 [[ ! -s "$mock_root/security-args" && ! -s "$mock_root/ssh-commands" ]]
+
+# Losing the readiness receipt also withdraws access. A guarded clear
+# must still delete the owned guest without making another SSH connection.
+new_form linux invalid-session-receipt
+enter_field ControlA
+jq 'del(.session.guest.ready_at)' "$record" > "$record.tmp"
+mv "$record.tmp" "$record"
+: > "$mock_root/ssh-commands"
+expect_exit 2 clear_field ControlA
+jq -e '.credentials.status == "unsafe" and .credentials.uses[0].alias == "fixture.password"
+  and .status == "deleted" and .outcome == "BLOCKED" and .damaged_session.guest
+  and .session.guest == null' "$record" >/dev/null
+[[ ! -s "$mock_root/ssh-commands" && ! -e "$state/active/linux" ]]
+
+# The guest can acknowledge typing before the controller can record it.
+# A broken timeline must leave no guest or unbound clear behind.
+new_form linux invalid-credential-log
+print -r -- '{}' >> "$result/timeline.jsonl"
+expect_exit 1 enter_field ControlA
+[[ ! -s "$mock_root/secret-clear-argv" && ! -e "$state/active/linux" ]]
+jq -e '.status == "deleted" and .credentials.status == "unsafe" and
+       .credentials.uses[0].alias == "fixture.password"' "$record" >/dev/null
 
 # A valid second password element cannot attest to clearing the first.
 new_form macos other-field
@@ -100,26 +122,28 @@ new_form macos multiple-fields
 enter_field ControlA
 enter_field ControlA
 enter_field ControlB
-jq -e '(.secret_uses | length) == 3 and (.secret_pending_fields | length) == 2 and
-       all(.secret_pending_fields[]; test("^[0-9a-f]{64}$"))' "$record" >/dev/null
+jq -e '.credentials.status == "pending" and (.credentials.uses | length) == 3 and
+       ([.credentials.uses[].field] | unique | length) == 2 and
+       all(.credentials.uses[]; (.field | test("^[0-9a-f]{64}$")) and (has("cleared_at") | not))' "$record" >/dev/null
 expect_exit 1 grep -E 'ControlA|ControlB|form-id' "$record"
 clear_field ControlA
-jq -e '(.secret_pending_fields | length) == 1 and .secret_cleanup != "safe" and
-       .secret_field_cleared_at == null' "$record" >/dev/null
+jq -e '.credentials.status == "pending" and (.credentials.uses |
+       .[0].cleared_at and .[0].cleared_at == .[1].cleared_at and (.[2] | has("cleared_at") | not))' "$record" >/dev/null
 clear_field ControlB
-jq -e '.secret_pending_fields == [] and .secret_cleanup == "safe" and .secret_field_cleared_at' "$record" >/dev/null
+jq -e '.credentials.status == "cleared" and (.credentials.uses | length) == 3 and
+       all(.credentials.uses[]; .cleared_at)' "$record" >/dev/null
 exuvia down --run-id "$id" >/dev/null
 
-# A shell run has no way to identify all previously populated fields.
-# Never reset that history to an empty form or trust a legacy safe flag.
-new_form linux upgraded
+# Losing a populated field identity must block new input and retention,
+# even if a stale receipt describes the form as cleared.
+new_form linux missing-field-receipts
 enter_field ControlA
-jq 'del(.secret_pending_fields)' "$record" > "$record.tmp"
+jq 'del(.credentials.uses[0].field)' "$record" > "$record.tmp"
 mv "$record.tmp" "$record"
 : > "$mock_root/security-args"
 expect_exit 2 enter_field ControlB
 [[ ! -s "$mock_root/security-args" ]]
-jq '.secret_cleanup="safe"' "$record" > "$record.tmp"
+jq '.credentials.status="cleared" | .credentials.uses[0].cleared_at=.started_at' "$record" > "$record.tmp"
 mv "$record.tmp" "$record"
 expect_exit 2 exuvia down --run-id "$id" --keep-on-failure
 exuvia cleanup --run-id "$id" >/dev/null
@@ -132,13 +156,13 @@ cat > "$temp/lost-delivery" <<'MOCK'
 set -eu
 if [[ "$*" == *'type-secret.sh type '* ]]; then
   /bin/cat >/dev/null
-  touch "$MOCK_MACLAB_ROOT/input-received"
+  touch "$MOCK_EXUVIA_ROOT/input-received"
   exec /bin/sleep 5
 fi
-exec "$MACLAB_HOME/tests/mocks/ssh-linux" "$@"
+exec "$EXUVIA_HOME/tests/mocks/ssh-linux" "$@"
 MOCK
 chmod +x "$temp/lost-delivery"
-MACLAB_SSH_TIMEOUT_SECONDS=1 MACLAB_SSH_BIN="$temp/lost-delivery" expect_exit 2 enter_field ControlA
+EXUVIA_SSH_TIMEOUT_SECONDS=1 EXUVIA_SSH_BIN="$temp/lost-delivery" expect_exit 2 enter_field ControlA
 [[ -e "$mock_root/input-received" && ! -s "$mock_root/secret-clear-argv" ]]
 assert_unsafe_deletion
 
@@ -150,7 +174,7 @@ set -eu
 case "$*" in
   *'type-secret.sh type'*) /bin/cat >/dev/null ;;
   *'type-secret.sh clear'*) ;;
-  *) exec "$MACLAB_HOME/tests/mocks/ssh-linux" "$@" ;;
+  *) exec "$EXUVIA_HOME/tests/mocks/ssh-linux" "$@" ;;
 esac
 [[ $PPID == "$MOCK_CONTROLLER_PID" ]] || exit 1
 kill -KILL "$MOCK_CONTROLLER_PID"
@@ -164,10 +188,11 @@ for operation in type clear; do
     args=()
   fi
   rc=0
-  MACLAB_SSH_BIN="$temp/unacknowledged" /bin/zsh -c 'export MOCK_CONTROLLER_PID=$$; exec "$@"' test \
-    "$MACLAB_HOME/bin/exuvia" secret "$operation" "${args[@]}" "${field_args[@]}" --element-id ControlA >/dev/null || rc=$?
+  EXUVIA_SSH_BIN="$temp/unacknowledged" /bin/zsh -c 'export MOCK_CONTROLLER_PID=$$; exec "$@"' test \
+    "$EXUVIA_HOME/bin/exuvia" secret "$operation" "${args[@]}" "${field_args[@]}" --element-id ControlA >/dev/null || rc=$?
   [[ $rc == 137 ]]
-  jq -e '.secret_bearing and .secret_cleanup == "unconfirmed"' "$record" >/dev/null
+  jq -e --arg op "$operation" '.credentials | (.uses[-1].field | test("^[0-9a-f]{64}$")) and
+       (if $op == "type" then .status == "entering" else .status == "clearing" and .field == .uses[-1].field end)' "$record" >/dev/null
   expect_exit 2 exuvia exec --run-id "$id" -- /usr/bin/true
   expect_exit 2 exuvia down --run-id "$id" --keep-on-failure
   expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Interrupted
@@ -183,14 +208,14 @@ cat > "$temp/slow-copy" <<'MOCK'
 #!/bin/zsh
 [[ $1 != --check ]] || exit 0
 /bin/sleep 0.9
-exec "$MACLAB_HOME/tests/mocks/scp-recording" "$@"
+exec "$EXUVIA_HOME/tests/mocks/scp-recording" "$@"
 MOCK
 cat > "$temp/slow-command" <<'MOCK'
 #!/bin/zsh
 set -eu
 [[ $1 != --check ]] || exit 0
 case "$*" in
-  *'/bin/chmod 700 /tmp/maclab-type-secret.zsh'*) delay=1.4 ;;
+  *'/bin/chmod 700 /tmp/exuvia-type-secret.zsh'*) delay=1.4 ;;
   *'type-secret.sh clear'*|*'-EncodedCommand'*) delay=4 ;;
   *) exec "$original_ssh" "$@" ;;
 esac
@@ -211,8 +236,8 @@ for platform in macos linux windows; do
   enter_field ControlA
   export bank="$temp/$platform"
   mkdir "$bank"
-  original_ssh="$MACLAB_SSH_BIN" MACLAB_SSH_BIN="$temp/slow-command" MACLAB_SCP_BIN="$temp/slow-copy" \
-    MACLAB_SSH_TIMEOUT_SECONDS=2 expect_exit 2 clear_field ControlA
+  original_ssh="$EXUVIA_SSH_BIN" EXUVIA_SSH_BIN="$temp/slow-command" EXUVIA_SCP_BIN="$temp/slow-copy" \
+    EXUVIA_SSH_TIMEOUT_SECONDS=2 expect_exit 2 clear_field ControlA
   [[ -s "$bank/started" && ! -e "$bank/returned" ]]
   if kill -0 "$(<"$bank/started")" 2>/dev/null; then
     print -ru2 -- "Leaked a stalled $platform clear process"

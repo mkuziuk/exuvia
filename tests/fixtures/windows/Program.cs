@@ -2,7 +2,7 @@ using System;
 using System.Drawing;
 using System.Windows.Forms;
 
-namespace MaclabFixture;
+namespace ExuviaFixture;
 
 internal static class Program
 {
@@ -23,8 +23,8 @@ internal sealed class FixtureForm : Form
     internal FixtureForm()
     {
         Name = "fixture-window";
-        AccessibleName = "Maclab Fixture";
-        Text = "Maclab Fixture";
+        AccessibleName = "Exuvia Fixture";
+        Text = "Exuvia Fixture";
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
@@ -36,7 +36,7 @@ internal sealed class FixtureForm : Form
         statusLabel = new Label
         {
             Name = "fixture-status",
-            Text = "maclab fixture ready",
+            Text = "exuvia fixture ready",
             Location = new Point(32, 28),
             Size = new Size(456, 28),
             TextAlign = ContentAlignment.MiddleLeft,
@@ -85,6 +85,6 @@ internal sealed class FixtureForm : Form
 
     private void ChangeState(object? sender, EventArgs args)
     {
-        statusLabel.Text = "maclab fixture changed: " + input.Text;
+        statusLabel.Text = "exuvia fixture changed: " + input.Text;
     }
 }

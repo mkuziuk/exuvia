@@ -1,7 +1,7 @@
 #!/bin/zsh
 set -euo pipefail
 
-root=${MOCK_MACLAB_ROOT:?}
+root=${MOCK_EXUVIA_ROOT:?}
 print -r -- "$*" >> "$root/vmrun-commands"
 
 # Only Fusion's running inventory is authoritative here. Keep a marker so

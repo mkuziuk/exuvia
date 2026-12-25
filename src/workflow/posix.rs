@@ -1,9 +1,9 @@
 //! Host staging and evidence. Installation itself belongs to the guest helpers.
 
-use super::{Format, InstallReceipt, StagedArtifact, installed_field};
+use super::{Format, InstallerReply, StagedArtifact, installed_field};
 use crate::{Error, Result, Run, env_or, safe_name, transport};
 
-const STAGING: &str = "/tmp/maclab-artifacts";
+const STAGING: &str = "/tmp/exuvia-artifacts";
 
 fn destination(run: &Run, staged: &StagedArtifact) -> Result<(String, String)> {
     // An earlier SCP may outlive the controller. Never let it write to
@@ -16,7 +16,7 @@ fn destination(run: &Run, staged: &StagedArtifact) -> Result<(String, String)> {
     Ok((directory, remote))
 }
 
-pub(super) fn macos(run: &Run, staged: &StagedArtifact) -> Result<InstallReceipt> {
+pub(super) fn macos(run: &Run, staged: &StagedArtifact) -> Result<InstallerReply> {
     let (directory, remote) = destination(run, staged)?;
     let app_name = staged.app_name.as_str();
     let guest_name = if app_name.is_empty() && staged.format == Format::Bundle {
@@ -44,7 +44,7 @@ pub(super) fn macos(run: &Run, staged: &StagedArtifact) -> Result<InstallReceipt
             "macOS installer did not identify one installed application",
         ));
     }
-    Ok(InstallReceipt {
+    Ok(InstallerReply {
         token: token.to_owned(),
         architecture: mach_architecture(&output).to_owned(),
         artifact_type: None,
@@ -81,7 +81,7 @@ impl Format {
                     && !id.contains(['/', '\\'])
             }),
             Self::AppImage => token
-                .strip_prefix("exec:/opt/maclab/apps/")
+                .strip_prefix("exec:/opt/exuvia/apps/")
                 .and_then(|name| name.strip_suffix(".AppImage"))
                 .is_some_and(|stem| safe_name(stem, 128)),
             _ => false,
@@ -89,14 +89,18 @@ impl Format {
     }
 }
 
-pub(super) fn linux(run: &Run, staged: &mut StagedArtifact) -> Result<InstallReceipt> {
+pub(super) fn linux(
+    run: &Run,
+    staged: &mut StagedArtifact,
+    require_readback: bool,
+) -> Result<InstallerReply> {
     let installer = env_or(
-        "MACLAB_LINUX_INSTALLER",
-        "/usr/local/libexec/maclab/install-artifact.sh",
+        "EXUVIA_LINUX_INSTALLER",
+        "/usr/local/libexec/exuvia/install-artifact.sh",
     );
     let (_, remote) = destination(run, staged)?;
     transport::push(run, &staged.payload, &remote)?;
-    if run.requires_transfer_proof() {
+    if require_readback {
         let readback = transport::remote(run, &["/usr/bin/sha256sum", &remote])
             .map_err(|_| Error::blocked("cannot verify artifact on guest"))?;
         let actual = readback
@@ -127,7 +131,7 @@ pub(super) fn linux(run: &Run, staged: &mut StagedArtifact) -> Result<InstallRec
             "Linux installer returned an incompatible artifact architecture",
         ));
     }
-    Ok(InstallReceipt {
+    Ok(InstallerReply {
         token: token.to_owned(),
         architecture: architecture.to_owned(),
         artifact_type: None,
@@ -176,8 +180,8 @@ mod tests {
         use Format::{AppImage, Deb};
         assert!(Deb.accepts_token("desktop:Stock Tracker"));
         assert!(!Deb.accepts_token("desktop:../outside"));
-        assert!(AppImage.accepts_token("exec:/opt/maclab/apps/App.AppImage"));
-        assert!(!AppImage.accepts_token("exec:/opt/maclab/apps/../Other.AppImage"));
+        assert!(AppImage.accepts_token("exec:/opt/exuvia/apps/App.AppImage"));
+        assert!(!AppImage.accepts_token("exec:/opt/exuvia/apps/../Other.AppImage"));
         assert!(!AppImage.accepts_token("desktop:fixture"));
     }
 

@@ -75,7 +75,7 @@ def runner_key(runner):
     key = runner.safe(directory / 'id_ed25519')
     if not key.exists():
         check(not key.with_suffix('.pub').exists(), 'orphan runner public key')
-        runner.execute(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'maclab-kvm-guest', '-f', str(key)])
+        runner.execute(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'exuvia-kvm-guest', '-f', str(key)])
     check(key.with_suffix('.pub').is_file(), 'runner public key is missing')
     return key
 
@@ -96,7 +96,7 @@ def ssh(runner, s, *args, timeout=60):
 def discover_ip(runner, s):
     import ipaddress
     candidates = []
-    for row in runner.virsh('net-dhcp-leases', 'maclab', '--mac', s['mac']).splitlines():
+    for row in runner.virsh('net-dhcp-leases', 'exuvia', '--mac', s['mac']).splitlines():
         fields = row.split()
         if len(fields) >= 5 and fields[2].lower() == s['mac']:
             if s['platform'] == 'linux' and (len(fields) < 7 or fields[6].lower() != '01:' + s['mac']):
@@ -118,9 +118,9 @@ def wait_ready(runner, s, provisioning=False):
             if ip:
                 s['ip'] = ip
                 if s['platform'] == 'linux':
-                    value = ssh(runner, s, 'cat', '/var/lib/maclab-provisioned.json')
+                    value = ssh(runner, s, 'cat', '/var/lib/exuvia-provisioned.json')
                 else:
-                    value = ssh(runner, s, "Get-Content -Raw C:\\ProgramData\\maclab\\provisioned.json")
+                    value = ssh(runner, s, "Get-Content -Raw C:\\ProgramData\\exuvia\\provisioned.json")
                 check(json.loads(value)['success'] is True, 'guest provisioning not complete')
                 return
         except (Blocked, ValueError, KeyError) as error:
@@ -173,7 +173,7 @@ def finish_maintenance(runner, s, platform):
     finally:
         if s:
             stop(runner, s)
-        runner.execute(['systemctl', '--user', 'stop', 'maclab-awake.service'])
+        runner.execute(['systemctl', '--user', 'stop', 'exuvia-awake.service'])
         runner.release('template:' + platform)
 
 
@@ -203,34 +203,34 @@ def linux_seed(runner, directory, public_key):
     key = runner_key(runner)
     source = SOURCE / 'libexec/guest/linux'
     files = []
-    for name in ('provision-template.sh', 'maclab-linux-ui.py', 'install-artifact.sh', 'type-secret.sh'):
-        files.append({'path': '/root/maclab/' + name, 'permissions': '0755', 'encoding': 'b64',
+    for name in ('provision-template.sh', 'exuvia-linux-ui.py', 'install-artifact.sh', 'type-secret.sh'):
+        files.append({'path': '/root/exuvia/' + name, 'permissions': '0755', 'encoding': 'b64',
                       'content': base64.b64encode((source / name).read_bytes()).decode()})
     files.extend([
-        {'path': '/root/maclab/controller.pub', 'permissions': '0600', 'content': public_key + '\n'},
-        {'path': '/root/maclab/runner.pub', 'permissions': '0600', 'content': key.with_suffix('.pub').read_text()},
-        {'path': '/usr/local/libexec/maclab/template-probe.py', 'permissions': '0755',
+        {'path': '/root/exuvia/controller.pub', 'permissions': '0600', 'content': public_key + '\n'},
+        {'path': '/root/exuvia/runner.pub', 'permissions': '0600', 'content': key.with_suffix('.pub').read_text()},
+        {'path': '/usr/local/libexec/exuvia/template-probe.py', 'permissions': '0755',
          'content': (SOURCE / 'libexec/template/kvm/linux-probe.py').read_text()},
-        {'path': '/etc/sudoers.d/maclab-template', 'permissions': '0440',
+        {'path': '/etc/sudoers.d/exuvia-template', 'permissions': '0440',
          'content': 'admin ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff\n'}])
-    config = {'hostname': 'maclab-linux', 'ssh_pwauth': False,
+    config = {'hostname': 'exuvia-linux', 'ssh_pwauth': False,
               'users': [{'name': 'admin', 'primary_group': 'admin', 'shell': '/bin/bash', 'groups': ['adm', 'sudo'],
                          'lock_passwd': True, 'sudo': 'ALL=(ALL) NOPASSWD:ALL',
                          'ssh_authorized_keys': [public_key, key.with_suffix('.pub').read_text().strip()]}],
               'write_files': files,
               'runcmd': [['bash', '-euc', '''
-bash /root/maclab/provision-template.sh /root/maclab/controller.pub /root/maclab/maclab-linux-ui.py /root/maclab/install-artifact.sh /root/maclab/type-secret.sh
-cat /root/maclab/runner.pub >> /home/admin/.ssh/authorized_keys
+bash /root/exuvia/provision-template.sh /root/exuvia/controller.pub /root/exuvia/exuvia-linux-ui.py /root/exuvia/install-artifact.sh /root/exuvia/type-secret.sh
+cat /root/exuvia/runner.pub >> /home/admin/.ssh/authorized_keys
 sed -i '/^admin /d' /etc/sudoers.d/90-cloud-init-users
 systemctl set-default graphical.target
-printf '%s' '{"success":true,"architecture":"x86_64"}' > /var/lib/maclab-provisioned.json
+printf '%s' '{"success":true,"architecture":"x86_64"}' > /var/lib/exuvia-provisioned.json
 ''']],
               'power_state': {'mode': 'reboot', 'timeout': 30, 'condition': True}}
     seed = directory / 'seed'
     seed.mkdir()
     (seed / 'user-data').write_text('#cloud-config\n' + json.dumps(config))
-    (seed / 'meta-data').write_text('instance-id: maclab-' + uuid.uuid4().hex + '\n')
-    (seed / 'network-config').write_text(json.dumps({'version': 2, 'ethernets': {'maclab': {
+    (seed / 'meta-data').write_text('instance-id: exuvia-' + uuid.uuid4().hex + '\n')
+    (seed / 'network-config').write_text(json.dumps({'version': 2, 'ethernets': {'exuvia': {
         'match': {'name': 'en*'}, 'dhcp4': True, 'dhcp6': False, 'dhcp-identifier': 'mac'}}}))
     output = directory / 'seed.iso'
     runner.execute(['xorriso', '-as', 'mkisofs', '-quiet', '-V', 'cidata', '-J', '-r', '-o', str(output), str(seed)])
@@ -262,7 +262,7 @@ def windows_media(runner, directory, public_key):
         runner.execute([str(extractor), 'x', '-y', '-tUdf', '-o' + str(tree), str(source)], timeout=600)
         check((tree / 'efi/microsoft/boot/efisys_noprompt.bin').is_file(), 'Windows ISO has no unattended EFI boot image')
         runner.execute(['xorriso', '-as', 'mkisofs', '-iso-level', '3', '-J', '-joliet-long',
-                        '-V', 'MACLAB_WIN_X64', '-e', 'efi/microsoft/boot/efisys_noprompt.bin',
+                        '-V', 'EXUVIA_WIN_X64', '-e', 'efi/microsoft/boot/efisys_noprompt.bin',
                         '-no-emul-boot', '-o', str(boot_iso), str(tree)], timeout=600)
         os.chmod(boot_iso, 0o644)
         runner.write(boot_proof, {'source_sha256': source_hash, 'sha256': sha256(boot_iso)})
@@ -286,7 +286,7 @@ def windows_media(runner, directory, public_key):
                      ('init-windows.ps1', 'init-windows.ps1'), ('autounattend.xml', 'autounattend.xml')):
         shutil.copyfile(SOURCE / 'libexec/template/kvm' / src, bundle / dst)
     iso = directory / 'tools.iso'
-    runner.execute(['xorriso', '-as', 'mkisofs', '-quiet', '-J', '-r', '-V', 'MACLABTOOLS', '-o', str(iso), str(bundle)])
+    runner.execute(['xorriso', '-as', 'mkisofs', '-quiet', '-J', '-r', '-V', 'EXUVIATOOLS', '-o', str(iso), str(bundle)])
     os.chmod(iso, 0o644)
     return [boot_iso, iso]
 
@@ -300,7 +300,7 @@ def linux_proof(runner, s):
     last = ''
     while time.monotonic() < deadline:
         try:
-            health = json.loads(ssh(runner, s, *env, '/usr/local/bin/maclab-linux-ui', 'health', '--json'))
+            health = json.loads(ssh(runner, s, *env, '/usr/local/bin/exuvia-linux-ui', 'health', '--json'))
             data = health['data']
             check(health['success'] and all(data[x] for x in ('atspi', 'capture', 'input'))
                   and data['resolution'] == '1440x900', 'Linux UI health failed')
@@ -310,17 +310,17 @@ def linux_proof(runner, s):
             time.sleep(3)
     else:
         raise Blocked('Linux GUI did not become ready: ' + last)
-    ssh(runner, s, *env, 'sh', '-c', 'nohup /usr/bin/python3 /usr/local/libexec/maclab/template-probe.py >/tmp/maclab-probe.log 2>&1 </dev/null &')
+    ssh(runner, s, *env, 'sh', '-c', 'nohup /usr/bin/python3 /usr/local/libexec/exuvia/template-probe.py >/tmp/exuvia-probe.log 2>&1 </dev/null &')
     time.sleep(3)
-    ui = [*env, '/usr/local/bin/maclab-linux-ui']
-    selector = ['--app', 'template-probe.py', '--window-title', 'Maclab Template Probe']
-    snapshot = json.loads(ssh(runner, s, *ui, 'see', *selector, '--json', '--path', '/tmp/maclab-template.png'))
+    ui = [*env, '/usr/local/bin/exuvia-linux-ui']
+    selector = ['--app', 'template-probe.py', '--window-title', 'Exuvia Template Probe']
+    snapshot = json.loads(ssh(runner, s, *ui, 'see', *selector, '--json', '--path', '/tmp/exuvia-template.png'))
     entries = [x for x in snapshot['data']['ui_elements'] if x.get('label') == 'Template input' or x.get('name') == 'Template input']
     check(len(entries) == 1, 'template input is ambiguous')
     ssh(runner, s, *ui, 'click', *selector, '--element-id', entries[0]['id'], '--json')
-    marker = 'maclab x64 template verified'
+    marker = 'exuvia x64 template verified'
     ssh(runner, s, *ui, 'type', marker, *selector, '--json')
-    snapshot = json.loads(ssh(runner, s, *ui, 'see', *selector, '--json', '--path', '/tmp/maclab-template.png'))
+    snapshot = json.loads(ssh(runner, s, *ui, 'see', *selector, '--json', '--path', '/tmp/exuvia-template.png'))
     # Functional snapshots intentionally omit editable values for secret safety.
     # Read only this fixed, non-secret template fixture's exact text interface.
     readback = ssh(runner, s, *env, 'python3', '-c', '''
@@ -341,10 +341,10 @@ print(Atspi.Text.get_text(entries[0], 0, -1))
 ''')
     runner.write(Path(s['vm_dir']) / 'input-proof.json', {'snapshot': snapshot, 'observed': readback})
     check(readback == marker, 'template input marker was not observed')
-    pixels = ssh(runner, s, 'identify', '-format', '%wx%h %k %[fx:standard_deviation]', '/tmp/maclab-template.png').split()
+    pixels = ssh(runner, s, 'identify', '-format', '%wx%h %k %[fx:standard_deviation]', '/tmp/exuvia-template.png').split()
     check(len(pixels) == 3 and int(pixels[1]) > 16
           and float(pixels[2]) > 0.005, 'template window capture is blank')
-    ssh(runner, s, 'pkill', '-f', '^/usr/bin/python3 /usr/local/libexec/maclab/template-probe.py$')
+    ssh(runner, s, 'pkill', '-f', '^/usr/bin/python3 /usr/local/libexec/exuvia/template-probe.py$')
     return {'success': True, 'architecture': ssh(runner, s, 'uname', '-m'), 'health': health,
             'uiProof': {'input': True, 'markerObserved': True, 'capture': pixels}, 'snapshot': snapshot}
 
@@ -352,14 +352,14 @@ print(Atspi.Text.get_text(entries[0], 0, -1))
 def prove(runner, s):
     if s['platform'] == 'linux':
         proof = linux_proof(runner, s)
-        guest_png = '/tmp/maclab-template.png'
+        guest_png = '/tmp/exuvia-template.png'
     else:
-        proof = json.loads(ssh(runner, s, "& C:\\ProgramData\\maclab\\verify-template.ps1", timeout=240))
+        proof = json.loads(ssh(runner, s, "& C:\\ProgramData\\exuvia\\verify-template.ps1", timeout=240))
         check(proof['success'] and proof['architecture'] == 'AMD64' and proof['uiProof']['markerObserved'], 'Windows UI proof failed')
         license = proof['license']
         check(license['status'] == 1 or (license['status'] in (2, 3, 6) and license['graceMinutesRemaining'] > 0),
               'Windows evaluation is not activated or has expired')
-        guest_png = 'C:/Windows/Temp/maclab-template-notepad.png'
+        guest_png = 'C:/Windows/Temp/exuvia-template-notepad.png'
     destination = Path(s['vm_dir']) / 'verification.png'
     runner.execute(['scp', '-O', '-i', str(runner_key(runner)), '-o', 'IdentitiesOnly=yes',
                     '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
@@ -394,7 +394,7 @@ def prepare(runner, request):
         stage.mkdir(mode=0o711)
         os.chmod(stage, 0o711)
         s = {'run_id': 'template-' + platform, 'owner': str(uuid.uuid4()), 'uuid': str(uuid.uuid4()),
-             'vm_name': 'maclab-template-' + platform + '-x64-v1-staging', 'vm_dir': str(stage),
+             'vm_name': 'exuvia-template-' + platform + '-x64-v1-staging', 'vm_dir': str(stage),
              'platform': platform, 'memory_mib': 4096 if platform == 'windows' else 3072,
              'mac': '52:54:00:' + ':'.join(f'{x:02x}' for x in os.urandom(3)),
              'baked_sha256': baked_hash(platform),
@@ -417,7 +417,7 @@ def prepare(runner, request):
         (stage / 'domain.xml').write_text(xml)
         runner.virsh('define', str(stage / 'domain.xml'))
         runner.assert_domain(s)
-        runner.execute(['systemctl', '--user', 'start', 'maclab-awake.service'])
+        runner.execute(['systemctl', '--user', 'start', 'exuvia-awake.service'])
         runner.virsh('start', s['uuid'])
         if platform == 'windows':
             finish_windows_install_boot(runner, s, media[1])
@@ -453,7 +453,7 @@ def verify(runner, request):
         firmware = firmware_for(platform)
         (stage / 'domain.xml').write_text(runner.xml(s, stage / 'disk.qcow2', stage / 'nvram.fd', firmware))
         runner.virsh('define', str(stage / 'domain.xml'))
-        runner.execute(['systemctl', '--user', 'start', 'maclab-awake.service'])
+        runner.execute(['systemctl', '--user', 'start', 'exuvia-awake.service'])
         runner.virsh('start', s['uuid'])
         wait_ready(runner, s)
         proof = prove(runner, s)

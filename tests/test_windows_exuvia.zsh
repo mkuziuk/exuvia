@@ -1,17 +1,17 @@
 #!/bin/zsh
-export MACLAB_TARGETS_FILE="${0:A:h:h}/config/targets.local.json"
+export EXUVIA_TARGETS_FILE="${0:A:h:h}/config/targets.local.json"
 set -euo pipefail
 
-typeset -gr MACLAB_HOME=${0:A:h:h}
-temp=$(mktemp -d /tmp/maclab-windows-unit.XXXXXX)
-if [[ ${MACLAB_TEST_KEEP_TEMP:-0} == 1 ]]; then
-  print -u2 -r -- "MACLAB_TEST_TEMP=$temp"
+typeset -gr EXUVIA_HOME=${0:A:h:h}
+temp=$(mktemp -d /tmp/exuvia-windows-unit.XXXXXX)
+if [[ ${EXUVIA_TEST_KEEP_TEMP:-0} == 1 ]]; then
+  print -u2 -r -- "EXUVIA_TEST_TEMP=$temp"
 else
   trap '/bin/rm -rf "$temp"' EXIT INT TERM
 fi
-source "$MACLAB_HOME/tests/platform_test_helpers.zsh"
+source "$EXUVIA_HOME/tests/platform_test_helpers.zsh"
 platform_test_setup
-export MACLAB_SSH_BIN="$MACLAB_HOME/tests/mocks/ssh-windows"
+export EXUVIA_SSH_BIN="$EXUVIA_HOME/tests/mocks/ssh-windows"
 windows_manifest="$state/template-manifest-windows.json"
 /usr/bin/jq '.guest.uiProof.markerObserved = true' "$windows_manifest" > "$windows_manifest.tmp"
 /bin/mv "$windows_manifest.tmp" "$windows_manifest"
@@ -27,10 +27,10 @@ update_state() {
 # The VMX path and executable must both match, including spaces in either.
 # A failed ps cannot be mistaken for an empty inventory by a shell caller.
 (
-  source "$MACLAB_HOME/libexec/windows-fusion.zsh"
-  MACLAB_FUSION_APP='/Volumes/External SSD/VMware Fusion.app'
+  source "$EXUVIA_HOME/libexec/windows-fusion.zsh"
+  EXUVIA_FUSION_APP='/Volumes/External SSD/VMware Fusion.app'
   vmx='/test #1/гость.vmx'
-  executable="$MACLAB_FUSION_APP/Contents/Library/vmware-vmx"
+  executable="$EXUVIA_FUSION_APP/Contents/Library/vmware-vmx"
   function /bin/ps {
     [[ "$LC_ALL" == en_US.UTF-8 ]] || return 1
     print -r -- "  101 $executable -s option $vmx"
@@ -42,7 +42,7 @@ update_state() {
   [[ $(LC_ALL=C windows_fusion_vmx_processes "$vmx") == $'101\n102' ]]
   function /bin/ps {
     [[ "$*" == '-axww -o comm=' ]] || return 1
-    print -r -- "$MACLAB_FUSION_APP/Contents/MacOS/VMware Fusion"
+    print -r -- "$EXUVIA_FUSION_APP/Contents/MacOS/VMware Fusion"
   }
   windows_fusion_app_running
   function /bin/ps { print -r -- 'not a process row'; }
@@ -55,18 +55,18 @@ update_state() {
 # Keep signals and time entirely inside this subshell. A stopped process
 # that survives TERM may receive KILL only after the same proof is repeated.
 (
-  source "$MACLAB_HOME/libexec/windows-fusion.zsh"
+  source "$EXUVIA_HOME/libexec/windows-fusion.zsh"
   cat > "$temp/query" <<'MOCK'
 #!/bin/zsh
 [[ "$*" == '/mock.vmx Power query' ]] || exit 1
 if [[ "$fake_power" == stalled ]]; then
   /bin/sleep 4
-  touch "$MOCK_MACLAB_ROOT/query-overran"
+  touch "$MOCK_EXUVIA_ROOT/query-overran"
 fi
 print -r -- "$fake_power"
 MOCK
   chmod +x "$temp/query"
-  export MACLAB_VMCLI_BIN="$temp/query" fake_power
+  export EXUVIA_VMCLI_BIN="$temp/query" fake_power
   windows_fusion_app_running() { [[ "$service" == running ]]; }
   windows_fusion_vmx_processes() { print -r -- "$fake_pid"; }
   function /bin/kill {
@@ -102,17 +102,17 @@ MOCK
 # Lease statements can wrap lines. A contradictory second field must not
 # validate a stale or unrelated lease just because the first field matches.
 (
-  source "$MACLAB_HOME/libexec/windows-fusion.zsh"
-  MACLAB_VMWARE_NAT_LEASES="$temp/isolated.leases"
+  source "$EXUVIA_HOME/libexec/windows-fusion.zsh"
+  EXUVIA_VMWARE_NAT_LEASES="$temp/isolated.leases"
   mac=00:50:56:aa:bb:cc
   started=$(/bin/date -u +%s)
   stamp=$(/bin/date -u '+%Y/%m/%d %H:%M:%S')
   fields="starts 1 $stamp; ends never; hardware ethernet $mac;"
-  print -r -- "lease 192.0.2.20 { $fields binding state active; next binding state free; }" > "$MACLAB_VMWARE_NAT_LEASES"
+  print -r -- "lease 192.0.2.20 { $fields binding state active; next binding state free; }" > "$EXUVIA_VMWARE_NAT_LEASES"
   [[ $(windows_fusion_lease_ip "$mac" "$started") == 192.0.2.20 ]]
   for field in 'starts 1 1999/01/01 00:01:00;' 'ends 1 1999/01/01 00:01:00;' \
       'hardware ethernet 01:23:45:67:89:ab;' $'binding\nstate backup;'; do
-    print -r -- "lease 192.0.2.20 { $fields $field }" > "$MACLAB_VMWARE_NAT_LEASES"
+    print -r -- "lease 192.0.2.20 { $fields $field }" > "$EXUVIA_VMWARE_NAT_LEASES"
     expect_exit 1 windows_fusion_lease_ip "$mac" "$started"
   done
 )
@@ -122,18 +122,18 @@ MOCK
 doctor_id=windows-doctor
 new_run_for windows "$doctor_id" >/dev/null
 # A partial or broken override must never fall back to a real installation.
-expect_exit 2 env -u MACLAB_VMCLI_BIN "$MACLAB_HOME/bin/exuvia" doctor --run-id "$doctor_id" --host-only
-expect_exit 2 env -u MACLAB_VMRUN_BIN "$MACLAB_HOME/bin/exuvia" doctor --run-id "$doctor_id" --host-only
-expect_exit 2 env MACLAB_VMCLI_BIN="$temp/missing" "$MACLAB_HOME/bin/exuvia" doctor --run-id "$doctor_id" --host-only
-ln -s "${MACLAB_WINDOWS_TEMPLATE_VMX:h}" "$temp/template-link"
-expect_exit 2 env MACLAB_WINDOWS_TEMPLATE_VMX="${temp:A}/template-link/${MACLAB_WINDOWS_TEMPLATE_VMX:t}" \
-  "$MACLAB_HOME/bin/exuvia" doctor --run-id "$doctor_id"
+expect_exit 2 env -u EXUVIA_VMCLI_BIN "$EXUVIA_HOME/bin/exuvia" doctor --run-id "$doctor_id" --host-only
+expect_exit 2 env -u EXUVIA_VMRUN_BIN "$EXUVIA_HOME/bin/exuvia" doctor --run-id "$doctor_id" --host-only
+expect_exit 2 env EXUVIA_VMCLI_BIN="$temp/missing" "$EXUVIA_HOME/bin/exuvia" doctor --run-id "$doctor_id" --host-only
+ln -s "${EXUVIA_WINDOWS_TEMPLATE_VMX:h}" "$temp/template-link"
+expect_exit 2 env EXUVIA_WINDOWS_TEMPLATE_VMX="${temp:A}/template-link/${EXUVIA_WINDOWS_TEMPLATE_VMX:t}" \
+  "$EXUVIA_HOME/bin/exuvia" doctor --run-id "$doctor_id"
 [[ ! -s "$mock_root/vmcli-commands" && ! -s "$mock_root/vmrun-commands" ]]
 doctor=$(exuvia doctor --run-id "$doctor_id")
 [[ "$doctor" == *'HYPERVISOR=VMware Fusion'* ]]
 [[ "$doctor" == *'WINAPP_VERSION=0.5.0'* ]]
 assert_file_contains "$mock_root/vmcli-commands" \
-  "$MACLAB_WINDOWS_TEMPLATE_VMX Snapshot query --format json"
+  "$EXUVIA_WINDOWS_TEMPLATE_VMX Snapshot query --format json"
 
 bad_manifest="$state/template-manifest-windows.json.bad"
 /bin/cp "$state/template-manifest-windows.json" "$bad_manifest"
@@ -174,7 +174,7 @@ expect_exit 2 exuvia doctor --run-id "$doctor_id"
 # vmcli call streamed the Fusion encryption password; the golden VM is now
 # unencrypted and doctor reads no Keychain item at all. Application-login
 # aliases are unaffected and still checked by `exuvia secret`.
-env MOCK_SECURITY_FAIL=1 "$MACLAB_HOME/bin/exuvia" doctor --run-id "$doctor_id" >/dev/null
+env MOCK_SECURITY_FAIL=1 "$EXUVIA_HOME/bin/exuvia" doctor --run-id "$doctor_id" >/dev/null
 
 # A destination collision never conveys ownership, even on repeated explicit
 # cleanup. A refused start must not become a cleanup_failed clone on retry.
@@ -200,26 +200,25 @@ jq -e '.status == "created"' "$(state_path "$stale_id")" >/dev/null
 [[ ! -e "$state/active/windows" && ! -e "$(jq -er .vm_dir "$(state_path "$stale_id")")" ]]
 exuvia cleanup --run-id "$stale_id" >/dev/null
 
-# A lock and a shell-era cleanup failure alone cannot prove that a clone
-# was created. A known collision also contradicts a stale start timestamp.
-legacy_id=windows-old-clone-collision
-new_run_for windows "$legacy_id" >/dev/null
-update_state "$legacy_id" 'del(.state_schema, .recovery_only) | .status = "cleanup_failed" | .finished_at = .started_at'
-legacy_vmx=$(jq -er .vmx_path "$(state_path "$legacy_id")")
-mkdir -p "${legacy_vmx:h}"
-: > "$legacy_vmx"
-print -r -- "$legacy_vmx" >> "$mock_root/vmcli-powered"
-mock_platform_owner windows "$legacy_id"
+# A lock and timestamps alone cannot prove that a clone was created.
+id=windows-unconfirmed-clone
+new_run_for windows "$id" >/dev/null
+update_state "$id" '.status = "cleanup_failed" | .session = {finished_at:.started_at}'
+vmx=$(jq -er .vmx_path "$(state_path "$id")")
+mkdir -p "${vmx:h}"
+: > "$vmx"
+print -r -- "$vmx" >> "$mock_root/vmcli-powered"
+mock_platform_owner windows "$id"
 : > "$mock_root/vmcli-commands"
-expect_exit 2 exuvia cleanup --run-id "$legacy_id"
-update_state "$legacy_id" '.vm_start_at = .started_at |
-  .blocked_reason = "Fusion could not create the authorized full Windows clone"'
-expect_exit 2 exuvia cleanup --run-id "$legacy_id"
-[[ ! -s "$mock_root/vmcli-commands" && $(<"$mock_root/vmcli-powered") == "$legacy_vmx" ]]
-[[ $(<"$state/active/windows/owner") == "run:$legacy_id" ]]
-mv "${legacy_vmx:h}" "$temp/legacy-foreign-vm"
+expect_exit 2 exuvia cleanup --run-id "$id"
+update_state "$id" '.session.vm_start_at = .started_at |
+  .session.guest = {ready_at:.started_at, architecture:.expected_architecture, guest_version:"Windows 11 Pro"}'
+expect_exit 2 exuvia cleanup --run-id "$id"
+[[ ! -s "$mock_root/vmcli-commands" && $(<"$mock_root/vmcli-powered") == "$vmx" ]]
+[[ $(<"$state/active/windows/owner") == "run:$id" ]]
+mv "${vmx:h}" "$temp/foreign-vm"
 : > "$mock_root/vmcli-powered"
-exuvia cleanup --run-id "$legacy_id" >/dev/null
+exuvia cleanup --run-id "$id" >/dev/null
 
 # Simulate another writer winning the VMX after mkdir and before the clone
 # tool reports a collision. Even an exact, powered VMX is unconfirmed here.
@@ -232,11 +231,11 @@ if [[ $2 == Snapshot && $3 == Clone ]]; then
   (
     print -r -- other-vm > "$target"
     print -r -- keep > "${target:h}/unknown-file"
-    print -r -- "$target" >> "$MOCK_MACLAB_ROOT/vmcli-powered"
+    print -r -- "$target" >> "$MOCK_EXUVIA_ROOT/vmcli-powered"
   )
   exit 1
 fi
-exec "$MACLAB_HOME/tests/mocks/vmcli" "$@"
+exec "$EXUVIA_HOME/tests/mocks/vmcli" "$@"
 MOCK
 chmod +x "$temp/vmcli-collision"
 for fault in MOCK_VMCLI_FAIL_PARTIAL MOCK_VMCLI_FAIL_CLONE collision; do
@@ -246,14 +245,14 @@ for fault in MOCK_VMCLI_FAIL_PARTIAL MOCK_VMCLI_FAIL_CLONE collision; do
   partial_vmx=$(jq -er .vmx_path "$partial_file")
   partial_dir=${partial_vmx:h}
   inject="$fault=1"
-  [[ $fault != collision ]] || inject="MACLAB_VMCLI_BIN=$temp/vmcli-collision"
-  expect_exit 2 env "$inject" "$MACLAB_HOME/bin/exuvia" up --run-id "$partial_id"
+  [[ $fault != collision ]] || inject="EXUVIA_VMCLI_BIN=$temp/vmcli-collision"
+  expect_exit 2 env "$inject" "$EXUVIA_HOME/bin/exuvia" up --run-id "$partial_id"
   jq -e '.status == "cleanup_failed" and .clone_type == null and .fusion_directory != null
     and (.blocked_reason | contains("clone"))' "$partial_file" >/dev/null
   # A controller killed before it handles the clone exit has no failure
   # message. Its pre-clone timestamp still gives no ownership of this VMX.
   if [[ $fault == MOCK_VMCLI_FAIL_CLONE ]]; then
-    update_state "$partial_id" '.status = "starting" | del(.finished_at, .blocked_reason)'
+    update_state "$partial_id" '.status = "starting" | del(.session.finished_at, .blocked_reason)'
   fi
   expect_exit 2 exuvia cleanup --run-id "$partial_id"
   expect_exit 2 exuvia down --run-id "$partial_id" --keep-on-failure
@@ -292,8 +291,8 @@ done
 interrupted_id=windows-interrupted
 new_run_for windows "$interrupted_id" >/dev/null
 interrupted_vmx=$(jq -er .vmx_path "$(state_path "$interrupted_id")")
-MOCK_WINDOWS_FAIL_IP=1 MACLAB_VM_TIMEOUT_SECONDS=30 \
-  "$MACLAB_HOME/bin/exuvia" up --run-id "$interrupted_id" > "$temp/interrupted.log" 2>&1 &
+MOCK_WINDOWS_FAIL_IP=1 EXUVIA_VM_TIMEOUT_SECONDS=30 \
+  "$EXUVIA_HOME/bin/exuvia" up --run-id "$interrupted_id" > "$temp/interrupted.log" 2>&1 &
 controller=$!
 for attempt in {1..250}; do
   [[ $(<"$mock_root/vmcli-powered") == "$interrupted_vmx" ]] && break
@@ -313,16 +312,16 @@ id=$(new_run_for windows windows-console-stall)
 cat > "$temp/capture" <<'MOCK'
 #!/bin/zsh
 if [[ "$*" == *'MKS captureScreenshot'* ]]; then
-  [[ ! -d /dev/fd/0 ]] || touch "$MOCK_MACLAB_ROOT/capture-inherited-lock"
-  touch "$MOCK_MACLAB_ROOT/capture-started"
+  [[ ! -d /dev/fd/0 ]] || touch "$MOCK_EXUVIA_ROOT/capture-inherited-lock"
+  touch "$MOCK_EXUVIA_ROOT/capture-started"
   /bin/sleep 4
-  touch "$MOCK_MACLAB_ROOT/capture-overran"
+  touch "$MOCK_EXUVIA_ROOT/capture-overran"
 fi
-exec "$MACLAB_HOME/tests/mocks/vmcli" "$@"
+exec "$EXUVIA_HOME/tests/mocks/vmcli" "$@"
 MOCK
 chmod +x "$temp/capture"
-expect_exit 2 env MACLAB_VMCLI_BIN="$temp/capture" MOCK_WINDOWS_FAIL_BRIDGE=1 MACLAB_SESSION_TIMEOUT_SECONDS=1 \
-  "$MACLAB_HOME/bin/exuvia" up --run-id "$id"
+expect_exit 2 env EXUVIA_VMCLI_BIN="$temp/capture" MOCK_WINDOWS_FAIL_BRIDGE=1 EXUVIA_SESSION_TIMEOUT_SECONDS=1 \
+  "$EXUVIA_HOME/bin/exuvia" up --run-id "$id"
 [[ -f "$mock_root/capture-started" && ! -e "$mock_root/capture-inherited-lock" && ! -e "$mock_root/capture-overran" ]]
 [[ ! -e "$state/active/windows" && ! -e "$(result_for "$id")/evidence/windows-console.png" ]]
 jq -e '.status == "deleted"' "$(state_path "$id")" >/dev/null
@@ -371,7 +370,7 @@ for fault expected in ${(kv)faults}; do
   : > "$mock_root/windows-bridge-requests"
   : > "$mock_root/ssh-windows-commands"
   : > "$mock_root/windows-argv-lines"
-  expect_exit 2 env MACLAB_SESSION_TIMEOUT_SECONDS=1 "$fault=1" "$MACLAB_HOME/bin/exuvia" up --run-id "$id"
+  expect_exit 2 env EXUVIA_SESSION_TIMEOUT_SECONDS=1 "$fault=1" "$EXUVIA_HOME/bin/exuvia" up --run-id "$id"
   file=$(state_path "$id")
   [[ $(/usr/bin/jq -r .status "$file") == deleted ]]
   [[ $(/usr/bin/jq -r .blocked_reason "$file") == *"$expected"* ]]
@@ -380,7 +379,7 @@ for fault expected in ${(kv)faults}; do
   elif [[ "$expected" == helpers ]]; then
     if [[ "$fault" == MOCK_WINDOWS_HELPER_STALL ]]; then
       [[ -s "$mock_root/helper-upload.pid" ]]
-      jq -e --arg dir "C:\\ProgramData\\maclab\\runs\\$id\\helpers\\" '
+      jq -e --arg dir "C:\\ProgramData\\exuvia\\runs\\$id\\helpers\\" '
         (.guest_paths // [.files[].guest_path]) == [$dir + "bridge-client.ps1", $dir + "install-artifact.ps1"]
       ' "$(result_for "$id")/windows-helpers-blocked.json" >/dev/null
       if kill -0 "$(<"$mock_root/helper-upload.pid")" 2>/dev/null; then
@@ -424,7 +423,7 @@ done
 stale_id=windows-helper-stale
 new_run_for windows "$stale_id" >/dev/null
 expect_exit 2 env MOCK_WINDOWS_HELPER_STALE=bridge-client.ps1 \
-  "$MACLAB_HOME/bin/exuvia" up --run-id "$stale_id"
+  "$EXUVIA_HOME/bin/exuvia" up --run-id "$stale_id"
 [[ $(/usr/bin/jq -r .blocked_reason "$(state_path "$stale_id")") == *helpers* ]]
 [[ ! -e "$(/usr/bin/jq -r .vm_dir "$(state_path "$stale_id")")" ]]
 
@@ -436,7 +435,7 @@ new_run_for windows "$readonly_ok_id" >/dev/null
 : > "$mock_root/guest-helper-checks"
 : > "$mock_root/guest-readonly-cleared"
 : > "$mock_root/scp-commands"
-env MOCK_WINDOWS_RUNNER_READONLY=1 "$MACLAB_HOME/bin/exuvia" up --run-id "$readonly_ok_id" >/dev/null
+env MOCK_WINDOWS_RUNNER_READONLY=1 "$EXUVIA_HOME/bin/exuvia" up --run-id "$readonly_ok_id" >/dev/null
 [[ $(<"$mock_root/guest-helper-checks") == $'prepare\nverify' ]]
 [[ ! -s "$mock_root/guest-readonly-cleared" && $(<"$mock_root/scp-commands") != *'interactive-runner.ps1'* ]]
 /usr/bin/jq -e '
@@ -454,13 +453,13 @@ exuvia down --run-id "$readonly_ok_id" >/dev/null
 replace_id=windows-runner-replaced
 new_run_for windows "$replace_id" >/dev/null
 env MOCK_WINDOWS_RUNNER_STALE=1 MOCK_WINDOWS_RUNNER_READONLY=1 \
-  "$MACLAB_HOME/bin/exuvia" up --run-id "$replace_id" >/dev/null
+  "$EXUVIA_HOME/bin/exuvia" up --run-id "$replace_id" >/dev/null
 [[ $(<"$mock_root/guest-helper-checks") == $'prepare\nverify' ]]
 assert_file_contains "$mock_root/guest-readonly-cleared" 'interactive-runner.ps1'
 assert_file_contains "$mock_root/scp-commands" \
-  "$MACLAB_HOME/libexec/guest/windows/interactive-runner.ps1"
+  "$EXUVIA_HOME/libexec/guest/windows/interactive-runner.ps1"
 [[ $(grep -cF -- '/libexec/guest/windows/' "$mock_root/scp-commands") -eq 2 ]]
-assert_file_contains "$mock_root/scp-commands" ':C:/ProgramData/maclab/interactive-runner.ps1'
+assert_file_contains "$mock_root/scp-commands" ':C:/ProgramData/exuvia/interactive-runner.ps1'
 /usr/bin/jq -e '
   [.helpers[] | select(.source == "interactive-runner.ps1")] | length == 1
 ' "$(result_for "$replace_id")/windows-helpers-ready.json" >/dev/null
@@ -489,37 +488,38 @@ assert_file_contains "$mock_root/ssh-windows-commands" 'cmd.exe /d /c exit 0'
   and ([.helpers[].source] | sort == ["bridge-client.ps1","install-artifact.ps1","interactive-runner.ps1"])
   and (.helpers | all(.sha256 | test("^[0-9a-f]{64}$")))
   and ([.helpers[] | select(.placement == "run-owned") | .guest_path]
-       | all(startswith("C:\\ProgramData\\maclab\\runs\\")))
+       | all(startswith("C:\\ProgramData\\exuvia\\runs\\")))
   and ([.helpers[] | select(.source == "interactive-runner.ps1") | .guest_path]
-       == ["C:\\ProgramData\\maclab\\interactive-runner.ps1"])
+       == ["C:\\ProgramData\\exuvia\\interactive-runner.ps1"])
 ' "$(result_for "$ready_id")/windows-helpers-ready.json" >/dev/null
 /usr/bin/jq -e '.windows_runtime_helpers | length == 3' "$(state_path "$ready_id")" >/dev/null
-[[ $(grep -cF -- ":C:/ProgramData/maclab/runs/$ready_id/helpers" "$mock_root/scp-commands") -eq 1 ]]
+[[ $(grep -cF -- ":C:/ProgramData/exuvia/runs/$ready_id/helpers" "$mock_root/scp-commands") -eq 1 ]]
 assert_file_contains "$mock_root/scp-commands" \
-  " -- $MACLAB_HOME/libexec/guest/windows/bridge-client.ps1 $MACLAB_HOME/libexec/guest/windows/install-artifact.ps1 "
+  " -- $EXUVIA_HOME/libexec/guest/windows/bridge-client.ps1 $EXUVIA_HOME/libexec/guest/windows/install-artifact.ps1 "
 for helper in bridge-client.ps1 install-artifact.ps1; do
   assert_file_contains "$mock_root/scp-commands" \
-    "$MACLAB_HOME/libexec/guest/windows/$helper"
+    "$EXUVIA_HOME/libexec/guest/windows/$helper"
   [[ $(/usr/bin/jq -r --arg helper "$helper" \
     '.helpers[] | select(.source == $helper) | .sha256' \
     "$(result_for "$ready_id")/windows-helpers-ready.json") \
-    == $(/usr/bin/shasum -a 256 -- "$MACLAB_HOME/libexec/guest/windows/$helper" | /usr/bin/awk '{print $1}') ]]
+    == $(/usr/bin/shasum -a 256 -- "$EXUVIA_HOME/libexec/guest/windows/$helper" | /usr/bin/awk '{print $1}') ]]
 done
-# Nothing is written to the top of C:\ProgramData\maclab, which an unelevated
+# Nothing is written to the top of C:\ProgramData\exuvia, which an unelevated
 # session cannot write. The runner matched, so it was never re-uploaded.
-expect_exit 1 /usr/bin/grep -Eq 'C:/ProgramData/maclab/[A-Za-z-]+\.ps1' "$mock_root/scp-commands"
+expect_exit 1 /usr/bin/grep -Eq 'C:/ProgramData/exuvia/[A-Za-z-]+\.ps1' "$mock_root/scp-commands"
 ready_file=$(state_path "$ready_id")
 ready_result=$(result_for "$ready_id")
 # Sampling runs inside the verified interactive task. The host still pulls
 # and decodes the captured image, without pushing or running another script.
 expect_exit 1 /usr/bin/grep -Fq 'prove-image.ps1' "$mock_root/scp-commands" "$mock_root/windows-argv-lines"
-assert_file_contains "$mock_root/scp-commands" "C:/ProgramData/maclab/runs/$ready_id/readiness.png"
+assert_file_contains "$mock_root/scp-commands" "C:/ProgramData/exuvia/runs/$ready_id/readiness.png"
 [[ -f "$ready_result/windows-pixel-variance.stderr.log" ]]
 /usr/bin/jq -e '
-  .status == "running" and .clone_type == "full" and .architecture == "arm64"
-  and .guest_session == "interactive-console" and .ui_driver_version == "0.5.0"
-  and .guest_tools_version == "13.0.0"
-  and .guest_build == "26100" and .guest_update_level == "1742"
+  .status == "running" and .clone_type == "full" and .session.vm_start_at
+  and (.session.guest | .ready_at and .architecture == "arm64"
+    and .guest_session == "interactive-console" and .ui_driver_version == "0.5.0"
+    and .fusion.guest_tools_version == "13.0.0"
+    and .fusion.guest_build == "26100" and .fusion.guest_update_level == "1742")
   and .windows_hwnd == null and .windows_window_title == null and .windows_app == null
 ' "$ready_file" >/dev/null
 /usr/bin/jq -e '
@@ -531,7 +531,7 @@ assert_file_contains "$mock_root/scp-commands" "C:/ProgramData/maclab/runs/$read
   "$ready_result/windows-system-ready.json" >/dev/null
 /usr/bin/jq -e '
   .success == true and .command == "readiness"
-  and .data.launch.filePath == "C:\\ProgramData\\maclab\\runs\\template\\apps\\notepad.exe"
+  and .data.launch.filePath == "C:\\ProgramData\\exuvia\\runs\\template\\apps\\notepad.exe"
   and .data.launch.processId == 5150 and .data.screenshot.processId == .data.launch.processId
   and .data.input_proof.click == true and .data.input_proof.send_input == true
   and .data.input_proof.unlocked_console == true
@@ -549,9 +549,9 @@ jq -se --arg run "$ready_id" 'map(.action) == ["health", "readiness"] and .[1].a
   "$mock_root/windows-bridge-requests" >/dev/null
 [[ $(<"$mock_root/windows-argv-lines") != *'Stop-Process'* ]]
 assert_file_contains "$mock_root/winapp-commands" \
-  "send-keys maclab windows per-run proof $ready_id --verbatim --via send-input -w 0x00123456 --json"
+  "send-keys exuvia windows per-run proof $ready_id --verbatim --via send-input -w 0x00123456 --json"
 assert_file_contains "$mock_root/winapp-commands" \
-  "wait-for Text editor -w 0x00123456 --value maclab windows per-run proof $ready_id --timeout 5000 --json"
+  "wait-for Text editor -w 0x00123456 --value exuvia windows per-run proof $ready_id --timeout 5000 --json"
 assert_file_contains "$mock_root/winapp-commands" \
   'get-value Text editor -w 0x00123456 --json'
 ready_vmx=$(/usr/bin/jq -r .vmx_path "$ready_file")
@@ -559,7 +559,7 @@ ready_vm=$(/usr/bin/jq -r .vm_name "$ready_file")
 assert_file_contains "$mock_root/vmrun-commands" \
   '-T fusion list'
 assert_file_contains "$mock_root/vmcli-commands" \
-  "$MACLAB_WINDOWS_TEMPLATE_VMX Snapshot Clone 42 $ready_vmx $ready_vm"
+  "$EXUVIA_WINDOWS_TEMPLATE_VMX Snapshot Clone 42 $ready_vmx $ready_vm"
 assert_file_contains "$mock_root/vmcli-commands" "$ready_vmx Power Start --soft"
 expect_exit 1 /usr/bin/grep -Eq -- '(^| )(-l|--linked)( |$)' "$mock_root/vmcli-commands"
 expect_exit 1 /usr/bin/grep -Eq -- '(^| )-(vp|gu|gp)( |$)' "$mock_root/vmcli-commands"
@@ -579,8 +579,8 @@ expect_exit 2 exuvia cleanup --run-id "$ready_id"
 [[ -f "$ready_vmx" && $(<"$state/active/windows/owner") == "run:$ready_id" ]]
 update_state "$ready_id" 'del(.fusion_directory)'
 expect_exit 2 exuvia down --run-id "$ready_id"
-# Removing the request timestamp must not downgrade a current clone to a
-# historical one, even if its other timestamps and full-clone marker remain.
+# Removing the request timestamp cannot exempt a clone from directory
+# identity checks, even when the full-clone receipt remains.
 update_state "$ready_id" 'del(.start_requested_at)'
 expect_exit 2 exuvia down --run-id "$ready_id"
 update_state "$ready_id" ".fusion_directory = $directory_id | .start_requested_at = $start_time"
@@ -631,18 +631,18 @@ cat > "$temp/changed-install" <<'MOCK'
 #!/bin/zsh
 set -eu
 if [[ "${@[-2]}" == *'/install/msiexec.log' ]]; then
-  jq '.install_pending.started_at = "changed"' "$record" > "$record.tmp"
+  jq '.application.started_at = "2024-01-01T00:00:00Z"' "$record" > "$record.tmp"
   mv "$record.tmp" "$record"
 fi
-exec "$MACLAB_HOME/tests/mocks/scp-recording" "$@"
+exec "$EXUVIA_HOME/tests/mocks/scp-recording" "$@"
 MOCK
 chmod +x "$temp/changed-install"
 record=$(state_path windows-prepared-start)
 cp "$(result_for windows-prepared-start)/install/artifact.sha256" "$temp/first-receipt"
 print -r -- replacement > "$temp/replacement.msi"
-expect_exit 2 env MACLAB_SCP_BIN="$temp/changed-install" record="$record" \
-  "$MACLAB_HOME/bin/exuvia" install --run-id windows-prepared-start --artifact "$temp/replacement.msi"
-jq -e '.install_pending.started_at == "changed"' "$record" >/dev/null
+expect_exit 2 env EXUVIA_SCP_BIN="$temp/changed-install" record="$record" \
+  "$EXUVIA_HOME/bin/exuvia" install --run-id windows-prepared-start --artifact "$temp/replacement.msi"
+jq -e '.application | .status == "installing" and .installer_exited and .started_at == "2024-01-01T00:00:00Z"' "$record" >/dev/null
 cmp "$temp/first-receipt" "$(result_for windows-prepared-start)/install/artifact.sha256"
 exuvia down --run-id windows-prepared-start >/dev/null
 
@@ -651,19 +651,20 @@ new_run_for windows "$install_id" >/dev/null
 exuvia up --run-id "$install_id" >/dev/null
 : > "$mock_root/scp-commands"
 : > "$mock_root/ssh-windows-commands"
-expect_exit 2 exuvia install --run-id "$install_id" --artifact "$exe" --app-name MaclabFixture
+expect_exit 2 exuvia install --run-id "$install_id" --artifact "$exe" --app-name ExuviaFixture
 mock_pe "$exe" arm64 dll
-expect_exit 2 exuvia install --run-id "$install_id" --artifact "$exe" --app-name MaclabFixture
+expect_exit 2 exuvia install --run-id "$install_id" --artifact "$exe" --app-name ExuviaFixture
 [[ ! -s "$mock_root/ssh-windows-commands" && ! -s "$mock_root/scp-commands" ]]
 mock_pe "$exe" arm64
-MOCK_WINDOWS_FAIL_STAGING=1 expect_exit 2 exuvia install --run-id "$install_id" --artifact "$exe" --app-name MaclabFixture
+MOCK_WINDOWS_FAIL_STAGING=1 expect_exit 2 exuvia install --run-id "$install_id" --artifact "$exe" --app-name ExuviaFixture
 [[ ! -s "$mock_root/scp-commands" ]]
 : > "$mock_root/ssh-windows-commands"
-exe_output=$(exuvia install --run-id "$install_id" --artifact "$exe" --app-name MaclabFixture)
+exe_output=$(exuvia install --run-id "$install_id" --artifact "$exe" --app-name ExuviaFixture)
 (( $(wc -l < "$mock_root/ssh-windows-commands") == 2 )) # staging and install
 [[ $(grep -c '^INSTALLED_APP=' <<< "$exe_output") == 1 && "$exe_output" != *$'\r'* ]]
-[[ "$exe_output" == *'INSTALLED_APP=C:\ProgramData\maclab\runs\windows-install\apps\MaclabFixture.exe'* ]]
-/usr/bin/jq -e '.artifact_type == "portable-exe" and .artifact_architecture == "arm64" and .x64_emulated_smoke == false' \
+[[ "$exe_output" == *'INSTALLED_APP=C:\ProgramData\exuvia\runs\windows-install\apps\ExuviaFixture.exe'* ]]
+/usr/bin/jq -e '.application.status == "installed" and
+  (.application.installation | .artifact_type == "portable-exe" and .architecture == "arm64" and .x64_emulated == false)' \
   "$(state_path "$install_id")" >/dev/null
 # A portable EXE runs no Windows Installer transaction and therefore has no log.
 [[ ! -e "$(result_for "$install_id")/install/msiexec.log" ]]
@@ -678,38 +679,39 @@ if [[ "${@[-2]}" == *'/install/msiexec.log' ]]; then
   kill -KILL "$MOCK_CONTROLLER_PID"
   exit 0
 fi
-exec "$MACLAB_HOME/tests/mocks/scp-recording" "$@"
+exec "$EXUVIA_HOME/tests/mocks/scp-recording" "$@"
 MOCK
 chmod +x "$temp/interrupted-msi"
 rc=0
-MACLAB_SCP_BIN="$temp/interrupted-msi" /bin/zsh -c 'export MOCK_CONTROLLER_PID=$$; exec "$@"' test \
-  "$MACLAB_HOME/bin/exuvia" install --run-id "$install_id" --artifact "$msi" >/dev/null || rc=$?
+EXUVIA_SCP_BIN="$temp/interrupted-msi" /bin/zsh -c 'export MOCK_CONTROLLER_PID=$$; exec "$@"' test \
+  "$EXUVIA_HOME/bin/exuvia" install --run-id "$install_id" --artifact "$msi" >/dev/null || rc=$?
 [[ $rc == 137 ]]
 grep -RFq interrupted-msi-diagnostic "$(result_for "$install_id")/crashes"
 : > "$mock_root/windows-argv-lines"
 : > "$mock_root/scp-commands"
 msi_output=$(exuvia install --run-id "$install_id" --artifact "$msi")
 [[ $(grep -c '^INSTALLED_APP=' <<< "$msi_output") == 1 && "$msi_output" != *$'\r'* ]]
-[[ "$msi_output" == *'INSTALLED_APP=C:\Program Files\Maclab Fixture\MaclabFixture.exe'* ]]
+[[ "$msi_output" == *'INSTALLED_APP=C:\Program Files\Exuvia Fixture\ExuviaFixture.exe'* ]]
 expect_exit 1 /usr/bin/grep -Fxq -- '-AppName' "$mock_root/windows-argv-lines"
 # An MSI install retains the verbose Windows Installer log beside install.txt.
 # Status 0 alone cannot say whether a component was skipped, and the previous
 # blocked run had no log to answer that with.
 [[ -f "$(result_for "$install_id")/install/msiexec.log" ]]
 assert_file_contains "$mock_root/scp-commands" \
-  'C:/ProgramData/maclab/runs/windows-install/install/msiexec.log'
-MOCK_WINDOWS_PE_ARCH=x64 expect_exit 2 exuvia install --run-id "$install_id" --artifact "$exe" --app-name MaclabFixture
+  'C:/ProgramData/exuvia/runs/windows-install/install/msiexec.log'
+MOCK_WINDOWS_PE_ARCH=x64 expect_exit 2 exuvia install --run-id "$install_id" --artifact "$exe" --app-name ExuviaFixture
 mock_pe "$exe" x64
-expect_exit 2 env MOCK_WINDOWS_PE_ARCH=x86_64 "$MACLAB_HOME/bin/exuvia" install \
-  --run-id "$install_id" --artifact "$exe" --app-name MaclabFixture
-jq -e '.install_pending' "$(state_path "$install_id")" >/dev/null
-env MOCK_WINDOWS_PE_ARCH=x64 "$MACLAB_HOME/bin/exuvia" install --run-id "$install_id" \
-  --artifact "$exe" --app-name MaclabFixture >/dev/null
-/usr/bin/jq -e '.artifact_architecture == "x64" and .x64_emulated_smoke == true and (has("install_pending") | not)' \
+expect_exit 2 env MOCK_WINDOWS_PE_ARCH=x86_64 "$EXUVIA_HOME/bin/exuvia" install \
+  --run-id "$install_id" --artifact "$exe" --app-name ExuviaFixture
+jq -e '.application | .status == "installing" and .installer_exited and .previous.token' "$(state_path "$install_id")" >/dev/null
+env MOCK_WINDOWS_PE_ARCH=x64 "$EXUVIA_HOME/bin/exuvia" install --run-id "$install_id" \
+  --artifact "$exe" --app-name ExuviaFixture >/dev/null
+/usr/bin/jq -e '.application.status == "installed" and
+  (.application.installation | .architecture == "x64" and .x64_emulated == true)' \
   "$(state_path "$install_id")" >/dev/null
 for artifact in "$msix" "$appx" "$zip" "$unknown"; do
   : > "$mock_root/scp-commands"
-  expect_exit 2 exuvia install --run-id "$install_id" --artifact "$artifact" --app-name MaclabFixture
+  expect_exit 2 exuvia install --run-id "$install_id" --artifact "$artifact" --app-name ExuviaFixture
   [[ ! -s "$mock_root/scp-commands" ]]
 done
 expect_exit 2 exuvia install --run-id "$install_id" --artifact "$exe" --app-name '--quiet'
@@ -717,7 +719,7 @@ expect_exit 2 exuvia install --run-id "$install_id" --artifact "$exe"
 
 # Launch and identify the window in one console task. No-wait exec still
 # works. A wrong process or ambiguity must never publish a window identity.
-token='C:\ProgramData\maclab\runs\windows-install\apps\MaclabFixture.exe'
+token='C:\ProgramData\exuvia\runs\windows-install\apps\ExuviaFixture.exe'
 launch=(exuvia ui --run-id "$install_id" --timeout 60 -- app launch "$token" --json)
 "${launch[@]}" | jq -e '.data.processId == 5150 and .data.hwnd == null' >/dev/null
 for patch in '{"output":{"filePath":"wrong.exe"}}' '{"output":{"filePath":null}}' \
@@ -737,9 +739,10 @@ jq -se 'length == 3 and .[1].window_count == 2 and all(.[][]; type == "number")'
 # A no-wait relaunch loses the first instance's HWND. Neither an unscoped
 # inventory nor a same-title observation of that process can restore it.
 MOCK_LAUNCH_PATCH='{"output":{"processId":7777}}' "${launch[@]}" >/dev/null
-jq -e '.launched_app == "7777" and .windows_hwnd == null and .windows_app == null' "$(state_path "$install_id")" >/dev/null
+jq -e '.application.status == "launched" and .application.launch.app == "7777"
+  and .windows_hwnd == null and .windows_app == null' "$(state_path "$install_id")" >/dev/null
 exuvia ui --run-id "$install_id" -- list-windows --json >/dev/null
-expect_exit 2 exuvia ui --run-id "$install_id" -- see --app MaclabFixture --path 'C:\Temp\old.png' --json
+expect_exit 2 exuvia ui --run-id "$install_id" -- see --app ExuviaFixture --path 'C:\Temp\old.png' --json
 : > "$mock_root/windows-bridge-requests"
 expect_exit 2 exuvia ui --run-id "$install_id" -- invoke SubmitButton --json
 [[ ! -s "$mock_root/windows-bridge-requests" ]]
@@ -753,12 +756,12 @@ jq -se 'map(.action) == ["exec", "winapp"] and .[1].arguments == ["list-windows"
 # normalized snapshot preserves WinApp v0.5 data and exposes exactly one
 # actionable AutomationId-based password field.
 before=$(wc -l < "$mock_root/ssh-windows-commands")
-snapshot=$(exuvia ui --run-id "$install_id" -- see --app MaclabFixture \
-  --window-title 'Maclab Fixture' --path 'C:\Temp\fixture.png' --json)
+snapshot=$(exuvia ui --run-id "$install_id" -- see --app ExuviaFixture \
+  --window-title 'Exuvia Fixture' --path 'C:\Temp\fixture.png' --json)
 [[ $(( $(wc -l < "$mock_root/ssh-windows-commands") - before )) == 1 ]]
-MOCK_SHOT_HWND=0x9 expect_exit 2 exuvia ui --run-id "$install_id" -- see --app MaclabFixture \
-  --window-title 'Maclab Fixture' --path 'C:\Temp\other.png' --json
-expect_exit 2 exuvia ui --run-id "$install_id" -- see --app MaclabFixture \
+MOCK_SHOT_HWND=0x9 expect_exit 2 exuvia ui --run-id "$install_id" -- see --app ExuviaFixture \
+  --window-title 'Exuvia Fixture' --path 'C:\Temp\other.png' --json
+expect_exit 2 exuvia ui --run-id "$install_id" -- see --app ExuviaFixture \
   --window-title 'Other' --path 'C:\Temp\other.png' --json
 print -r -- "$snapshot" | /usr/bin/jq -e '
   .success == true and .command == "see"
@@ -773,7 +776,7 @@ print -r -- "$snapshot" | /usr/bin/jq -e '
 ' >/dev/null
 [[ $(/usr/bin/jq -r .windows_hwnd "$(state_path "$install_id")") == 0x00123456 ]]
 print -r -- "$snapshot" > "$(result_for "$install_id")/evidence/login-form.json"
-listed=$(exuvia ui --run-id "$install_id" -- list-windows -a MaclabFixture --json)
+listed=$(exuvia ui --run-id "$install_id" -- list-windows -a ExuviaFixture --json)
 print -r -- "$listed" | /usr/bin/jq -e '.data.windows | type == "array" and length == 1' >/dev/null
 invoked=$(exuvia ui --run-id "$install_id" -- invoke SubmitButton --json)
 print -r -- "$invoked" | /usr/bin/jq -e '.success == true and .data.action == "invoke"' >/dev/null
@@ -790,34 +793,34 @@ for relative in logs/windows-application-events.json logs/windows-error-reportin
   print -r -- sensitive-placeholder > "$secret_result/$relative"
 done
 sentinel='windows secret snow-雪 $dollars "quotes"'
-secret_output=$(env MOCK_MACLAB_VALUE="$sentinel" "$MACLAB_HOME/bin/exuvia" secret type \
-  --run-id "$install_id" --name fixture.password --app MaclabFixture \
+secret_output=$(env MOCK_EXUVIA_VALUE="$sentinel" "$EXUVIA_HOME/bin/exuvia" secret type \
+  --run-id "$install_id" --name fixture.password --app ExuviaFixture \
   --snapshot evidence/login-form.json --element-id PasswordInput)
 [[ "$secret_output" == PASS ]]
 print -r -- "$sentinel" | /usr/bin/shasum -a 256 | /usr/bin/cmp -s - "$mock_root/windows-secret-stdin.sha256"
 expect_exit 1 /usr/bin/grep -Fq -- "$sentinel" "$mock_root/windows-secret-argv"
 expect_exit 1 /usr/bin/grep -Fq -- "$sentinel" "$mock_root/windows-bridge-requests"
-[[ $(/usr/bin/jq -r .secret_bearing "$(state_path "$install_id")") == true ]]
+[[ $(/usr/bin/jq -r .credentials.status "$(state_path "$install_id")") == pending ]]
 expect_exit 1 /usr/bin/grep -RFq interrupted-msi-diagnostic "$secret_result"
 for relative in logs/windows-application-events.json logs/windows-error-reporting.json \
   logs/windows-application-events.stderr.log logs/windows-error-reporting.stderr.log \
   logs/app-events.json logs/process-command-lines.json crashes install/msiexec.log; do
   [[ ! -e "$secret_result/$relative" ]]
 done
-exuvia secret clear --run-id "$install_id" --app MaclabFixture \
+exuvia secret clear --run-id "$install_id" --app ExuviaFixture \
   --snapshot evidence/login-form.json --element-id PasswordInput >/dev/null
-[[ $(/usr/bin/jq -r .secret_cleanup "$(state_path "$install_id")") == safe ]]
+[[ $(/usr/bin/jq -r .credentials.status "$(state_path "$install_id")") == cleared ]]
 
 # If the caller disappears before receiving confirmation, clear the field
 # just as for a failed or uncertain bridge response.
 : > "$mock_root/windows-secret-clear-argv"
-python3 - "$MACLAB_HOME/bin/exuvia" "$install_id" <<'PY'
+python3 - "$EXUVIA_HOME/bin/exuvia" "$install_id" <<'PY'
 import os, subprocess, sys
 reader, writer = os.pipe()
 os.close(reader)
 try:
     proc = subprocess.run([sys.argv[1], "secret", "type", "--run-id", sys.argv[2],
-                           "--name", "fixture.password", "--app", "MaclabFixture",
+                           "--name", "fixture.password", "--app", "ExuviaFixture",
                            "--snapshot", "evidence/login-form.json", "--element-id", "PasswordInput"],
                           stdout=writer, stderr=subprocess.PIPE, timeout=15)
     assert proc.returncode == 2 and b"panicked" not in proc.stderr, proc.returncode
@@ -825,10 +828,10 @@ finally:
     os.close(writer)
 PY
 [[ -s "$mock_root/windows-secret-clear-argv" ]]
-jq -e '.secret_cleanup == "safe"' "$(state_path "$install_id")" >/dev/null
+jq -e '.credentials.status == "cleared"' "$(state_path "$install_id")" >/dev/null
 
 : > "$mock_root/ssh-windows-commands"
-exuvia collect --run-id "$install_id" --app MaclabFixture >/dev/null
+exuvia collect --run-id "$install_id" --app ExuviaFixture >/dev/null
 [[ -f "$secret_result/logs/sensitive-evidence-skipped.txt" ]]
 expect_exit 1 /usr/bin/grep -Eq 'Get-WinEvent|Windows\\\\WER' "$mock_root/ssh-windows-commands"
 [[ ! -e "$secret_result/logs/windows-application-events.json" ]]
@@ -842,15 +845,15 @@ for fault in MOCK_WINDOWS_SECRET_TYPE_FAIL MOCK_WINDOWS_WRONG_SECRET_ACK; do
   : > "$mock_root/windows-secret-clear-argv"
   new_run_for windows "$unsafe_id" >/dev/null
   exuvia up --run-id "$unsafe_id" >/dev/null
-  update_state "$unsafe_id" '.windows_app = "MaclabFixture" | .windows_hwnd = "0x00123456" | .windows_window_title = "Maclab Fixture"'
+  update_state "$unsafe_id" '.windows_app = "ExuviaFixture" | .windows_hwnd = "0x00123456" | .windows_window_title = "Exuvia Fixture"'
   unsafe_result=$(result_for "$unsafe_id")
-  exuvia ui --run-id "$unsafe_id" -- see --app MaclabFixture --window-title 'Maclab Fixture' --path 'C:\Temp\fixture.png' --json > "$unsafe_result/evidence/login-form.json"
+  exuvia ui --run-id "$unsafe_id" -- see --app ExuviaFixture --window-title 'Exuvia Fixture' --path 'C:\Temp\fixture.png' --json > "$unsafe_result/evidence/login-form.json"
   expect_exit 2 env "$fault=1" \
-    "$MACLAB_HOME/bin/exuvia" secret type --run-id "$unsafe_id" --name fixture.password \
-    --app MaclabFixture --snapshot evidence/login-form.json --element-id PasswordInput
+    "$EXUVIA_HOME/bin/exuvia" secret type --run-id "$unsafe_id" --name fixture.password \
+    --app ExuviaFixture --snapshot evidence/login-form.json --element-id PasswordInput
   [[ ! -s "$mock_root/windows-secret-clear-argv" ]]
   [[ $(/usr/bin/jq -r .status "$(state_path "$unsafe_id")") == deleted ]]
-  [[ $(/usr/bin/jq -r .secret_cleanup "$(state_path "$unsafe_id")") == unsafe ]]
+  [[ $(/usr/bin/jq -r .credentials.status "$(state_path "$unsafe_id")") == unsafe ]]
   [[ ! -e "$(/usr/bin/jq -r .vm_dir "$(state_path "$unsafe_id")")" ]]
 done
 
@@ -859,15 +862,15 @@ done
 stale_id=windows-stale-secret
 new_run_for windows "$stale_id" >/dev/null
 exuvia up --run-id "$stale_id" >/dev/null
-update_state "$stale_id" '.windows_app = "MaclabFixture" | .windows_hwnd = "0x00123456" | .windows_window_title = "Maclab Fixture"'
-exuvia ui --run-id "$stale_id" -- see --app MaclabFixture --window-title 'Maclab Fixture' --path 'C:\Temp\fixture.png' --json > "$(result_for "$stale_id")/evidence/login-form.json"
-field=(--run-id "$stale_id" --app MaclabFixture --snapshot evidence/login-form.json --element-id PasswordInput)
+update_state "$stale_id" '.windows_app = "ExuviaFixture" | .windows_hwnd = "0x00123456" | .windows_window_title = "Exuvia Fixture"'
+exuvia ui --run-id "$stale_id" -- see --app ExuviaFixture --window-title 'Exuvia Fixture' --path 'C:\Temp\fixture.png' --json > "$(result_for "$stale_id")/evidence/login-form.json"
+field=(--run-id "$stale_id" --app ExuviaFixture --snapshot evidence/login-form.json --element-id PasswordInput)
 exuvia secret type --name fixture.password "${field[@]}" >/dev/null
 update_state "$stale_id" '.windows_window_title = "Changed"'
 : > "$mock_root/windows-secret-clear-argv"
 expect_exit 2 exuvia secret clear "${field[@]}"
 [[ ! -s "$mock_root/windows-secret-clear-argv" && ! -e "$state/active/windows" ]]
-jq -e '.status == "deleted" and .secret_cleanup == "unsafe"' "$(state_path "$stale_id")" >/dev/null
+jq -e '.status == "deleted" and .credentials.status == "unsafe"' "$(state_path "$stale_id")" >/dev/null
 expect_exit 2 exuvia finish --run-id "$stale_id" --status PASS --summary Unsafe
 
 # Non-secret collection retains the expected baseline Windows diagnostic set.
@@ -875,7 +878,7 @@ diagnostic_id=windows-diagnostics
 new_run_for windows "$diagnostic_id" >/dev/null
 exuvia up --run-id "$diagnostic_id" >/dev/null
 diagnostic_result=$(result_for "$diagnostic_id")
-exuvia collect --run-id "$diagnostic_id" --app MaclabFixture >/dev/null
+exuvia collect --run-id "$diagnostic_id" --app ExuviaFixture >/dev/null
 for relative in logs/windows-version.json logs/processes.json logs/listening-ports.txt \
   logs/interactive-bridge.json logs/windows-application-events.json logs/windows-error-reporting.json; do
   [[ -f "$diagnostic_result/$relative" ]]
@@ -889,7 +892,7 @@ assert_file_contains "$report" 'Windows Event Logs, Windows Error Reporting (WER
 # The build is unattended: no GUI checklist, the answer file rides the tools
 # ISO, and the media is rebuilt around the no-prompt EFI boot image because
 # nothing headless can answer "Press any key to boot from CD".
-bootstrap="$MACLAB_HOME/libexec/template/windows/bootstrap-template.zsh"
+bootstrap="$EXUVIA_HOME/libexec/template/windows/bootstrap-template.zsh"
 assert_file_contains "$bootstrap" 'autounattend.xml'
 assert_file_contains "$bootstrap" 'autounattend-provision.ps1'
 assert_file_contains "$bootstrap" 'efisys_noprompt.bin'
@@ -898,7 +901,7 @@ expect_exit 1 /usr/bin/grep -Fq 'MANUAL_ACTION_REQUIRED' "$bootstrap"
 # encryption for a virtual TPM, and that requirement is the only reason a
 # Keychain password was ever in the Windows path.
 expect_exit 1 /usr/bin/grep -Eq '^vtpm\.present|^encryption\.(data|encryptedKey)' "$bootstrap"
-answer="$MACLAB_HOME/libexec/template/windows/autounattend.xml"
+answer="$EXUVIA_HOME/libexec/template/windows/autounattend.xml"
 assert_file_contains "$answer" 'BypassTPMCheck'
 # Without this component OOBE still stops on the country/region page, which is
 # where an otherwise clean unattended run stalls forever.
@@ -914,7 +917,7 @@ expect_exit 64 exuvia template verify --platform linux --refresh
 expect_exit 64 exuvia template verify --platform macos --refresh
 refresh_manifest="$state/template-manifest-windows.json"
 /bin/mv "$refresh_manifest" "$refresh_manifest.saved"
-expect_exit 2 "$MACLAB_HOME/libexec/template/windows/bootstrap-template.zsh" \
+expect_exit 2 "$EXUVIA_HOME/libexec/template/windows/bootstrap-template.zsh" \
   verify --platform windows --refresh
 /bin/mv "$refresh_manifest.saved" "$refresh_manifest"
 [[ ! -e "$state/active/windows" ]]
@@ -923,7 +926,7 @@ expect_exit 2 "$MACLAB_HOME/libexec/template/windows/bootstrap-template.zsh" \
 # whole VM beside the live template and activates it with a rename, so there is
 # no in-progress record, no full-clone backup, and nothing for a later --refresh
 # to be blocked by. Prove that machinery is gone rather than merely unused.
-bootstrap_source="$MACLAB_HOME/libexec/template/windows/bootstrap-template.zsh"
+bootstrap_source="$EXUVIA_HOME/libexec/template/windows/bootstrap-template.zsh"
 expect_exit 1 /usr/bin/grep -Fq 'replacement.json' "$bootstrap_source"
 expect_exit 1 /usr/bin/grep -Fq 'create_replacement_backup' "$bootstrap_source"
 expect_exit 1 /usr/bin/grep -Fq 'template-backups' "$bootstrap_source"
@@ -936,16 +939,16 @@ assert_file_contains "$bootstrap_source" 'template-retired'
 # No vmcli call streams a Keychain value any more: the golden VM is unencrypted,
 # so there is no Fusion password to consume, and the mock workspace holds no
 # persisted copy of one.
-expect_exit 1 /usr/bin/grep -Fq 'keychain_secret_stream' "$MACLAB_HOME/libexec/windows-fusion.zsh"
-expect_exit 1 /usr/bin/grep -Fq 'MACLAB_WINDOWS_FUSION_PASSWORD_ALIAS' "$MACLAB_HOME/config/pins.zsh"
+expect_exit 1 /usr/bin/grep -Fq 'keychain_secret_stream' "$EXUVIA_HOME/libexec/windows-fusion.zsh"
+expect_exit 1 /usr/bin/grep -Fq 'EXUVIA_WINDOWS_FUSION_PASSWORD_ALIAS' "$EXUVIA_HOME/config/pins.zsh"
 expect_exit 1 /usr/bin/grep -R -Fq -- 'available-secret' "$temp"
 expect_exit 1 /usr/bin/grep -R -Fq -- "$sentinel" "$temp"
 [[ ! -e "$mock_root/vmrun-forbidden" ]]
 
 # Fusion is gated on a floor plus a capability probe, never an exact build.
-expect_exit 1 /usr/bin/grep -Fq 'MACLAB_FUSION_BUILD' "$MACLAB_HOME/bin/bootstrap-host"
-expect_exit 1 /usr/bin/grep -Fq 'MACLAB_FUSION_BUILD' "$MACLAB_HOME/src/fusion.rs"
-assert_file_contains "$MACLAB_HOME/config/pins.zsh" 'MACLAB_FUSION_MIN_BUNDLE_VERSION'
-assert_file_contains "$MACLAB_HOME/libexec/windows-fusion.zsh" 'windows_fusion_capabilities'
+expect_exit 1 /usr/bin/grep -Fq 'EXUVIA_FUSION_BUILD' "$EXUVIA_HOME/bin/bootstrap-host"
+expect_exit 1 /usr/bin/grep -Fq 'EXUVIA_FUSION_BUILD' "$EXUVIA_HOME/src/fusion.rs"
+assert_file_contains "$EXUVIA_HOME/config/pins.zsh" 'EXUVIA_FUSION_MIN_BUNDLE_VERSION'
+assert_file_contains "$EXUVIA_HOME/libexec/windows-fusion.zsh" 'windows_fusion_capabilities'
 
 print -r -- 'PASS: Windows unencrypted-template lifecycle, readiness, full-clone rollback, artifact policy, exact-window UI, secrets, diagnostics, and reporting'

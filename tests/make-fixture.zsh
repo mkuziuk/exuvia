@@ -7,18 +7,18 @@ if [[ -z "$output_dir" ]]; then
   exit 64
 fi
 
-expected_secret_hash=${MACLAB_FIXTURE_SECRET_SHA256:-}
+expected_secret_hash=${EXUVIA_FIXTURE_SECRET_SHA256:-}
 hash_pattern='^[0-9a-f]{64}$'
 [[ -z "$expected_secret_hash" || "$expected_secret_hash" =~ $hash_pattern ]] || {
-  print -u2 "MACLAB_FIXTURE_SECRET_SHA256 must be empty or 64 lowercase hexadecimal characters"
+  print -u2 "EXUVIA_FIXTURE_SECRET_SHA256 must be empty or 64 lowercase hexadecimal characters"
   exit 64
 }
 
 mkdir -p "$output_dir"
-app="$output_dir/Maclab Fixture.app"
-zip="$output_dir/Maclab-Fixture.zip"
+app="$output_dir/Exuvia Fixture.app"
+zip="$output_dir/Exuvia-Fixture.zip"
 dmg_root="$output_dir/dmg-root"
-dmg="$output_dir/Maclab-Fixture.dmg"
+dmg="$output_dir/Exuvia-Fixture.dmg"
 source_file="$output_dir/main.swift"
 
 /bin/rm -rf "$app" "$dmg_root"
@@ -39,10 +39,10 @@ printf '%s\n' \
   '        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 340),' \
   '                          styleMask: [.titled, .closable, .miniaturizable],' \
   '                          backing: .buffered, defer: false)' \
-  '        window.title = "Maclab Fixture"' \
+  '        window.title = "Exuvia Fixture"' \
   '        window.isReleasedWhenClosed = false' \
   '' \
-  '        statusLabel = NSTextField(labelWithString: "maclab fixture ready")' \
+  '        statusLabel = NSTextField(labelWithString: "exuvia fixture ready")' \
   '        statusLabel.frame = NSRect(x: 32, y: 284, width: 456, height: 24)' \
   '        statusLabel.setAccessibilityIdentifier("fixture-status")' \
   '' \
@@ -76,7 +76,7 @@ printf '%s\n' \
   '    }' \
   '' \
   '    @objc private func changeState() {' \
-  '        statusLabel.stringValue = "maclab fixture changed: \(input.stringValue)"' \
+  '        statusLabel.stringValue = "exuvia fixture changed: \(input.stringValue)"' \
   '    }' \
   '' \
   '    @objc private func authenticate() {' \
@@ -84,9 +84,9 @@ printf '%s\n' \
   '            .map { String(format: "%02x", $0) }.joined()' \
   '        secretInput.stringValue = ""' \
   '        if !expectedSecretHash.isEmpty && digest == expectedSecretHash {' \
-  '            statusLabel.stringValue = "maclab secret accepted"' \
+  '            statusLabel.stringValue = "exuvia secret accepted"' \
   '        } else {' \
-  '            statusLabel.stringValue = "maclab secret rejected"' \
+  '            statusLabel.stringValue = "exuvia secret rejected"' \
   '        }' \
   '    }' \
   '' \
@@ -107,12 +107,12 @@ sdk=$(/usr/bin/xcrun --show-sdk-path)
 # deliberately macOS 14-compatible fixture until Apple fixes that toolchain.
 [[ ! -d /Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk ]] || \
   sdk=/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk
-"$swiftc" -sdk "$sdk" -target arm64-apple-macos14.0 "$source_file" -framework AppKit -o "$app/Contents/MacOS/MaclabFixture"
+"$swiftc" -sdk "$sdk" -target arm64-apple-macos14.0 "$source_file" -framework AppKit -o "$app/Contents/MacOS/ExuviaFixture"
 /usr/bin/plutil -create xml1 "$app/Contents/Info.plist"
-/usr/bin/plutil -insert CFBundleIdentifier -string com.maclab.fixture "$app/Contents/Info.plist"
-/usr/bin/plutil -insert CFBundleName -string 'Maclab Fixture' "$app/Contents/Info.plist"
-/usr/bin/plutil -insert CFBundleDisplayName -string 'Maclab Fixture' "$app/Contents/Info.plist"
-/usr/bin/plutil -insert CFBundleExecutable -string MaclabFixture "$app/Contents/Info.plist"
+/usr/bin/plutil -insert CFBundleIdentifier -string com.exuvia.fixture "$app/Contents/Info.plist"
+/usr/bin/plutil -insert CFBundleName -string 'Exuvia Fixture' "$app/Contents/Info.plist"
+/usr/bin/plutil -insert CFBundleDisplayName -string 'Exuvia Fixture' "$app/Contents/Info.plist"
+/usr/bin/plutil -insert CFBundleExecutable -string ExuviaFixture "$app/Contents/Info.plist"
 /usr/bin/plutil -insert CFBundlePackageType -string APPL "$app/Contents/Info.plist"
 /usr/bin/plutil -insert CFBundleShortVersionString -string 1.0 "$app/Contents/Info.plist"
 /usr/bin/plutil -insert CFBundleVersion -string 1 "$app/Contents/Info.plist"
@@ -120,7 +120,7 @@ sdk=$(/usr/bin/xcrun --show-sdk-path)
 /usr/bin/codesign --force --deep --sign - "$app"
 /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
 mkdir -p "$dmg_root"
-/usr/bin/ditto "$app" "$dmg_root/Maclab Fixture.app"
+/usr/bin/ditto "$app" "$dmg_root/Exuvia Fixture.app"
 /usr/bin/hdiutil create -quiet -fs HFS+ -srcfolder "$dmg_root" "$dmg"
 
 /usr/bin/shasum -a 256 "$zip" "$dmg"

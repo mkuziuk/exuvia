@@ -1,7 +1,7 @@
 #!/bin/zsh
 set -euo pipefail
 
-root=${MOCK_MACLAB_ROOT:?}
+root=${MOCK_EXUVIA_ROOT:?}
 joined="$*"
 print -r -- "$joined" >> "$root/winapp-commands"
 [[ ${MOCK_WINAPP_FAIL:-0} != 1 ]] || {
@@ -13,24 +13,24 @@ command=${1:-inspect}
 readiness_text="$root/winapp-readiness-text"
 case "$command" in
   --version|version)
-    print -r -- "${MACLAB_WINAPP_VERSION:-0.5.0}"
+    print -r -- "${EXUVIA_WINAPP_VERSION:-0.5.0}"
     ;;
   health)
     print -r -- '{"success":true,"data":{"interactive":true,"desktop":"console","resolution":"1440x900","input":true,"capture":true}}'
     ;;
   list-windows)
     [[ ${MOCK_WINDOWS_FAIL_WINDOW:-0} != 1 ]] || { print -r -- '{"value":[],"Count":0}'; exit 0; }
-    print -r -- '{"value":[{"hwnd":"0x00123456","title":"Maclab Fixture","processId":5150,"className":"MaclabFixtureWindow","width":1440,"height":900}],"Count":1}'
+    print -r -- '{"value":[{"hwnd":"0x00123456","title":"Exuvia Fixture","processId":5150,"className":"ExuviaFixtureWindow","width":1440,"height":900}],"Count":1}'
     ;;
   inspect)
     [[ ${MOCK_WINDOWS_AMBIGUOUS:-0} != 1 ]] || {
-      print -r -- '{"depth":8,"interactive":true,"windows":[{"hwnd":"0x1","title":"Maclab Fixture","className":"Fixture","elementCount":1,"elements":[]},{"hwnd":"0x2","title":"Maclab Fixture","className":"Fixture","elementCount":1,"elements":[]}]}';
+      print -r -- '{"depth":8,"interactive":true,"windows":[{"hwnd":"0x1","title":"Exuvia Fixture","className":"Fixture","elementCount":1,"elements":[]},{"hwnd":"0x2","title":"Exuvia Fixture","className":"Fixture","elementCount":1,"elements":[]}]}';
       exit 0
     }
-    print -r -- '{"depth":8,"interactive":true,"windows":[{"hwnd":"0x00123456","title":"Maclab Fixture","className":"MaclabFixtureWindow","elementCount":3,"elements":[{"selector":"PasswordInput","automationId":"PasswordInput","name":"Password","controlType":"Edit","isPassword":true,"isEnabled":true,"supportsValuePattern":true,"bounds":{"x":100,"y":200,"width":300,"height":32},"children":[]},{"selector":"SubmitButton","automationId":"SubmitButton","name":"Submit","controlType":"Button","isPassword":false,"isEnabled":true,"supportsValuePattern":false,"bounds":{"x":100,"y":250,"width":120,"height":32},"children":[{"selector":"window:0/control:1/text:0","automationId":"","name":"Submit","controlType":"Text","isPassword":false,"isEnabled":true,"supportsValuePattern":false,"bounds":{"x":110,"y":255,"width":80,"height":20},"children":[]}]}]}]}'
+    print -r -- '{"depth":8,"interactive":true,"windows":[{"hwnd":"0x00123456","title":"Exuvia Fixture","className":"ExuviaFixtureWindow","elementCount":3,"elements":[{"selector":"PasswordInput","automationId":"PasswordInput","name":"Password","controlType":"Edit","isPassword":true,"isEnabled":true,"supportsValuePattern":true,"bounds":{"x":100,"y":200,"width":300,"height":32},"children":[]},{"selector":"SubmitButton","automationId":"SubmitButton","name":"Submit","controlType":"Button","isPassword":false,"isEnabled":true,"supportsValuePattern":false,"bounds":{"x":100,"y":250,"width":120,"height":32},"children":[{"selector":"window:0/control:1/text:0","automationId":"","name":"Submit","controlType":"Text","isPassword":false,"isEnabled":true,"supportsValuePattern":false,"bounds":{"x":110,"y":255,"width":80,"height":20},"children":[]}]}]}]}'
     ;;
   screenshot)
-    print -r -- '{"filePath":"C:\\Temp\\maclab.png","width":1426,"height":893,"processId":5150,"windowTitle":"Maclab Fixture","hwnd":"0x00123456"}'
+    print -r -- '{"filePath":"C:\\Temp\\exuvia.png","width":1426,"height":893,"processId":5150,"windowTitle":"Exuvia Fixture","hwnd":"0x00123456"}'
     ;;
   search)
     print -r -- '{"matchCount":1,"hasMore":false,"matches":[{"selector":"window:0/control:1","name":"Submit","controlType":"Button","hwnd":"0x00123456"}]}'

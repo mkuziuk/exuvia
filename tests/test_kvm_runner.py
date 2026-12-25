@@ -122,7 +122,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_windows_template_ssh_allows_trusted_scripts_per_process(self):
         state = {'platform': 'windows', 'vm_dir': str(self.root), 'ip': '192.168.153.10'}
-        source = r'& C:\ProgramData\maclab\verify-template.ps1'
+        source = r'& C:\ProgramData\exuvia\verify-template.ps1'
         with patch.object(templates, 'runner_key', return_value=self.root / 'key'), \
                 patch.object(self.runner, 'execute', return_value='proof') as execute:
             self.assertEqual(templates.ssh(self.runner, state, source), 'proof')
@@ -393,10 +393,10 @@ class RunnerTests(unittest.TestCase):
         s = self.start()
         self.hypervisor.leases = '\n'.join([
             f'2099-01-01 00:00:00 {s["mac"]} ipv4 192.168.153.12/24 old ff:old-duid',
-            f'2099-01-01 00:00:00 {s["mac"]} ipv4 192.168.153.13/24 maclab 01:{s["mac"]}',
+            f'2099-01-01 00:00:00 {s["mac"]} ipv4 192.168.153.13/24 exuvia 01:{s["mac"]}',
         ])
         self.assertEqual(self.runner.state(self.request)['ip'], '192.168.153.13')
-        self.hypervisor.leases += f'\n2099-01-01 00:00:00 {s["mac"]} ipv4 192.168.153.14/24 maclab 01:{s["mac"]}'
+        self.hypervisor.leases += f'\n2099-01-01 00:00:00 {s["mac"]} ipv4 192.168.153.14/24 exuvia 01:{s["mac"]}'
         with self.assertRaises(kvm.Blocked):
             self.runner.state(self.request)
 

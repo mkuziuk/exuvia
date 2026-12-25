@@ -1,17 +1,19 @@
 //! Publish controller-owned files through the directories verified before SSH.
-use crate::{Error, Result, Run, check_interrupted, safe_relative};
+use crate::{Error, Result, Run, check_interrupted, checked_path, safe_relative};
 use rustix::fs::{
-    AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, mkdirat, openat, renameat, renameat_with,
-    unlinkat,
+    AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, Stat, mkdirat, openat, renameat,
+    renameat_with, statat, unlinkat,
 };
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 /// Open each component relative to its verified parent. O_NOFOLLOW only
 /// protects the last component given to openat.
-pub(crate) fn descend(root: &File, path: &Path, create: bool) -> io::Result<File> {
+fn descend(root: &File, path: &Path, create: bool) -> io::Result<File> {
     let mut dir = root.try_clone()?;
     for component in path.components() {
         let name = match component {
@@ -39,7 +41,7 @@ fn directory_flags() -> OFlags {
 pub(crate) struct Directory<'a> {
     pub(crate) run: &'a Run,
     name: String,
-    pub(crate) fd: File,
+    fd: File,
     temporary: bool,
 }
 
@@ -69,11 +71,6 @@ impl<'a> Directory<'a> {
         let mut dir = Self::pin(run, &name)?;
         dir.temporary = true;
         Ok(dir)
-    }
-
-    pub fn keep(mut self) -> PathBuf {
-        self.temporary = false;
-        self.run.recovery_dir().join(&self.name)
     }
 
     pub fn path(&self) -> Result<PathBuf> {
@@ -166,6 +163,93 @@ impl Drop for StagedFile<'_> {
             let _ = unlinkat(&self.directory.fd, &self.name, AtFlags::empty());
         }
     }
+}
+
+/// Receive one new file or directory. Stage missing parents as part of the
+/// same tree so even an interrupted recursive copy publishes nothing partial.
+pub(crate) fn receive(
+    run: &Run,
+    relative: &str,
+    transfer: impl FnOnce(&Path) -> Result<()>,
+) -> Result<PathBuf> {
+    let root = run.results()?;
+    let destination = safe_relative(root, relative)?;
+    if destination.try_exists()? {
+        return Err(Error::blocked(
+            "evidence already exists; choose a fresh destination",
+        ));
+    }
+
+    // Pin the nearest existing parent before SCP. The run pins its own root.
+    let requested_parent = destination.parent().unwrap();
+    let mut parent = requested_parent;
+    while parent != root && !parent.try_exists()? {
+        parent = parent.parent().unwrap();
+    }
+    let anchor = (parent != root)
+        .then(|| Directory::pin(run, checked_path(parent.strip_prefix(root).unwrap())?))
+        .transpose()?;
+    let stage = Directory::temporary(run, "pull")?;
+    let leaf = destination.file_name().unwrap();
+    transfer(&stage.path()?.join(leaf))?;
+    stage.path()?;
+    let original = validate_entry(&stage.fd, leaf)?;
+    run.check_guest(&run.state()?)?;
+    stage.path()?;
+    let current = statat(&stage.fd, leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
+    if (original.st_dev, original.st_ino) != (current.st_dev, current.st_ino) {
+        return Err(Error::blocked("guest transfer was replaced"));
+    }
+
+    // Only the validated payload can enter the new branch. Build missing
+    // parents privately, outside the transfer's working directory.
+    let (source, name) = if parent == requested_parent {
+        (stage, leaf)
+    } else {
+        let branch = destination.strip_prefix(parent).unwrap();
+        let wrapper = Directory::temporary(run, "pull")?;
+        let dir = descend(&wrapper.fd, branch.parent().unwrap(), true)?;
+        renameat_with(&stage.fd, leaf, dir, leaf, RenameFlags::NOREPLACE)
+            .map_err(io::Error::from)?;
+        (wrapper, branch.iter().next().unwrap())
+    };
+    let target = if let Some(dir) = anchor.as_ref() {
+        dir.path()?;
+        &dir.fd
+    } else {
+        run.results_fd()?
+    };
+    source.path()?;
+    check_interrupted()?;
+    // A concurrent claim wins, even when it is an empty directory.
+    renameat_with(&source.fd, name, target, name, RenameFlags::NOREPLACE)
+        .map_err(io::Error::from)?;
+    Ok(destination)
+}
+
+/// Only directories and singly linked regular files may enter a result.
+fn validate_entry(parent: &File, name: &OsStr) -> Result<Stat> {
+    check_interrupted()?;
+    let meta = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
+    match FileType::from_raw_mode(meta.st_mode) {
+        FileType::RegularFile if meta.st_nlink == 1 => {}
+        FileType::Directory => {
+            let dir = File::from(
+                openat(parent, name, directory_flags(), Mode::empty()).map_err(io::Error::from)?,
+            );
+            for entry in Dir::read_from(&dir).map_err(io::Error::from)? {
+                let entry = entry.map_err(io::Error::from)?;
+                let leaf = OsStr::from_bytes(entry.file_name().to_bytes());
+                if leaf == "." || leaf == ".." {
+                    continue;
+                }
+                checked_path(Path::new(leaf))?;
+                validate_entry(&dir, leaf)?;
+            }
+        }
+        _ => return Err(Error::blocked("unexpected file type in guest transfer")),
+    }
+    Ok(meta)
 }
 
 fn empty_private_directory(dir: &File) -> io::Result<()> {

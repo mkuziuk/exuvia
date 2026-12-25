@@ -10,9 +10,9 @@ fn main() {
             continue;
         }
         let (key, quoted) = line
-            .strip_prefix("typeset -gr MACLAB_")
+            .strip_prefix("typeset -gr EXUVIA_")
             .and_then(|s| s.split_once('='))
-            .expect("expected a MACLAB_ constant in config/pins.zsh");
+            .expect("expected an EXUVIA_ constant in config/pins.zsh");
         let value = quoted
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))

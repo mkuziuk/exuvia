@@ -133,7 +133,7 @@ fn refresh(id: &str, result: &Path, next: Option<Entry>) -> Result<()> {
         log.push_str(&serde_json::to_string(&entry)?);
         log.push('\n');
         // Replace the log atomically so an interruption cannot tear a line.
-        // Preserve the original bytes, including any legacy extension fields.
+        // Preserve the original bytes, including any extension fields.
         atomic_write(&ledger, log.as_bytes())?;
         entries.push(entry);
     } else if !ledger.exists() {

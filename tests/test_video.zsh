@@ -1,15 +1,15 @@
 #!/bin/zsh
 # Real media pipeline, simulated guests. Never use a host screen or microphone.
 set -euo pipefail
-unset MACLAB_TARGETS_FILE MACLAB_FFMPEG_BIN MACLAB_FFPROBE_BIN MOCK_MACLAB_VALUE
-typeset -gr MACLAB_HOME=${0:A:h:h}
-temp=$(mktemp -d /tmp/maclab-capture.XXXXXX)
+unset EXUVIA_TARGETS_FILE EXUVIA_FFMPEG_BIN EXUVIA_FFPROBE_BIN MOCK_EXUVIA_VALUE
+typeset -gr EXUVIA_HOME=${0:A:h:h}
+temp=$(mktemp -d /tmp/exuvia-capture.XXXXXX)
 trap '/bin/rm -rf "$temp"' EXIT
-source "$MACLAB_HOME/tests/platform_test_helpers.zsh"
+source "$EXUVIA_HOME/tests/platform_test_helpers.zsh"
 platform_test_setup
-export MACLAB_SSH_BIN="$MACLAB_HOME/tests/mocks/video-ssh"
-export MACLAB_RUNNER_SSH_BIN=/usr/bin/false
-export MACLAB_UI_TIMEOUT_SECONDS=5 MACLAB_SSH_TIMEOUT_SECONDS=5
+export EXUVIA_SSH_BIN="$EXUVIA_HOME/tests/mocks/video-ssh"
+export EXUVIA_RUNNER_SSH_BIN=/usr/bin/false
+export EXUVIA_UI_TIMEOUT_SECONDS=5 EXUVIA_SSH_TIMEOUT_SECONDS=5
 
 # Close a background recorder even if a later assertion fails.
 cleanup_video_test() {
@@ -47,7 +47,7 @@ wait_for_capture() {
 
 start_capture() {
   exuvia up --run-id "$id" >/dev/null
-  jq -e '.status == "running" and .ready_at and .video.status == "recording"' "$MOCK_VIDEO_RECORD" >/dev/null
+  jq -e '.status == "running" and .session.guest.ready_at and .video.status == "recording"' "$MOCK_VIDEO_RECORD" >/dev/null
   wait_for_capture ready
 }
 
@@ -88,7 +88,7 @@ assert_report_blocked() {
 }
 
 # Keep ordinary runs independent of multimedia tools.
-export MACLAB_FFMPEG_BIN=/nonexistent
+export EXUVIA_FFMPEG_BIN=/nonexistent
 new_case linux disabled
 exuvia up --run-id "$id" >/dev/null
 exuvia down --run-id "$id" >/dev/null
@@ -104,7 +104,7 @@ if grep -q '^clone ' "$mock_root/tart-commands"; then
   print -ru2 -- 'Missing encoder must block before cloning'
   exit 1
 fi
-unset MACLAB_FFMPEG_BIN
+unset EXUVIA_FFMPEG_BIN
 if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
   print -r -- 'SKIP: video encoding and capture cases require ffmpeg and ffprobe. Opt-in and preflight checks passed.'
   exit 0
@@ -116,31 +116,29 @@ for color in red blue; do
     -frames:v 1 -update 1 "$mock_root/$color.jpg" -frames:v 1 -update 1 "$mock_root/$color.png"
 done
 
-# Both active and already saved captures can cross the one-time migration.
-# Cleanup may finish the local recorder but can never reopen the guest.
+# Cleanup can stop an active capture or preserve a saved one. Neither
+# operation should open another guest connection.
 for phase in running kept; do
-  new_case linux "migrate-$phase" --record-video
+  new_case linux "cleanup-$phase" --record-video
   start_capture
   if [[ $phase == kept ]]; then
     exuvia down --run-id "$id" --keep-on-failure >/dev/null
     jq -ce '.video | select(.status == "saved")' "$MOCK_VIDEO_RECORD" > "$temp/kept-receipt"
   fi
-  jq 'del(.state_schema, .recovery_only)' "$MOCK_VIDEO_RECORD" > "$temp/older.json"
-  mv "$temp/older.json" "$MOCK_VIDEO_RECORD"
   : > "$mock_root/ssh-commands"
   exuvia cleanup --run-id "$id" >/dev/null
   assert_deleted
   [[ -s "$clip" && ! -e "$result/.video/discard" && ! -s "$mock_root/ssh-commands" ]]
   jq -e --arg digest "$(shasum -a 256 "$clip" | awk '{print $1}')" '
-    .recovery_only and .video.status == "saved" and .video.sha256 == $digest' "$MOCK_VIDEO_RECORD" >/dev/null
+    .video.status == "saved" and .video.sha256 == $digest' "$MOCK_VIDEO_RECORD" >/dev/null
   if [[ $phase == kept ]]; then
     jq -c .video "$MOCK_VIDEO_RECORD" | cmp "$temp/kept-receipt" -
   fi
 done
 
-# An interrupted state migration must not turn a live recording into an
-# opt-out. Cleanup stops the stream and reports the missing proof even if
-# the video field disappears again before a report is regenerated.
+# Losing the video field must not turn a live recording into an opt-out.
+# Cleanup stops the stream and reports the missing proof even if the
+# field disappears again before a report is regenerated.
 new_case linux lost-video --record-video
 start_capture
 jq 'del(.video)' "$MOCK_VIDEO_RECORD" > "$temp/lost.json"
@@ -173,7 +171,7 @@ for i in {1..300}; do [[ ! -s "$result/.video/complete" ]] || break; sleep .02; 
 [[ -s "$result/.video/complete" ]]
 mv "$result/.video/complete" "$temp/actual-receipt"
 mkfifo "$result/.video/complete"
-python3 - "$MACLAB_HOME/bin/exuvia" "$id" <<'PY'
+python3 - "$EXUVIA_HOME/bin/exuvia" "$id" <<'PY'
 import subprocess, sys
 subprocess.run([sys.argv[1], 'down', '--run-id', sys.argv[2]], check=True, timeout=10)
 PY
@@ -182,8 +180,8 @@ assert_report_blocked PASS
 
 for platform in macos linux linux-x64 windows; do
   if [[ "$platform" == linux-x64 ]]; then
-    print -r -- "$MACLAB_LINUX_X64_TEMPLATE_NAME" >> "$mock_root/vms"
-    jq --arg template "$MACLAB_LINUX_X64_TEMPLATE_NAME" '
+    print -r -- "$EXUVIA_LINUX_X64_TEMPLATE_NAME" >> "$mock_root/vms"
+    jq --arg template "$EXUVIA_LINUX_X64_TEMPLATE_NAME" '
       .template = $template | .translation = "rosetta" | .x64_proof = "passed" | .fixture_sha256 = ("a" * 64)
     ' "$state/template-manifest-linux.json" > "$state/template-manifest-linux-x64.json"
     new_case linux "capture-$platform" --linux-x64 --record-video
@@ -258,31 +256,31 @@ done
 cat > "$temp/check-before-lookup" <<'ZSH'
 #!/bin/zsh
 set -euo pipefail
-jq -e '.secret_bearing == true and .video.status == "omitted"' "$MOCK_VIDEO_RECORD" >/dev/null
+jq -e '.credentials == {"status":"omitted"} and .video.status == "omitted"' "$MOCK_VIDEO_RECORD" >/dev/null
 work=$(jq -er .result_dir "$MOCK_VIDEO_RECORD")
 [[ -f "$work/.video/stopped" && -f "$work/.video/discard" ]]
 [[ ! -e "$work/evidence/recording.mp4" && ! -e "$work/.video/partial.mp4" ]]
 if kill -0 "$(<"$MOCK_VIDEO_DIR/connection")" 2>/dev/null; then exit 1; fi
-exec "$MACLAB_HOME/tests/mocks/security" "$@"
+exec "$EXUVIA_HOME/tests/mocks/security" "$@"
 ZSH
 chmod 700 "$temp/check-before-lookup"
-export MACLAB_SECURITY_BIN="$temp/check-before-lookup"
+export EXUVIA_SECURITY_BIN="$temp/check-before-lookup"
 for platform in macos windows; do
   new_case "$platform" "credential-$platform" --record-video
   start_capture
   if [[ "$platform" == windows ]]; then
-    app=MaclabFixture element=PasswordInput
+    app=ExuviaFixture element=PasswordInput
     console_id=$(jq -er '.video.console | select(.pid == 4242) | .id | select(test("^[a-f0-9]{32}$"))' "$MOCK_VIDEO_RECORD")
     [[ -e "$MOCK_VIDEO_DIR/session-$console_id" ]]
     : > "$mock_root/windows-argv-lines"
-    exuvia ui --run-id "$id" -- see --app "$app" --window-title 'Maclab Fixture' --path 'C:\Temp\fixture.png' --json \
+    exuvia ui --run-id "$id" -- see --app "$app" --window-title 'Exuvia Fixture' --path 'C:\Temp\fixture.png' --json \
       > "$result/evidence/login-form.json"
     assert_file_contains "$mock_root/windows-argv-lines" "$console_id"
     assert_file_contains "$mock_root/windows-argv-lines" '-ConsolePid'
     : > "$mock_root/windows-argv-lines"
   else
-    app='Maclab Fixture' element=elem-secure
-    exuvia ui --run-id "$id" -- see --app 'Maclab Fixture' --json --path /tmp/login-form.png > "$result/evidence/login-form.json"
+    app='Exuvia Fixture' element=elem-secure
+    exuvia ui --run-id "$id" -- see --app 'Exuvia Fixture' --json --path /tmp/login-form.png > "$result/evidence/login-form.json"
   fi
   exuvia secret type --run-id "$id" --name fixture.password --app "$app" \
     --snapshot evidence/login-form.json --element-id "$element" >/dev/null
@@ -299,20 +297,20 @@ done
 
 new_case linux credential --record-video
 start_capture
-exuvia ui --run-id "$id" -- see --app 'Maclab Fixture' --json --path /tmp/login-form.png > "$result/evidence/login-form.json"
-type_args=(secret type --run-id "$id" --name fixture.password --app 'Maclab Fixture'
+exuvia ui --run-id "$id" -- see --app 'Exuvia Fixture' --json --path /tmp/login-form.png > "$result/evidence/login-form.json"
+type_args=(secret type --run-id "$id" --name fixture.password --app 'Exuvia Fixture'
   --snapshot evidence/login-form.json --element-id atspi:0/1/4)
 # A failed lookup cannot undo omission or restart recording. Allow a retry
 # only after proving the stopped stream again, without recording a false use.
 /bin/rm -f "$mock_root/security-args" "$mock_root/secret-stdin"
 MOCK_SECURITY_FAIL=1 expect_exit 2 exuvia "${type_args[@]}"
 [[ -s "$mock_root/security-args" && ! -e "$mock_root/secret-stdin" ]]
-jq -e '.secret_bearing and .video == {"status":"omitted"} and .secret_uses == []' "$MOCK_VIDEO_RECORD" >/dev/null
+jq -e '.credentials == {"status":"omitted"} and .video == {"status":"omitted"}' "$MOCK_VIDEO_RECORD" >/dev/null
 assert_no_media
 exuvia "${type_args[@]}" >/dev/null
 [[ -s "$mock_root/secret-stdin" && ! -e "$MOCK_VIDEO_DIR/unsafe" ]]
 assert_no_media
-jq -e '.secret_bearing == true and .video.status == "omitted"' "$MOCK_VIDEO_RECORD" >/dev/null
+jq -e '.credentials.status == "pending" and .video.status == "omitted"' "$MOCK_VIDEO_RECORD" >/dev/null
 exuvia finish --run-id "$id" --status PASS --summary Mock >/dev/null
 assert_deleted
 jq -e '.outcome == "PASS" and .video.status == "omitted"' "$MOCK_VIDEO_RECORD" >/dev/null
@@ -337,8 +335,8 @@ new_case linux lost-ack --record-video
 start_capture
 touch "$MOCK_VIDEO_DIR/no-ack"
 /bin/rm -f "$mock_root/security-args" "$mock_root/secret-stdin"
-exuvia ui --run-id "$id" -- see --app 'Maclab Fixture' --json --path /tmp/login-form.png > "$result/evidence/login-form.json"
-expect_exit 2 exuvia secret type --run-id "$id" --name fixture.password --app 'Maclab Fixture' \
+exuvia ui --run-id "$id" -- see --app 'Exuvia Fixture' --json --path /tmp/login-form.png > "$result/evidence/login-form.json"
+expect_exit 2 exuvia secret type --run-id "$id" --name fixture.password --app 'Exuvia Fixture' \
   --snapshot evidence/login-form.json --element-id atspi:0/1/4
 [[ ! -e "$mock_root/security-args" && ! -e "$mock_root/secret-stdin" ]]
 jq -e '.reason == "ssh-stop-unconfirmed"' "$result/.video/failure.json" >/dev/null

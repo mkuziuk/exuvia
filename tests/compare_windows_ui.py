@@ -14,8 +14,6 @@ from test_windows_ui import WindowsUiContractTests
 
 
 def fixture(work, cleanup, name, tree):
-    if not (tree / "target/release/exuvia").is_file():
-        raise ValueError(f"Missing release build in {tree}")
     case = WindowsUiContractTests()
     cleanup.callback(case.doCleanups)
     case.harness = checkout(work, name, tree)
@@ -36,7 +34,7 @@ def window_tree(depth, buttons):
 
 
 def observe(case, tree, count, name):
-    path = rf"C:\Windows\Temp\maclab-fixture-run-{name}.png"
+    path = rf"C:\Windows\Temp\exuvia-fixture-run-{name}.png"
     reply = json.dumps(case.bridge_reply(case.observation(tree, path)))
     start = time.perf_counter_ns()
     proc = case.cli("observe", "--name", name, "--app", "Fixture", reply=reply)
@@ -51,10 +49,8 @@ def observe(case, tree, count, name):
     for key in ("snapshot_id", "screenshot", "accessibility"):
         del summary[key]
     del document["data"]["snapshot_id"]
-    # Earlier versions repeat descendants at every level of the flat index.
-    # The complete driver tree was compared above, including every child.
     for control in document["data"]["ui_elements"]:
-        control["raw"].pop("children", None)
+        case.assertNotIn("children", control["raw"])
     return ms, evidence.stat().st_size, summary, document
 
 
@@ -76,14 +72,17 @@ def compare(cases, depth, buttons, samples):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("baseline", type=Path, help="trusted earlier Rust checkout with a release build")
+    parser.add_argument("baseline", type=Path, help="trusted Exuvia checkout with a current release build")
     parser.add_argument("--samples", type=int, default=10)
     args = parser.parse_args()
     if args.samples < 1:
         parser.error("at least one sample is required")
     with tempfile.TemporaryDirectory() as work, ExitStack() as cleanup:
-        cases = [fixture(Path(work).resolve(), cleanup, name, tree)
-                 for name, tree in (("before", args.baseline.resolve()), ("after", ROOT))]
+        try:
+            cases = [fixture(Path(work).resolve(), cleanup, name, tree)
+                     for name, tree in (("before", args.baseline.resolve()), ("after", ROOT))]
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
         print("depth buttons   old ms   new ms  speedup  old bytes  new bytes")
         for depth, count in [(1, 1), (20, 550), (12, 1600), (40, 1200)]:
             compare(cases, depth, count, args.samples)

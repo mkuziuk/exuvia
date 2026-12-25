@@ -1,94 +1,87 @@
 #!/bin/zsh
-export MACLAB_TARGETS_FILE="${0:A:h:h}/config/targets.local.json"
+export EXUVIA_TARGETS_FILE="${0:A:h:h}/config/targets.local.json"
 set -euo pipefail
 
-typeset -gr MACLAB_HOME=${0:A:h:h}
-temp=$(mktemp -d /tmp/maclab-linux-unit.XXXXXX)
-if [[ ${MACLAB_TEST_KEEP_TEMP:-0} == 1 ]]; then
-  print -u2 -r -- "MACLAB_TEST_TEMP=$temp"
+typeset -gr EXUVIA_HOME=${0:A:h:h}
+temp=$(mktemp -d /tmp/exuvia-linux-unit.XXXXXX)
+if [[ ${EXUVIA_TEST_KEEP_TEMP:-0} == 1 ]]; then
+  print -u2 -r -- "EXUVIA_TEST_TEMP=$temp"
 else
   trap '/bin/rm -rf "$temp"' EXIT INT TERM
 fi
-source "$MACLAB_HOME/tests/platform_test_helpers.zsh"
+source "$EXUVIA_HOME/tests/platform_test_helpers.zsh"
 platform_test_setup
 
 # Template verification launches this exact GUI fixture. It must be an
 # explicit dependency because provisioning suppresses recommended packages.
-assert_file_contains "$MACLAB_HOME/libexec/guest/linux/provision-template.sh" \
+assert_file_contains "$EXUVIA_HOME/libexec/guest/linux/provision-template.sh" \
   '    gnome-text-editor \'
-assert_file_contains "$MACLAB_HOME/libexec/guest/linux/provision-template.sh" \
+assert_file_contains "$EXUVIA_HOME/libexec/guest/linux/provision-template.sh" \
   'as_root /usr/bin/install -d -m 0755 /run/sshd'
-assert_file_contains "$MACLAB_HOME/libexec/guest/linux/provision-template.sh" \
+assert_file_contains "$EXUVIA_HOME/libexec/guest/linux/provision-template.sh" \
   'as_root /usr/bin/systemctl mask systemd-networkd-wait-online.service'
-assert_file_contains "$MACLAB_HOME/libexec/guest/linux/provision-template.sh" \
+assert_file_contains "$EXUVIA_HOME/libexec/guest/linux/provision-template.sh" \
   '/etc/systemd/system/display-manager.service'
-assert_file_contains "$MACLAB_HOME/libexec/guest/linux/provision-template.sh" \
+assert_file_contains "$EXUVIA_HOME/libexec/guest/linux/provision-template.sh" \
   'as_root /usr/bin/sync'
-assert_file_contains "$MACLAB_HOME/libexec/template/linux/bootstrap-template.zsh" \
+assert_file_contains "$EXUVIA_HOME/libexec/template/linux/bootstrap-template.zsh" \
   'if linux_template_ssh "$ip" /usr/bin/true >/dev/null 2>&1; then'
-assert_file_contains "$MACLAB_HOME/libexec/template/linux/bootstrap-template.zsh" \
+assert_file_contains "$EXUVIA_HOME/libexec/template/linux/bootstrap-template.zsh" \
   'XDG_SESSION_TYPE=x11 XDG_RUNTIME_DIR="/run/user/$uid"'
-assert_file_contains "$MACLAB_HOME/libexec/template/linux/bootstrap-template.zsh" \
+assert_file_contains "$EXUVIA_HOME/libexec/template/linux/bootstrap-template.zsh" \
   'fixture=/usr/bin/gnome-text-editor app=gnome-text-editor'
 
 # The one-time askpass helper must emit the pinned base-image password as
 # data. A doubled format marker previously emitted literal `%s` and made every
 # live Linux template preparation wait until SSH timeout.
 (
-  source "$MACLAB_HOME/libexec/template/linux/bootstrap-template.zsh"
-  tart_bin() { print -r -- "$MACLAB_TART_BIN"; }
-  typeset -g MACLAB_JQ_BIN=/usr/bin/jq
+  source "$EXUVIA_HOME/libexec/template/linux/bootstrap-template.zsh"
+  tart_bin() { print -r -- "$EXUVIA_TART_BIN"; }
+  typeset -g EXUVIA_JQ_BIN=/usr/bin/jq
   askpass_fixture="$temp/initial-askpass"
   linux_template_write_initial_askpass "$askpass_fixture"
   [[ -x "$askpass_fixture" ]]
   [[ "$("$askpass_fixture")" == admin ]]
   [[ "$(linux_template_public_key_basename)" == id_ed25519.pub ]]
 
-  typeset -g LINUX_TEMPLATE_LABEL=com.maclab.template.linux.staging
+  typeset -g LINUX_TEMPLATE_LABEL=com.exuvia.template.linux.staging
   typeset -g LINUX_TEMPLATE_DIR="$temp/template-linux-start"
   mkdir -p "$LINUX_TEMPLATE_DIR"
   : > "$mock_root/launchctl-commands"
   linux_template_start /usr/bin/true false
   linux_template_start /usr/bin/true false
-  [[ $(/usr/bin/grep -c '^enable gui/.*/com.maclab.template.linux.staging$' \
+  [[ $(/usr/bin/grep -c '^enable gui/.*/com.exuvia.template.linux.staging$' \
     "$mock_root/launchctl-commands") == 2 ]]
 
   # A failed template command must not leave the exact staging VM running.
   : > "$mock_root/tart-commands"
   trace="$temp/linux-template-cleanup.trace"
   : > "$trace"
-  export MOCK_MACLAB_TRACE="$trace"
+  export MOCK_EXUVIA_TRACE="$trace"
   typeset -g LINUX_TEMPLATE_VM_STARTED=false
   linux_template_command_cleanup
-  unset MOCK_MACLAB_TRACE
+  unset MOCK_EXUVIA_TRACE
   assert_file_contains "$mock_root/tart-commands" \
-    'stop maclab-ubuntu-24.04-staging-v1 --timeout 120'
+    'stop exuvia-ubuntu-24.04-staging-v1 --timeout 120'
   expected_trace="$temp/linux-template-cleanup.expected"
   /usr/bin/printf '%s\n' \
-    'launchctl disable gui/'"$(id -u)"'/com.maclab.template.linux.staging' \
-    'tart stop maclab-ubuntu-24.04-staging-v1 --timeout 120' \
-    'launchctl remove com.maclab.template.linux.staging' \
+    'tart stop exuvia-ubuntu-24.04-staging-v1 --timeout 120' \
+    'launchctl remove com.exuvia.template.linux.staging' \
     'tart list --source local --format json' > "$expected_trace"
   /usr/bin/diff -u "$expected_trace" "$trace"
 
   # Inventory, not the Tart stop exit code, is authoritative.
-  print -r -- "$MACLAB_LINUX_TEMPLATE_STAGING_NAME" >> "$mock_root/vms"
-  if MOCK_TART_RUNNING_VM="$MACLAB_LINUX_TEMPLATE_STAGING_NAME" \
-    linux_template_stop "$MACLAB_TART_BIN"; then
+  print -r -- "$EXUVIA_LINUX_TEMPLATE_STAGING_NAME" >> "$mock_root/vms"
+  if MOCK_TART_RUNNING_VM="$EXUVIA_LINUX_TEMPLATE_STAGING_NAME" \
+    linux_template_stop "$EXUVIA_TART_BIN"; then
     print -u2 'linux_template_stop accepted a guest that inventory still reported running'
     exit 1
   fi
-  /usr/bin/awk -v target="$MACLAB_LINUX_TEMPLATE_STAGING_NAME" '$0 != target' \
+  /usr/bin/awk -v target="$EXUVIA_LINUX_TEMPLATE_STAGING_NAME" '$0 != target' \
     "$mock_root/vms" > "$mock_root/vms.cleaned"
   /bin/mv "$mock_root/vms.cleaned" "$mock_root/vms"
 
 )
-
-# The migration and benchmark drivers run older controllers with these mocks.
-# Their GDM request expects plain text and a separate property lookup.
-old_gdm='/usr/bin/systemctl is-active gdm3 && /usr/bin/loginctl list-sessions --no-legend --no-pager'
-[[ $("$MACLAB_HOME/tests/mocks/ssh-linux" "$old_gdm") == $'active\n2 1000 admin seat0 tty2' ]]
-MOCK_LINUX_FAIL_GDM=1 expect_exit 3 "$MACLAB_HOME/tests/mocks/ssh-linux" "$old_gdm"
 
 # Every readiness dependency has a distinct injected failure. Each failed start
 # must delete only its fresh clone and release the Linux platform owner.
@@ -115,7 +108,7 @@ for fault expected in ${(kv)faults}; do
   new_run_for linux "$id" >/dev/null
   # A retry cannot switch the admin identity resolved before autologin.
   [[ $fault != MOCK_LINUX_CHANGED_UID ]] || touch "$mock_root/gdm-starting"
-  expect_exit 2 env "$fault=1" MACLAB_SESSION_TIMEOUT_SECONDS=1 "$MACLAB_HOME/bin/exuvia" up --run-id "$id"
+  expect_exit 2 env "$fault=1" EXUVIA_SESSION_TIMEOUT_SECONDS=1 "$EXUVIA_HOME/bin/exuvia" up --run-id "$id"
   file=$(state_path "$id")
   result=$(result_for "$id")
   [[ $(/usr/bin/jq -r .status "$file") == deleted ]]
@@ -147,8 +140,8 @@ done
 new_run_for linux wrong-cpu >/dev/null
 : > "$mock_root/ssh-commands"
 MOCK_LINUX_ARCHITECTURE=x86_64 expect_exit 2 exuvia up --run-id wrong-cpu
-jq -e '.status == "deleted" and .ready_at == null and (.blocked_reason | contains("aarch64"))' "$(state_path wrong-cpu)" >/dev/null
-expect_exit 1 /usr/bin/grep -Eq 'loginctl|maclab-linux-ui|xdotool' "$mock_root/ssh-commands"
+jq -e '.status == "deleted" and .session.guest == null and (.blocked_reason | contains("aarch64"))' "$(state_path wrong-cpu)" >/dev/null
+expect_exit 1 /usr/bin/grep -Eq 'loginctl|exuvia-linux-ui|xdotool' "$mock_root/ssh-commands"
 [[ ! -e "$state/active/linux" ]]
 
 # The recorded target must still match when the desktop gates finish.
@@ -157,23 +150,23 @@ cat > "$temp/changed-target" <<'SH'
 #!/bin/zsh
 set -eu
 if [[ "$*" == *'/etc/os-release'* ]]; then
-  record="$MACLAB_STATE_DIR/runs/cpu-drift/state.json"
+  record="$EXUVIA_STATE_DIR/runs/cpu-drift/state.json"
   jq '.expected_architecture = "x86_64"' "$record" > "$record.tmp"
   mv "$record.tmp" "$record"
 fi
-exec "$MACLAB_HOME/tests/mocks/ssh-linux" "$@"
+exec "$EXUVIA_HOME/tests/mocks/ssh-linux" "$@"
 SH
 chmod +x "$temp/changed-target"
-MACLAB_SSH_BIN="$temp/changed-target" expect_exit 2 exuvia up --run-id cpu-drift
-jq -e '.status == "deleted" and .ready_at == null and (.blocked_reason | contains("architecture"))' "$(state_path cpu-drift)" >/dev/null
+EXUVIA_SSH_BIN="$temp/changed-target" expect_exit 2 exuvia up --run-id cpu-drift
+jq -e '.status == "deleted" and .session.guest == null and (.blocked_reason | contains("architecture"))' "$(state_path cpu-drift)" >/dev/null
 [[ ! -e "$state/active/linux" ]]
 
 # Rollback must preserve the original readiness failure.
 reload_id=linux-adapter-reload
 new_run_for linux "$reload_id" >/dev/null
 set +e
-reload_stderr=$(MOCK_LINUX_FAIL_ATSPI=1 MACLAB_SESSION_TIMEOUT_SECONDS=1 \
-  "$MACLAB_HOME/bin/exuvia" up --run-id "$reload_id" 2>&1 >/dev/null)
+reload_stderr=$(MOCK_LINUX_FAIL_ATSPI=1 EXUVIA_SESSION_TIMEOUT_SECONDS=1 \
+  "$EXUVIA_HOME/bin/exuvia" up --run-id "$reload_id" 2>&1 >/dev/null)
 set -e
 [[ "$reload_stderr" == *'BLOCKED: AT-SPI UI health did not pass'* ]]
 [[ "$reload_stderr" != *'read-only variable'* ]]
@@ -208,7 +201,7 @@ new_run_for linux linux-delayed >/dev/null
 : > "$mock_root/ssh-commands"
 : > "$mock_root/session-queries"
 touch "$mock_root/session-ssh-drop" "$mock_root/gdm-starting"
-MACLAB_SESSION_TIMEOUT_SECONDS=2 exuvia up --run-id linux-delayed >/dev/null
+EXUVIA_SESSION_TIMEOUT_SECONDS=2 exuvia up --run-id linux-delayed >/dev/null
 [[ $(/usr/bin/grep -c systemctl "$mock_root/ssh-commands") == 3 ]]
 [[ $(<"$mock_root/session-queries") == 2 ]]
 exuvia down --run-id linux-delayed >/dev/null
@@ -216,7 +209,7 @@ exuvia down --run-id linux-delayed >/dev/null
 # Deliberate template replacement verifies the staging guest before touching the
 # final asset, clones the old final and manifest to a recoverable timestamped
 # backup, and only then swaps in the verified staging template.
-print -r -- "$MACLAB_LINUX_TEMPLATE_STAGING_NAME" >> "$mock_root/vms"
+print -r -- "$EXUVIA_LINUX_TEMPLATE_STAGING_NAME" >> "$mock_root/vms"
 cp "$state/template-manifest-linux.json" "$temp/old-manifest"
 cp "$mock_root/vms" "$temp/old-inventory"
 MOCK_LINUX_UPDATE_FAILED=1 expect_exit 2 exuvia template verify --platform linux --replace
@@ -225,16 +218,16 @@ MOCK_LINUX_WRONG_TEXT=1 expect_exit 2 exuvia template verify --platform linux --
 cmp "$temp/old-manifest" "$state/template-manifest-linux.json"
 cmp "$temp/old-inventory" "$mock_root/vms"
 replacement_output=$(exuvia template verify --platform linux --replace)
-jq -e '.updated_at == "2026-01-01T00:00:00Z" and .kernel == "6.8.0-maclab"' \
+jq -e '.updated_at == "2026-01-01T00:00:00Z" and .kernel == "6.8.0-exuvia"' \
   "$state/template-manifest-linux.json" >/dev/null
 backup_template=$(print -r -- "$replacement_output" | /usr/bin/sed -n 's/^BACKUP_TEMPLATE=//p')
 backup_manifest=$(print -r -- "$replacement_output" | /usr/bin/sed -n 's/^BACKUP_MANIFEST=//p')
-[[ "$backup_template" == "$MACLAB_LINUX_TEMPLATE_NAME-backup-"* ]]
+[[ "$backup_template" == "$EXUVIA_LINUX_TEMPLATE_NAME-backup-"* ]]
 [[ "$backup_manifest" == "$state/template-backups/linux/"*'/template-manifest-linux.json' ]]
 [[ -f "$backup_manifest" ]]
-[[ $(/usr/bin/grep -Fxc "$MACLAB_LINUX_TEMPLATE_NAME" "$mock_root/vms") == 1 ]]
+[[ $(/usr/bin/grep -Fxc "$EXUVIA_LINUX_TEMPLATE_NAME" "$mock_root/vms") == 1 ]]
 [[ $(/usr/bin/grep -Fxc "$backup_template" "$mock_root/vms") == 1 ]]
-expect_exit 1 /usr/bin/grep -Fxq "$MACLAB_LINUX_TEMPLATE_STAGING_NAME" "$mock_root/vms"
+expect_exit 1 /usr/bin/grep -Fxq "$EXUVIA_LINUX_TEMPLATE_STAGING_NAME" "$mock_root/vms"
 [[ ! -e "$state/active/linux" ]]
 
 # Host dispatch supports exactly .deb and AArch64 AppImage, records checksums,
@@ -255,39 +248,39 @@ mkdir "$artifact_dir"
 install_id=linux-install
 new_run_for linux "$install_id" >/dev/null
 exuvia up --run-id "$install_id" >/dev/null
-deb_output=$(exuvia install --run-id "$install_id" --artifact "$deb" --app-name 'Maclab Fixture')
-[[ "$deb_output" == *'INSTALLED_APP=desktop:com.maclab.fixture.desktop'* ]]
+deb_output=$(exuvia install --run-id "$install_id" --artifact "$deb" --app-name 'Exuvia Fixture')
+[[ "$deb_output" == *'INSTALLED_APP=desktop:com.exuvia.fixture.desktop'* ]]
 [[ -s "$(result_for "$install_id")/install/artifact.sha256" ]]
-appimage_output=$(exuvia install --run-id "$install_id" --artifact "$appimage" --app-name 'Maclab Fixture')
-[[ "$appimage_output" == *'INSTALLED_APP=exec:/opt/maclab/apps/Maclab-Fixture.AppImage'* ]]
+appimage_output=$(exuvia install --run-id "$install_id" --artifact "$appimage" --app-name 'Exuvia Fixture')
+[[ "$appimage_output" == *'INSTALLED_APP=exec:/opt/exuvia/apps/Exuvia-Fixture.AppImage'* ]]
 
 for artifact in "$archive" "$flatpak" "$snap"; do
   : > "$mock_root/scp-commands"
   expect_exit 2 exuvia install --run-id "$install_id" --artifact "$artifact"
   [[ ! -s "$mock_root/scp-commands" ]]
 done
-expect_exit 2 env MOCK_LINUX_INSTALL_ARCH=x86_64 "$MACLAB_HOME/bin/exuvia" \
-  install --run-id "$install_id" --artifact "$deb" --app-name 'Maclab Fixture'
-jq -e '.install_pending' "$(state_path "$install_id")" >/dev/null
-exuvia install --run-id "$install_id" --artifact "$deb" --app-name 'Maclab Fixture' >/dev/null
-jq -e 'has("install_pending") | not' "$(state_path "$install_id")" >/dev/null
+expect_exit 2 env MOCK_LINUX_INSTALL_ARCH=x86_64 "$EXUVIA_HOME/bin/exuvia" \
+  install --run-id "$install_id" --artifact "$deb" --app-name 'Exuvia Fixture'
+jq -e '.application.status == "installing" and .application.installer_exited' "$(state_path "$install_id")" >/dev/null
+exuvia install --run-id "$install_id" --artifact "$deb" --app-name 'Exuvia Fixture' >/dev/null
+jq -e '.application.status == "installed" and .application.installation.token' "$(state_path "$install_id")" >/dev/null
 : > "$mock_root/scp-commands"
-expect_exit 2 exuvia install --run-id "$install_id" --artifact "$symlink" --app-name 'Maclab Fixture'
+expect_exit 2 exuvia install --run-id "$install_id" --artifact "$symlink" --app-name 'Exuvia Fixture'
 [[ ! -s "$mock_root/scp-commands" ]]
 : > "$mock_root/scp-commands"
-expect_exit 2 exuvia install --run-id "$install_id" --artifact "$artifact_dir" --app-name 'Maclab Fixture'
+expect_exit 2 exuvia install --run-id "$install_id" --artifact "$artifact_dir" --app-name 'Exuvia Fixture'
 [[ ! -s "$mock_root/scp-commands" ]]
-expect_exit 65 "$MACLAB_HOME/libexec/guest/linux/install-artifact.sh" "$symlink" 'Maclab Fixture'
+expect_exit 65 "$EXUVIA_HOME/libexec/guest/linux/install-artifact.sh" "$symlink" 'Exuvia Fixture'
 
 # UI transport preserves the common normalized schema and omits typed values
 # from its response payload.
-snapshot=$(exuvia ui --run-id "$install_id" -- see --app 'Maclab Fixture' --json --path /tmp/fixture.png)
+snapshot=$(exuvia ui --run-id "$install_id" -- see --app 'Exuvia Fixture' --json --path /tmp/fixture.png)
 print -r -- "$snapshot" | /usr/bin/jq -e '
   .success == true and (.data.snapshot_id | startswith("sha256:"))
   and .data.window_bounds.width == 900
   and ([.data.ui_elements[] | select(.id == "atspi:0/1/4" and .role_description == "secure text field")] | length == 1)
 ' >/dev/null
-typed=$(exuvia ui --run-id "$install_id" -- type 'value-that-must-not-return' --app 'Maclab Fixture' --json)
+typed=$(exuvia ui --run-id "$install_id" -- type 'value-that-must-not-return' --app 'Exuvia Fixture' --json)
 print -r -- "$typed" | /usr/bin/jq -e '.success == true and .data.action == "type" and .data.value_omitted == true' >/dev/null
 [[ "$typed" != *'value-that-must-not-return'* ]]
 
@@ -295,9 +288,9 @@ print -r -- "$typed" | /usr/bin/jq -e '.success == true and .data.action == "typ
 # whole-desktop screenshot and a fresh window inventory instead of leaving only
 # the error JSON.
 exuvia ui --run-id "$install_id" --timeout 60 -- \
-  app launch desktop:com.maclab.fixture.desktop --wait-until-ready --json >/dev/null
-expect_exit 1 env MOCK_LINUX_UI_FAIL_SEE=1 "$MACLAB_HOME/bin/exuvia" ui \
-  --run-id "$install_id" -- see --app 'Maclab Fixture' --json --path /tmp/blocked.png
+  app launch desktop:com.exuvia.fixture.desktop --wait-until-ready --json >/dev/null
+expect_exit 1 env MOCK_LINUX_UI_FAIL_SEE=1 "$EXUVIA_HOME/bin/exuvia" ui \
+  --run-id "$install_id" -- see --app 'Exuvia Fixture' --json --path /tmp/blocked.png
 install_result=$(result_for "$install_id")
 [[ -s "$install_result/evidence/post-launch-blocked-1.png" ]]
 /usr/bin/jq -e '.success == true and (.data.applications | length) == 1' \
@@ -305,19 +298,19 @@ install_result=$(result_for "$install_id")
 assert_file_contains "$install_result/timeline.md" 'best-effort desktop screenshot and fresh AT-SPI/X11 window inventory'
 # A failed screenshot transfer must not publish a partial file or suppress
 # the independent window inventory.
-expect_exit 1 env MOCK_LINUX_UI_FAIL_SEE=1 MOCK_FAIL_PULL=1 "$MACLAB_HOME/bin/exuvia" ui \
-  --run-id "$install_id" -- see --app 'Maclab Fixture' --json --path /tmp/blocked.png
+expect_exit 1 env MOCK_LINUX_UI_FAIL_SEE=1 MOCK_FAIL_PULL=1 "$EXUVIA_HOME/bin/exuvia" ui \
+  --run-id "$install_id" -- see --app 'Exuvia Fixture' --json --path /tmp/blocked.png
 [[ ! -e "$install_result/evidence/post-launch-blocked-2.png" ]]
 /usr/bin/jq -e '.success == true' "$install_result/evidence/post-launch-blocked-2-windows.json" >/dev/null
 cat > "$temp/slow-scp" <<'MOCK'
 #!/bin/zsh
-touch "$MOCK_MACLAB_ROOT/scp-started"
+touch "$MOCK_EXUVIA_ROOT/scp-started"
 sleep 4
-touch "$MOCK_MACLAB_ROOT/scp-finished"
+touch "$MOCK_EXUVIA_ROOT/scp-finished"
 MOCK
 chmod +x "$temp/slow-scp"
-expect_exit 1 env MACLAB_SCP_BIN="$temp/slow-scp" MACLAB_SSH_TIMEOUT_SECONDS=1 MOCK_LINUX_UI_FAIL_SEE=1 \
-  "$MACLAB_HOME/bin/exuvia" ui --run-id "$install_id" -- see --app 'Maclab Fixture' --json --path /tmp/blocked.png
+expect_exit 1 env EXUVIA_SCP_BIN="$temp/slow-scp" EXUVIA_SSH_TIMEOUT_SECONDS=1 MOCK_LINUX_UI_FAIL_SEE=1 \
+  "$EXUVIA_HOME/bin/exuvia" ui --run-id "$install_id" -- see --app 'Exuvia Fixture' --json --path /tmp/blocked.png
 [[ -e "$mock_root/scp-started" && ! -e "$mock_root/scp-finished" ]]
 exuvia cleanup --run-id "$install_id" >/dev/null
 
@@ -327,7 +320,7 @@ secret_id=linux-secret
 new_run_for linux "$secret_id" >/dev/null
 exuvia up --run-id "$secret_id" >/dev/null
 secret_result=$(result_for "$secret_id")
-exuvia ui --run-id "$secret_id" -- see --app 'Maclab Fixture' --json --path /tmp/login-form.png > "$secret_result/evidence/login-form.json"
+exuvia ui --run-id "$secret_id" -- see --app 'Exuvia Fixture' --json --path /tmp/login-form.png > "$secret_result/evidence/login-form.json"
 # Leave an unpublished journal stream behind by killing the collector.
 cat > "$temp/journal-crash" <<'MOCK'
 #!/bin/zsh
@@ -337,12 +330,12 @@ if [[ "$*" == *'/usr/bin/journalctl --user-unit '* && $PPID == "$MOCK_CONTROLLER
   kill -KILL "$MOCK_CONTROLLER_PID"
   exit 0
 fi
-exec "$MACLAB_HOME/tests/mocks/ssh-linux" "$@"
+exec "$EXUVIA_HOME/tests/mocks/ssh-linux" "$@"
 MOCK
 chmod +x "$temp/journal-crash"
 rc=0
-MACLAB_SSH_BIN="$temp/journal-crash" /bin/zsh -c 'export MOCK_CONTROLLER_PID=$$; exec "$@"' test \
-  "$MACLAB_HOME/bin/exuvia" collect --run-id "$secret_id" >/dev/null || rc=$?
+EXUVIA_SSH_BIN="$temp/journal-crash" /bin/zsh -c 'export MOCK_CONTROLLER_PID=$$; exec "$@"' test \
+  "$EXUVIA_HOME/bin/exuvia" collect --run-id "$secret_id" >/dev/null || rc=$?
 [[ $rc == 137 ]]
 grep -Rq unfinished-journal "$secret_result"
 mkdir -p "$secret_result/crashes"
@@ -353,15 +346,15 @@ print -r -- sensitive-placeholder > "$secret_result/crashes/core.fixture"
 
 sentinel='linux secret snow-雪 $dollars "quotes"'
 set +e
-secret_output=$(env MOCK_MACLAB_VALUE="$sentinel" "$MACLAB_HOME/bin/exuvia" secret type \
-  --run-id "$secret_id" --name fixture.password --app 'Maclab Fixture' \
+secret_output=$(env MOCK_EXUVIA_VALUE="$sentinel" "$EXUVIA_HOME/bin/exuvia" secret type \
+  --run-id "$secret_id" --name fixture.password --app 'Exuvia Fixture' \
   --snapshot evidence/login-form.json --element-id atspi:0/1/4 2>"$temp/secret-error")
 secret_status=$?
 set -e
 if (( secret_status != 0 )); then
   /bin/cat "$temp/secret-error" >&2
   [[ ! -f "$mock_root/ssh-commands" ]] || /usr/bin/tail -n 5 "$mock_root/ssh-commands" >&2
-  /usr/bin/jq '{status,secret_bearing,secret_failure}' "$(state_path "$secret_id")" >&2
+  /usr/bin/jq '{status,credentials:(.credentials | {status,reason})}' "$(state_path "$secret_id")" >&2
   print -u2 -r -- "Linux secret type unexpectedly exited $secret_status"
   exit 1
 fi
@@ -395,12 +388,12 @@ if ! /usr/bin/grep -Eq ' 1079 413[[:space:]]*$' "$mock_root/secret-argv"; then
 fi
 # And the real helper agrees: it gets past argument validation and fails later,
 # at the field-focus step, because the guest UI driver is not on this host.
-expect_exit 10 "$MACLAB_HOME/libexec/guest/linux/type-secret.sh" \
-  type 'Maclab Fixture' 'Maclab Fixture' atspi:0/1/4 1079 413 </dev/null
-expect_exit 64 "$MACLAB_HOME/libexec/guest/linux/type-secret.sh" \
-  type 'Maclab Fixture' 'Maclab Fixture' atspi:0/1/4 1078.5 412.5 </dev/null
+expect_exit 10 "$EXUVIA_HOME/libexec/guest/linux/type-secret.sh" \
+  type 'Exuvia Fixture' 'Exuvia Fixture' atspi:0/1/4 1079 413 </dev/null
+expect_exit 64 "$EXUVIA_HOME/libexec/guest/linux/type-secret.sh" \
+  type 'Exuvia Fixture' 'Exuvia Fixture' atspi:0/1/4 1078.5 412.5 </dev/null
 
-[[ $(/usr/bin/jq -r .secret_bearing "$(state_path "$secret_id")") == true ]]
+[[ $(/usr/bin/jq -r .credentials.status "$(state_path "$secret_id")") == pending ]]
 for name in system-journal.txt user-journal.txt coredumps.txt xsession-errors.txt app-unit.log; do
   [[ ! -e "$secret_result/logs/$name" ]]
 done
@@ -408,17 +401,17 @@ done
 expect_exit 1 grep -Rq unfinished-journal "$secret_result"
 
 exuvia ui --run-id "$secret_id" --timeout 60 -- \
-  app launch desktop:com.maclab.fixture.desktop --wait-until-ready --json >/dev/null
-expect_exit 1 env MOCK_LINUX_UI_FAIL_SEE=1 "$MACLAB_HOME/bin/exuvia" ui \
-  --run-id "$secret_id" -- see --app 'Maclab Fixture' --json --path /tmp/blocked-secret.png
+  app launch desktop:com.exuvia.fixture.desktop --wait-until-ready --json >/dev/null
+expect_exit 1 env MOCK_LINUX_UI_FAIL_SEE=1 "$EXUVIA_HOME/bin/exuvia" ui \
+  --run-id "$secret_id" -- see --app 'Exuvia Fixture' --json --path /tmp/blocked-secret.png
 [[ -f "$secret_result/evidence/post-launch-evidence-skipped.txt" ]]
 [[ ! -e "$secret_result/evidence/post-launch-blocked-1.png" ]]
 [[ ! -e "$secret_result/evidence/post-launch-blocked-1-windows.json" ]]
 
 : > "$mock_root/ssh-commands"
-exuvia collect --run-id "$secret_id" --app 'Maclab Fixture' >/dev/null
+exuvia collect --run-id "$secret_id" --app 'Exuvia Fixture' >/dev/null
 [[ -f "$secret_result/logs/sensitive-evidence-skipped.txt" ]]
-expect_exit 1 /usr/bin/grep -Eq 'journalctl|coredumpctl|xsession-errors|maclab-app-linux-secret|maclab-linux-ui health' "$mock_root/ssh-commands"
+expect_exit 1 /usr/bin/grep -Eq 'journalctl|coredumpctl|xsession-errors|exuvia-app-linux-secret|exuvia-linux-ui health' "$mock_root/ssh-commands"
 for name in system-journal.txt user-journal.txt coredumps.txt xsession-errors.txt app-unit.log; do
   [[ ! -e "$secret_result/logs/$name" ]]
 done
@@ -430,12 +423,12 @@ unsafe_id=linux-secret-unsafe
 new_run_for linux "$unsafe_id" >/dev/null
 exuvia up --run-id "$unsafe_id" >/dev/null
 unsafe_result=$(result_for "$unsafe_id")
-exuvia ui --run-id "$unsafe_id" -- see --app 'Maclab Fixture' --json --path /tmp/login-form.png > "$unsafe_result/evidence/login-form.json"
+exuvia ui --run-id "$unsafe_id" -- see --app 'Exuvia Fixture' --json --path /tmp/login-form.png > "$unsafe_result/evidence/login-form.json"
 unsafe_vm=$(/usr/bin/jq -r .vm_name "$(state_path "$unsafe_id")")
 expect_exit 2 env MOCK_SECRET_TYPE_FAIL=1 MOCK_SECRET_CLEAR_FAIL=1 \
-  "$MACLAB_HOME/bin/exuvia" secret type --run-id "$unsafe_id" --name fixture.password \
-  --app 'Maclab Fixture' --snapshot evidence/login-form.json --element-id atspi:0/1/4
-/usr/bin/jq -e '.status == "deleted" and .secret_cleanup == "unsafe"' "$(state_path "$unsafe_id")" >/dev/null
+  "$EXUVIA_HOME/bin/exuvia" secret type --run-id "$unsafe_id" --name fixture.password \
+  --app 'Exuvia Fixture' --snapshot evidence/login-form.json --element-id atspi:0/1/4
+/usr/bin/jq -e '.status == "deleted" and .credentials.status == "unsafe"' "$(state_path "$unsafe_id")" >/dev/null
 [[ ! -e "$state/active/linux" ]]
 expect_exit 1 /usr/bin/grep -Fxq "$unsafe_vm" "$mock_root/vms"
 

@@ -2,8 +2,8 @@
 
 windows_fusion_vmcli_bin() {
   local bundled='/Applications/VMware Fusion.app/Contents/Library/vmcli' discovered
-  if [[ -n ${MACLAB_VMCLI_BIN:-} && -x "$MACLAB_VMCLI_BIN" ]]; then
-    print -r -- "$MACLAB_VMCLI_BIN"
+  if [[ -n ${EXUVIA_VMCLI_BIN:-} && -x "$EXUVIA_VMCLI_BIN" ]]; then
+    print -r -- "$EXUVIA_VMCLI_BIN"
     return 0
   fi
   if [[ -x "$bundled" ]]; then
@@ -20,8 +20,8 @@ windows_fusion_vmcli_bin() {
 
 windows_fusion_vmrun_bin() {
   local bundled='/Applications/VMware Fusion.app/Contents/Library/vmrun' discovered
-  if [[ -n ${MACLAB_VMRUN_BIN:-} && -x "$MACLAB_VMRUN_BIN" ]]; then
-    print -r -- "$MACLAB_VMRUN_BIN"
+  if [[ -n ${EXUVIA_VMRUN_BIN:-} && -x "$EXUVIA_VMRUN_BIN" ]]; then
+    print -r -- "$EXUVIA_VMRUN_BIN"
     return 0
   fi
   if [[ -x "$bundled" ]]; then
@@ -71,13 +71,13 @@ windows_fusion_app_running() {
 # Fusion's capabilities, not on one build's identity. So the floor covers the
 # features, and the probe below proves they are actually present.
 windows_fusion_bundle_version() {
-  local plist="${MACLAB_FUSION_APP:-/Applications/VMware Fusion.app}/Contents/Info.plist"
+  local plist="${EXUVIA_FUSION_APP:-/Applications/VMware Fusion.app}/Contents/Info.plist"
   [[ -f "$plist" ]] || return 1
   /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist" 2>/dev/null
 }
 
 windows_fusion_bundle_build() {
-  local plist="${MACLAB_FUSION_APP:-/Applications/VMware Fusion.app}/Contents/Info.plist"
+  local plist="${EXUVIA_FUSION_APP:-/Applications/VMware Fusion.app}/Contents/Info.plist"
   [[ -f "$plist" ]] || return 1
   /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist" 2>/dev/null
 }
@@ -106,7 +106,7 @@ windows_fusion_version_at_least() {
 # a version string to imply them. Everything here is something a Windows run
 # would otherwise fail on later and less legibly.
 windows_fusion_capabilities() {
-  local version minimum=${MACLAB_FUSION_MIN_BUNDLE_VERSION:-26.0.0} vmcli vmrun listing module
+  local version minimum=${EXUVIA_FUSION_MIN_BUNDLE_VERSION:-26.0.0} vmcli vmrun listing module
   vmcli=$(windows_fusion_vmcli_bin) || return $?
   vmrun=$(windows_fusion_vmrun_bin) || return $?
   version=$(windows_fusion_bundle_version) || {
@@ -162,14 +162,14 @@ windows_fusion_power_state() {
 # Call only for a stopped, harness-created VM. Closing its console is optional
 # and must never hold up VM deletion or quit the Fusion inventory service.
 windows_fusion_close_window() {
-  /usr/bin/perl -e 'alarm 3; exec @ARGV or exit 127' "${MACLAB_OSASCRIPT_BIN:-/usr/bin/osascript}" \
-    -l JavaScript "$MACLAB_HOME/libexec/close-fusion-window.js" "${1:A}" </dev/null
+  /usr/bin/perl -e 'alarm 3; exec @ARGV or exit 127' "${EXUVIA_OSASCRIPT_BIN:-/usr/bin/osascript}" \
+    -l JavaScript "$EXUVIA_HOME/libexec/close-fusion-window.js" "${1:A}" </dev/null
 }
 
 windows_fusion_vmx_processes() {
   # A failed or truncated process listing cannot prove the VM stopped.
   setopt localoptions pipefail
-  local vmx=$1 app=${MACLAB_FUSION_APP:-/Applications/VMware Fusion.app}
+  local vmx=$1 app=${EXUVIA_FUSION_APP:-/Applications/VMware Fusion.app}
   LC_ALL=en_US.UTF-8 /bin/ps -axww -o pid=,command= | windows_fusion_probe vmx-processes "${app:A}" "$vmx"
 }
 
@@ -208,7 +208,7 @@ windows_fusion_clear_stopped_process() {
 # Template maintenance uses the same VMX parser, lease policy and immutable
 # provisioning digest as the functional controller.
 windows_fusion_probe() {
-  "$MACLAB_HOME/bin/exuvia" __fusion "$@" || return 1
+  "$EXUVIA_HOME/bin/exuvia" __fusion "$@" || return 1
 }
 
 windows_fusion_vmx_identity() { windows_fusion_probe identity "$@"; }

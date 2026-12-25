@@ -46,6 +46,8 @@ git clone https://github.com/mkuziuk/exuvia.git ~/Projects/exuvia &&
 
 Codex already discovers the skill inside the Exuvia checkout. Restart Codex if `$exuvia` is missing. Before running a test, [build the Rust controller](docs/install.md#build-the-controller) and [prepare your first guest](docs/install.md#3-prepare-ubuntu-for-x64-apps).
 
+**Upgrading from an earlier controller?** [Finish outstanding runs with their original checkout](docs/install.md#switching-from-an-earlier-controller) before switching. Exuvia uses a new run format, VM names and guest tools.
+
 ## Does the plot survive closing the book?
 
 <a href="docs/demo/plot.webp">

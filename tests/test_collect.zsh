@@ -1,17 +1,17 @@
 #!/bin/zsh
 set -euo pipefail
-unset MACLAB_TARGETS_FILE
-typeset -gr MACLAB_HOME=${0:A:h:h}
-temp=$(mktemp -d /tmp/maclab-collect.XXXXXX)
+unset EXUVIA_TARGETS_FILE
+typeset -gr EXUVIA_HOME=${0:A:h:h}
+temp=$(mktemp -d /tmp/exuvia-collect.XXXXXX)
 trap '/bin/rm -rf "$temp"' EXIT INT TERM
-source "$MACLAB_HOME/tests/platform_test_helpers.zsh"
+source "$EXUVIA_HOME/tests/platform_test_helpers.zsh"
 platform_test_setup
 
 # The mock can spend two seconds waiting for a peer. Give it time to
 # report overlap under load. The stalled-probe case sets its own deadline.
-export MACLAB_SSH_TIMEOUT_SECONDS=5
-export MACLAB_SSH_BIN="$temp/ssh"
-cat > "$MACLAB_SSH_BIN" <<'MOCK'
+export EXUVIA_SSH_TIMEOUT_SECONDS=5
+export EXUVIA_SSH_BIN="$temp/ssh"
+cat > "$EXUVIA_SSH_BIN" <<'MOCK'
 #!/bin/zsh
 set -eu
 if read -r line; then touch "$bank/read-stdin"; fi
@@ -52,9 +52,9 @@ if [[ "$mock" == ssh-windows ]]; then
   print -ru2 -- '#< CLIXML'
   print -ru2 -- '<Objs><Obj S="progress"/></Objs>'
 fi
-exec "$MACLAB_HOME/tests/mocks/$mock" "$@"
+exec "$EXUVIA_HOME/tests/mocks/$mock" "$@"
 MOCK
-chmod +x "$MACLAB_SSH_BIN"
+chmod +x "$EXUVIA_SSH_BIN"
 
 for platform in macos linux windows; do
   export bank="$temp/$platform"
@@ -68,8 +68,7 @@ for platform in macos linux windows; do
   mock_platform_owner "$platform" "$id"
   [[ $platform != windows ]] || mock_windows_helpers "$id"
   export record=$(state_path "$id")
-  jq '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at | .architecture = .expected_architecture' "$record" > "$record.tmp"
-  mv "$record.tmp" "$record"
+  mock_running_state "$record"
   result=$(result_for "$id")
   logs="$result/logs"
   exuvia finish --run-id "$id" --app Fixture --status PASS --summary Done \
@@ -87,7 +86,7 @@ for platform in macos linux windows; do
     windows)
       jq -e '.Caption | contains("Microsoft Windows")' "$logs/windows-version.json" >/dev/null
       jq -e 'length == 1 and .[0].Name == "explorer"' "$logs/processes.json" >/dev/null
-      jq -e '.[0].ProviderName == "MaclabFixture"' "$logs/windows-application-events.json" >/dev/null
+      jq -e '.[0].ProviderName == "ExuviaFixture"' "$logs/windows-application-events.json" >/dev/null
       jq -e '. == []' "$logs/windows-error-reporting.json" >/dev/null
       for name in windows-version processes windows-application-events windows-error-reporting; do
         assert_file_contains "$logs/$name.stderr.log" '#< CLIXML'
@@ -102,8 +101,7 @@ for swap in link directory; do
   id=$(new_run_for linux "moved-logs-$swap")
   mock_platform_owner linux "$id"
   export bank="$temp/$id" record=$(state_path "$id") mock=ssh-linux
-  jq '.status="running" | .ready_at = .started_at | .architecture = .expected_architecture | .ip="192.0.2.10"' "$record" > "$record.tmp"
-  mv "$record.tmp" "$record"
+  mock_running_state "$record" 192.0.2.10
   mkdir -p "$bank/other"
   print original > "$bank/other/app-unit.log"
   logs="$(result_for "$id")/logs"
@@ -122,8 +120,7 @@ for problem in first-setup retry-setup archive-ssh archive-scp optional-archive 
   mock_platform_owner "$platform" "$id"
   export record=$(state_path "$id") bank="$temp/$problem"
   mkdir "$bank"
-  jq '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at | .architecture = .expected_architecture' "$record" > "$record.tmp"
-  mv "$record.tmp" "$record"
+  mock_running_state "$record"
   result=$(result_for "$id")
   finish=(finish --run-id "$id" --status PASS --summary Done)
   case "$problem" in
@@ -158,29 +155,29 @@ mock_platform_owner windows "$id"
 mock_windows_helpers "$id"
 export record=$(state_path "$id") bank="$temp/disconnected" mock=ssh-windows
 mkdir "$bank"
-jq '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at | .architecture = .expected_architecture | .collected_at = .started_at' \
-  "$record" > "$record.tmp"
+mock_running_state "$record"
+jq '.collected_at = .started_at' "$record" > "$record.tmp"
 mv "$record.tmp" "$record"
 MOCK_WINDOWS_SSH_FAIL=1 expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Done
 jq -e '.status == "deleted" and .outcome == "BLOCKED" and .collected_at == null' "$record" >/dev/null
 expect_exit 2 exuvia report --run-id "$id" --status PASS --summary Retry
 expect_exit 1 /usr/bin/grep -Fq 'Diagnostics collected' "$(result_for "$id")/timeline.jsonl"
 
-# A malformed flag or a contradiction with other credential evidence must
+# A malformed policy or a contradiction with other credential evidence must
 # block collection without guest calls. Finish still owns teardown.
 for problem in malformed missing reset omitted missing-policy missing-uses; do
   id=$(new_run_for linux "invalid-omissions-$problem")
   mock_platform_owner linux "$id"
   export record=$(state_path "$id") bank="$temp/$problem"
   mkdir "$bank"
+  mock_running_state "$record"
   jq --arg problem "$problem" '
-      .ip = "192.0.2.20" | .status = "running" |
-      if $problem == "malformed" then .secret_bearing = "false"
-      elif $problem == "missing-policy" then del(.secret_bearing,.secret_uses)
-      elif $problem == "missing-uses" then del(.secret_uses)
+      if $problem == "malformed" then .credentials = "unused"
+      elif $problem == "missing-policy" then del(.credentials)
+      elif $problem == "missing-uses" then .credentials = {status:"pending"}
       elif $problem == "omitted" then .video = {status:"omitted"}
-      else .secret_uses = [{alias:"fixture.password",used_at:.started_at}] |
-        if $problem == "missing" then del(.secret_bearing) else .secret_bearing = false end
+      else .credentials.uses = [{alias:"fixture.password",used_at:.started_at,field:("a" * 64)}] |
+        if $problem == "missing" then del(.credentials.status) else .credentials.status = "unused" end
       end' "$record" > "$record.tmp"
   mv "$record.tmp" "$record"
   expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Done
@@ -194,9 +191,8 @@ id=$(new_run_for linux interrupted-collection)
 mock_platform_owner linux "$id"
 export record=$(state_path "$id") bank="$temp/interrupted" mock=held
 mkdir "$bank"
-jq '.ip = "192.0.2.20" | .status = "running"' "$record" > "$record.tmp"
-mv "$record.tmp" "$record"
-"$MACLAB_HOME/bin/exuvia" finish --run-id "$id" --status PASS --summary Interrupted >/dev/null 2>&1 &
+mock_running_state "$record"
+"$EXUVIA_HOME/bin/exuvia" finish --run-id "$id" --status PASS --summary Interrupted >/dev/null 2>&1 &
 controller=$!
 for attempt in {1..250}; do
   children=("$bank"/child.*(N))
@@ -224,9 +220,8 @@ id=$(new_run_for linux stalled-collection)
 mock_platform_owner linux "$id"
 export record=$(state_path "$id") bank="$temp/stalled" mock=held
 mkdir "$bank"
-jq '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at | .architecture = .expected_architecture' "$record" > "$record.tmp"
-mv "$record.tmp" "$record"
-MACLAB_SSH_TIMEOUT_SECONDS=1 expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Stalled
+mock_running_state "$record"
+EXUVIA_SSH_TIMEOUT_SECONDS=1 expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Stalled
 for child in "$bank"/child.*; do
   if kill -0 "$(<"$child")" 2>/dev/null; then
     print -u2 'Diagnostic child survived a timed-out finish'
@@ -237,9 +232,9 @@ jq -e '.status == "deleted" and .outcome == "BLOCKED" and .collected_at == null'
 
 # KVM probes share the worker's lease. Exercise the public command after a
 # target change, and require a single renewal and serial calls through its
-# tunnel. Older records with no explicit backend also stay serial.
-export MACLAB_RUNNER_SSH_BIN="$temp/runner-ssh" MACLAB_SSH_BIN="$temp/serial-ssh"
-cat > "$MACLAB_RUNNER_SSH_BIN" <<'MOCK'
+# tunnel. Missing route fields must never fall back to a local connection.
+export EXUVIA_RUNNER_SSH_BIN="$temp/runner-ssh" EXUVIA_SSH_BIN="$temp/serial-ssh"
+cat > "$EXUVIA_RUNNER_SSH_BIN" <<'MOCK'
 #!/bin/zsh
 set -eu
 print -r -- "$*" >> "$bank/renewals"
@@ -250,7 +245,7 @@ jq -ce 'select(.protocol == 1) |
       cleanup_proof:{domain_absent:true, qemu_absent:true, disk_absent:true}}
     else error("unexpected worker action") end)}'
 MOCK
-cat > "$MACLAB_SSH_BIN" <<'MOCK'
+cat > "$EXUVIA_SSH_BIN" <<'MOCK'
 #!/bin/zsh
 set -eu
 if read -r line; then touch "$bank/read-stdin"; fi
@@ -258,38 +253,33 @@ mkdir "$bank/in-flight" || { touch "$bank/parallel"; exit 1; }
 trap 'rmdir "$bank/in-flight"' EXIT
 print -r -- "$*" >> "$bank/calls"
 /bin/sleep 0.02
-"$MACLAB_HOME/tests/mocks/ssh-linux" "$@"
+"$EXUVIA_HOME/tests/mocks/ssh-linux" "$@"
 MOCK
-chmod +x "$MACLAB_RUNNER_SSH_BIN" "$MACLAB_SSH_BIN"
-for mode in kvm legacy; do
-  export bank="$temp/$mode"
-  mkdir "$bank"
-  if [[ "$mode" == kvm ]]; then
-    export MACLAB_TARGETS_FILE="$temp/kvm.json"
-    print -r -- '{"linux":{"host":"mock-runner.invalid","hypervisor":"kvm","architecture":"x86_64"}}' > "$MACLAB_TARGETS_FILE"
-  fi
-  id=$(new_run_for linux "collect-$mode")
-  mock_platform_owner linux "$id"
-  unset MACLAB_TARGETS_FILE
-  record=$(state_path "$id")
-  jq '.ip = "192.0.2.10" | .status = "running" |
-      if .hypervisor == "kvm" then .runner_lease_at = 0
-      else del(.hypervisor,.execution_host) end' "$record" > "$record.tmp"
-  mv "$record.tmp" "$record"
-  exuvia collect --run-id "$id" <<< 'must not reach a guest' >/dev/null
-  [[ ! -e "$bank/parallel" && ! -e "$bank/in-flight" && ! -e "$bank/read-stdin" ]]
-  assert_file_contains "$bank/calls" '/usr/bin/uname -a'
-  assert_file_contains "$bank/calls" '/usr/bin/journalctl --user-unit'
-  jq -e '.collected_at and .status == "running"' "$record" >/dev/null
-  if [[ "$mode" == kvm ]]; then
-    (( $(wc -l < "$bank/renewals") == 1 ))
-    assert_file_contains "$bank/renewals" 'mock-runner.invalid'
-    assert_file_contains "$bank/calls" "maclab-tunnel $id $(jq -r .runner_owner "$record")"
-    expect_exit 1 grep -vFq 'ProxyCommand=' "$bank/calls"
-  else
-    [[ ! -e "$bank/renewals" ]]
-    expect_exit 1 grep -Fq 'ProxyCommand=' "$bank/calls"
-  fi
-  exuvia cleanup --run-id "$id" >/dev/null
+chmod +x "$EXUVIA_RUNNER_SSH_BIN" "$EXUVIA_SSH_BIN"
+export bank="$temp/kvm" EXUVIA_TARGETS_FILE="$temp/kvm.json"
+mkdir "$bank"
+print -r -- '{"linux":{"host":"mock-runner.invalid","hypervisor":"kvm","architecture":"x86_64"}}' > "$EXUVIA_TARGETS_FILE"
+id=$(new_run_for linux collect-kvm)
+mock_platform_owner linux "$id"
+unset EXUVIA_TARGETS_FILE
+record=$(state_path "$id")
+mock_running_state "$record" 192.0.2.10
+cp "$record" "$record.tmp"
+for field in hypervisor execution_host; do
+  jq --arg field "$field" 'del(.[$field])' "$record.tmp" > "$record"
+  expect_exit 2 exuvia collect --run-id "$id"
+  expect_exit 2 exuvia cleanup --run-id "$id"
+  [[ ! -e "$bank/renewals" && ! -e "$bank/calls" && $(<"$state/active/linux/owner") == "run:$id" ]]
 done
+mv "$record.tmp" "$record"
+exuvia collect --run-id "$id" <<< 'must not reach a guest' >/dev/null
+[[ ! -e "$bank/parallel" && ! -e "$bank/in-flight" && ! -e "$bank/read-stdin" ]]
+assert_file_contains "$bank/calls" '/usr/bin/uname -a'
+assert_file_contains "$bank/calls" '/usr/bin/journalctl --user-unit'
+jq -e '.collected_at and .status == "running"' "$record" >/dev/null
+(( $(wc -l < "$bank/renewals") == 1 ))
+assert_file_contains "$bank/renewals" 'mock-runner.invalid'
+assert_file_contains "$bank/calls" "exuvia-tunnel $id $(jq -r .runner_owner "$record")"
+expect_exit 1 grep -vFq 'ProxyCommand=' "$bank/calls"
+exuvia cleanup --run-id "$id" >/dev/null
 print -r -- 'PASS: overlapping local diagnostics, evidence, and serial remote collection'

@@ -4,6 +4,8 @@ Start with **one guest**. The walkthrough uses an Ubuntu desktop running an x64 
 
 **Review the [security guide](../SECURITY.md) first.** The app runs inside the guest. The Codex executor runs in the app checkout with `danger-full-access` on your Mac. Use a trusted checkout, protocol and artifact.
 
+If you already use a shell controller or an earlier Rust build, [finish that work before switching](#switching-from-an-earlier-controller).
+
 ## 1. Check the Mac
 
 Use a logged-in macOS desktop session with an internet connection. Allow space for the downloads, a reusable VM image and a disposable clone. Each standard guest is configured with 8 GiB of RAM. Use your normal user account.
@@ -45,11 +47,9 @@ cargo build --locked --release --target-dir target &&
   bin/exuvia --version
 ```
 
-The first build downloads the dependencies pinned in `Cargo.lock`. The launcher runs `target/release/exuvia` directly. Keep the binary with its checkout so it can find the templates and guest helpers. Cargo is only needed for building and testing. Template setup and some host tools still use system `jq`.
+The first build downloads the dependencies pinned in `Cargo.lock`. The `bin/exuvia` script selects the checkout and runs `target/release/exuvia`. Keep the binary with its checkout so it can find the templates and guest helpers. Cargo is only needed for building and testing. Template setup and some host tools still use system `jq`.
 
-If the checkout's template pins change, the binary refuses to create or start a run until you rebuild. You can still inspect an existing run and use `cleanup` with its original state directory.
-
-An existing checkout keeps its state, verified templates and `bin/maclab` compatibility link. Finish any active work before updating. If a shell or early Rust run was interrupted, use the same state directory and follow the [one-time recovery procedure](runner-reference.md#ownership-and-concurrency). Unversioned records support inspection and cleanup only. Start a fresh run for a new verdict.
+If the checkout's template pins change, the binary refuses to create or start a run until you rebuild. You can still inspect a current-format run and use `cleanup` with its original state directory.
 
 ### Use the skill in other projects
 
@@ -84,7 +84,7 @@ bin/exuvia template verify --platform linux --linux-x64
 bin/exuvia doctor --linux-x64
 ```
 
-Bootstrap downloads and verifies Tart in `.tools/` and creates a dedicated SSH key under `~/.config/maclab/` if needed. Preparation also runs bootstrap, so the first command is useful for diagnosing host setup separately. The initial image and package downloads can take several minutes.
+Bootstrap downloads and verifies Tart in `.tools/` and creates a dedicated SSH key under `~/.config/exuvia/` if needed. Preparation also runs bootstrap, so the first command is useful for diagnosing host setup separately. The initial image and package downloads can take several minutes.
 
 Verification boots Ubuntu, runs the translated editor and checks keyboard input and screen capture. Look for `PASS: Linux host prerequisites` from the final command. Verification leaves the test package under `template-linux-x64/` in the state directory. The [editor protocol](../tests/exuvia/linux-x64.md) pins its checksum. The guest kernel remains ARM64.
 
@@ -175,15 +175,22 @@ python3 skills/exuvia/scripts/run.py --repo /path/to/app \
   --request 'Open Settings and verify that its window appears.'
 ```
 
+## Switching from an earlier controller
+
+This is a breaking change for installations that predate `state_schema: 2` and Exuvia VM names. The controller does not convert earlier run records, locks, templates or credentials.
+
+1. Use the original checkout and state directory to finish outstanding runs and template work. Confirm each disposable guest was deleted and its reservation released. Resolve any failed cleanup there before switching. Keep the previous checkout, templates, manifests, keys and results intact.
+2. Build the current controller in a separate trusted checkout. Start with a fresh state directory. Check `bin/exuvia state-dir` before setup, especially if `EXUVIA_STATE_DIR` or `config/state-dir.local` is set. Never share a platform between the old and new installations while either has work in progress.
+3. Follow [template setup](template-setup.md) for each guest you need. Bootstrap creates a dedicated key under `~/.config/exuvia/` by default. Prepare and verify fresh templates so guest services and helpers match the controller. Leave existing hypervisor assets alone. If a destination is already occupied, stop and check its owner.
+4. Update local launchers and protocols to use `bin/exuvia`, `EXUVIA_*` settings and `tests/exuvia/`. Check the selected checkout with `--dry-run` before the first test. If a test needs authentication, register only the explicitly authorized alias through [interactive `secret set`](runner.md#keychain-backed-authentication). Exuvia uses a separate Keychain service for each repository and never copies existing entries.
+
 ## Reuse a verified state directory
 
-Skip this section on a fresh install. Exuvia defaults to `.state/` inside its checkout. `bin/exuvia state-dir` prints the active path without starting a guest. Wherever this guide refers to `.state/`, use that directory.
+Use these steps only to share a verified installation between checkouts using the current Exuvia format and VM names. Exuvia defaults to `.state/` inside its checkout. `bin/exuvia state-dir` prints the active path without starting a guest. Wherever this guide refers to `.state/`, use that directory.
 
 When replacing a checkout, finish all runs and template operations first. Leave the existing state directory, manifests, VM files and saved results in place. Windows records absolute VMX paths. Moving a template, revising a manifest by hand or symlinking `.state` can invalidate the safety checks.
 
-To use an existing state directory from a new checkout, put its absolute, physical path on one line in the ignored file `config/state-dir.local`. This file contains plain text. An explicit `MACLAB_STATE_DIR` environment variable takes priority. Confirm the selected path with `bin/exuvia state-dir` and run `bin/exuvia doctor --all` for all three default guests, or check only your prepared platform. Check the translation profile with `bin/exuvia doctor --linux-x64`. Use the same state root and checkout for the entire run, including cleanup.
-
-The `maclab` namespace in existing VM names, launch labels, Keychain service identifiers, SSH key locations and guest tools is intentional. It keeps existing images and records usable. `bin/maclab` is a compatibility link. New protocols go in `tests/exuvia/`. Existing app protocols can still be passed by their explicit path.
+To use an existing state directory from a new checkout, put its absolute, physical path on one line in the ignored file `config/state-dir.local`. This file contains plain text. An explicit `EXUVIA_STATE_DIR` environment variable takes priority. Confirm the selected path with `bin/exuvia state-dir` and run `bin/exuvia doctor --all` for all three default guests, or check only your prepared platform. Check the translation profile with `bin/exuvia doctor --linux-x64`. Use the same state root and checkout for the entire run, including cleanup.
 
 ## Troubleshooting and updates
 
@@ -193,5 +200,6 @@ The `maclab` namespace in existing VM names, launch labels, Keychain service ide
 | `BUSY` or an existing template | Leave the owner and assets alone. Reuse an already verified template. For an intentional rebuild, follow [replacement instructions](template-setup.md#replacing-a-verified-template). |
 | `executor_failed` | Inspect `process.json` and `codex.err` under the printed output directory. Confirm CLI sign-in and model access. |
 | Interrupted run | Check `bin/exuvia status --run-id ID` with the exact ID from `launch.json`. For your own interrupted guest, run `bin/exuvia cleanup --run-id ID` from the same checkout and confirm `deleted`. Never delete locks or VMs manually. |
+| Unsupported run state version | Return to the original checkout and state root for cleanup. Never edit a schema number or owner to make a record load. |
 
 Keep `.tools/`, `.state/`, `results/` and SSH keys private. When the harness is idle, update a clean main checkout with `git pull --ff-only`. The repo skill updates with the code. Review [template changes](template-setup.md) before testing again because some guest helpers are baked into images.

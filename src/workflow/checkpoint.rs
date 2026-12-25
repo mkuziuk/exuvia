@@ -23,14 +23,13 @@ pub fn observe(run: &Run, name: &str, app: &str, title: &str, window: &str) -> R
     // trigger a permission renewal or otherwise change the guest desktop.
     let checkpoint = Checkpoint::new(run, name)?;
     let state = run.state()?;
-    if state.status != Status::Running {
+    if state.status() != Status::Running {
         return Err(Error::blocked("observe requires a running guest"));
     }
     let app = if app.is_empty() {
         state
-            .launched_app
-            .as_deref()
-            .filter(|s| !s.is_empty())
+            .launch()
+            .map(|launch| launch.app.as_str())
             .ok_or_else(|| Error::usage("supply --app or use start first"))?
     } else {
         app
@@ -202,7 +201,7 @@ impl<'a> Checkpoint<'a> {
         } = self;
         let receipt = format!("{name}.json");
         let mut file = directory.reserve(&receipt)?;
-        let filename = format!("maclab-{}-{name}.png", run.id);
+        let filename = format!("exuvia-{}-{name}.png", run.id);
         let remote = match run.platform {
             Platform::Windows => format!(r"C:\Windows\Temp\{filename}"),
             _ => format!("/tmp/{filename}"),

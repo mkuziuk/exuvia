@@ -40,27 +40,34 @@ def checkout(work, name, tree):
     # the same fixture programs, version stub, input files and workflow.
     path = work / name
     path.mkdir()
-    for part in ("bin", "config", "libexec", "skills"):
-        if (tree / part).is_dir():
-            shutil.copytree(tree / part, path / part, symlinks=True,
-                            ignore=shutil.ignore_patterns("state-dir.local", "__pycache__"))
     controller = tree / "target/release/exuvia"
-    if controller.is_file():
-        (path / "target/release").mkdir(parents=True)
-        shutil.copy2(controller, path / "target/release/exuvia")
+    if not controller.is_file() or not os.access(controller, os.X_OK):
+        raise ValueError(f"Missing release build in {tree}")
+    for part in ("bin", "config", "libexec", "skills"):
+        shutil.copytree(tree / part, path / part, symlinks=True,
+                        ignore=shutil.ignore_patterns("state-dir.local", "__pycache__"))
+    (path / "target/release").mkdir(parents=True)
+    shutil.copy2(controller, path / "target/release/exuvia")
     (path / "tests").mkdir()
     (path / "tests/mocks").symlink_to(ROOT / "tests/mocks")
-    shutil.copy2(tree / "tests/platform_test_helpers.zsh", path / "tests")
+    for script in ("platform_test_helpers.zsh", "benchmark_workflow.zsh"):
+        shutil.copy2(ROOT / "tests" / script, path / "tests")
+
+    # Both comparison tools rely on the current environment overrides.
+    # A launcher can answer state-dir without involving the Rust binary.
+    probe = str(path / "probe")
+    env = dict(HOME=str(work), PATH=os.environ["PATH"], EXUVIA_HOME=str(path), EXUVIA_STATE_DIR=probe)
+    for program in ("bin/exuvia", "target/release/exuvia"):
+        check = subprocess.run([path / program, "state-dir"], env=env, text=True, capture_output=True)
+        if check.returncode or check.stdout != probe + "\n":
+            raise ValueError(f"{tree / program} does not honor EXUVIA_STATE_DIR. Rebuild a current checkout.")
     return path
 
 
-def sample(tree, env, count=False, retry_ssh=False):
-    command = ["/bin/zsh", str(ROOT / "tests/benchmark_workflow.zsh"), "--include-x64"]
-    if count:
-        command.append("--count-jq")
+def sample(tree, env, retry_ssh=False):
+    command = ["/bin/zsh", tree / "tests/benchmark_workflow.zsh", "--include-x64"]
     if retry_ssh:
         command.append("--retry-ssh")
-    command.append(str(tree))
     data = subprocess.check_output(command, env=env, text=True)
     rows = list(csv.DictReader(data.splitlines(), delimiter="\t"))
     if [(row["platform"], row["stage"]) for row in rows] != [
@@ -79,33 +86,19 @@ def fixtures(work, baseline):
     return trees, env
 
 
-def check_migration(trees, env):
-    baseline, current = trees
-    for stage in ("create", "start", "timeline"):
-        profiles = subprocess.check_output(
-            ["/bin/zsh", ROOT / "tests/benchmark_workflow.zsh", "--include-x64",
-             "--migrate-after", stage, baseline, current], env=env, text=True,
-        ).splitlines()
-        if tuple(profiles) != PROFILES:
-            raise ValueError(f"Incomplete migration after {stage}: {profiles}")
-        print(f"PASS shell → Rust after {stage} on {len(profiles)} profiles, including repeat cleanup",
-              flush=True)
-
-
 def compare(trees, env, samples, retry_ssh=False):
-    # Instrumented runs count controller jq processes and warm the cache.
-    # No counter, Git checkout or compilation is inside a timed interval.
-    counts = {tree.name: sample(tree, env, count=True) for tree in trees}
+    # Use one warm-up per controller to verify the transport counts.
+    counts = {tree.name: sample(tree, env) for tree in trees}
     if retry_ssh:
         # Compare each controller with its own immediate-readiness control.
         # Only the failed SSH probe may add work, once in start and its total.
         for tree in trees:
-            retries = sample(tree, env, count=True, retry_ssh=True)
+            retries = sample(tree, env, retry_ssh=True)
             for row, control in zip(retries, counts[tree.name]):
                 expected = control.copy()
                 if row["stage"] in ("start", "total"):
                     expected["ssh"] = str(int(control["ssh"]) + 1)
-                if row != expected:
+                if any(row[key] != expected[key] for key in ("ssh", "scp")):
                     raise ValueError(f"Unexpected retry counts in {tree.name}: {row} vs {expected}")
             counts[tree.name] = retries
     results = {tree.name: [] for tree in trees}
@@ -129,7 +122,7 @@ def compare(trees, env, samples, retry_ssh=False):
         for name, trials in results.items():
             times = [float(trial[i]["ms"]) for trial in trials]
             q1, median, q3 = statistics.quantiles(times, n=4, method="inclusive")
-            result[name] = {key: int(float(counts[name][i][key])) for key in ("jq", "ssh", "scp")}
+            result[name] = {key: int(counts[name][i][key]) for key in ("ssh", "scp")}
             result[name].update(median_ms=median, p25_ms=q1, p75_ms=q3, samples_ms=times)
         result["speedup"] = result["before"]["median_ms"] / result["after"]["median_ms"]
         yield result
@@ -137,33 +130,23 @@ def compare(trees, env, samples, retry_ssh=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("baseline", type=Path, help="trusted, runnable previous checkout")
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--samples", type=int, default=12, help="timed pairs, alternating order")
-    mode.add_argument("--migration", action="store_true", help="check one-way recovery of shell runs")
+    parser.add_argument("baseline", type=Path, help="trusted Exuvia checkout with a current release build")
+    parser.add_argument("--samples", type=int, default=12, help="timed pairs, alternating order")
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--retry-ssh", action="store_true",
                           help="fail only the first SSH readiness probe on every profile")
     scenario.add_argument("--artifacts", type=Path, help="directory of trusted DMG, DEB and EXE benchmark inputs")
     parser.add_argument("--json", action="store_true", help="include all timings in milliseconds")
     args = parser.parse_args()
-    if args.migration and (args.json or args.retry_ssh or args.artifacts):
-        parser.error("--json, --artifacts and --retry-ssh require timed samples")
     if args.samples < 2:
         parser.error("quartiles require at least two samples")
-    for tree in (args.baseline, ROOT):
-        if not (tree / "bin/exuvia").is_file():
-            parser.error(f"not an Exuvia checkout: {tree}")
     with tempfile.TemporaryDirectory(prefix="exuvia-compare-") as directory:
-        trees, env = fixtures(Path(directory).resolve(), args.baseline.resolve())
-        if args.artifacts:
-            try:
+        try:
+            trees, env = fixtures(Path(directory).resolve(), args.baseline.resolve())
+            if args.artifacts:
                 artifact_inputs(args.artifacts.resolve(), env)
-            except (OSError, ValueError) as error:
-                parser.error(str(error))
-        if args.migration:
-            check_migration(trees, env)
-            return
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
         rows = list(compare(trees, env, args.samples, retry_ssh=args.retry_ssh))
     if args.json:
         print(json.dumps(rows, indent=2))
@@ -172,10 +155,10 @@ def main():
         print("First SSH readiness probe fails once per guest")
     elif args.artifacts:
         print("Supplied files, simulated guests and applications")
-    print("profile      stage       old ms    new ms  speedup   jq old/new  ssh old/new  scp old/new")
+    print("profile      stage       old ms    new ms  speedup  ssh old/new  scp old/new")
     for row in rows:
         a, b = row["before"], row["after"]
-        counts = "  ".join(f"{a[key]:>6}/{b[key]:<4}" for key in ("jq", "ssh", "scp"))
+        counts = "  ".join(f"{a[key]:>6}/{b[key]:<4}" for key in ("ssh", "scp"))
         print(f"{row['platform']:12} {row['stage']:9} {a['median_ms']:8.1f} {b['median_ms']:9.1f}"
               f" {row['speedup']:7.2f}x {counts}")
 

@@ -1,12 +1,12 @@
 #!/bin/zsh
 set -euo pipefail
 
-root=${MOCK_MACLAB_ROOT:?}
+root=${MOCK_EXUVIA_ROOT:?}
 vms="$root/vms"
 touch "$vms"
 print -r -- "$*" >> "$root/tart-commands"
-if [[ -n ${MOCK_MACLAB_TRACE:-} ]]; then
-  print -r -- "tart $*" >> "$MOCK_MACLAB_TRACE"
+if [[ -n ${MOCK_EXUVIA_TRACE:-} ]]; then
+  print -r -- "tart $*" >> "$MOCK_EXUVIA_TRACE"
 fi
 
 case "${1:-}" in

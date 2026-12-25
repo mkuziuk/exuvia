@@ -12,7 +12,7 @@ use chrono::DateTime;
 
 use crate::{
     Backend, Error, Outcome, Platform, Result, Run, Status, atomic_write, create, lock, now,
-    safe_name, safe_relative, sha256_hex, state::RunState, timeline, video,
+    safe_name, safe_relative, state::RunState, timeline, video,
 };
 
 fn field(name: &str, value: &str) -> String {
@@ -24,13 +24,6 @@ fn field(name: &str, value: &str) -> String {
     let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
     let fence = "`".repeat(longest + 1);
     format!("- {name}: {fence} {text} {fence}")
-}
-
-fn text<'a>(field: &'a Option<String>, fallback: &'a str) -> &'a str {
-    field
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(fallback)
 }
 
 fn coverage(run: &Run, lines: &mut Vec<String>) {
@@ -67,71 +60,79 @@ fn coverage(run: &Run, lines: &mut Vec<String>) {
     }
 }
 
-fn metadata(run: &Run, s: &RunState, checksum: Option<&str>, secret: Option<bool>) -> Vec<String> {
-    let shell = s
-        .remote_shell
-        .unwrap_or_else(|| run.platform.default_shell());
+fn metadata(run: &Run, s: &RunState, secret: Option<bool>) -> Result<Vec<String>> {
+    let context = s.context()?;
     let mut lines = vec![
         field("Run ID", &run.id),
         field("Platform", run.platform.as_str()),
         field("Hypervisor", run.backend.as_str()),
         field("Execution host", &run.host),
-        field("Template", s.template_name.as_deref().unwrap_or("unknown")),
-        field(
-            "Template manifest",
-            s.template_manifest.as_deref().unwrap_or("not recorded"),
-        ),
+        field("Template", &context.template_name),
+        field("Template manifest", &context.template_manifest),
         field("VM", &s.vm_name),
-        field(
-            "SSH user",
-            s.ssh_user.as_deref().unwrap_or(&run.config.ssh_user),
-        ),
-        field(
-            "SSH authentication",
-            text(&s.ssh_authentication, "public-key-only"),
-        ),
-        field("Remote shell", shell.as_str()),
+        field("SSH user", &context.ssh_user),
+        field("SSH authentication", &context.ssh_authentication),
+        field("Remote shell", context.remote_shell.as_str()),
+        field("UI driver", &context.ui_driver),
     ];
-    for (name, observed, fallback) in [
-        ("UI driver", &s.ui_driver, "not recorded"),
-        ("Guest version", &s.guest_version, "not recorded"),
-        ("Architecture", &s.architecture, "not recorded"),
-        ("Guest build", &s.guest_build, ""),
-        ("Guest update level", &s.guest_update_level, ""),
-        ("Guest tools", &s.guest_tools_version, ""),
-        ("UI driver version", &s.ui_driver_version, ""),
-        ("Template VMX", &s.template_vmx, ""),
-        ("Fusion VMX", &s.vmx_path, ""),
-        ("Fusion snapshot", &s.fusion_snapshot, ""),
+    let guest = s.guest();
+    let fusion = guest.and_then(|g| g.fusion.as_ref());
+    lines.push(field(
+        "Guest version",
+        guest.map_or("not recorded", |g| &g.guest_version),
+    ));
+    lines.push(field(
+        "Architecture",
+        guest.map_or("not recorded", |g| &g.architecture),
+    ));
+    for (name, observed) in [
+        ("Guest build", fusion.map(|g| g.guest_build.as_str())),
+        (
+            "Guest update level",
+            fusion.map(|g| g.guest_update_level.as_str()),
+        ),
+        (
+            "Guest tools",
+            fusion.map(|g| g.guest_tools_version.as_str()),
+        ),
+        (
+            "UI driver version",
+            guest.and_then(|g| g.ui_driver_version.as_deref()),
+        ),
+        ("Template VMX", s.template_vmx.as_deref()),
+        ("Fusion VMX", s.vmx_path.as_deref()),
+        ("Fusion snapshot", s.fusion_snapshot.as_deref()),
     ] {
-        let text = text(observed, fallback);
-        if !text.is_empty() {
-            lines.push(field(name, text));
+        if let Some(value) = observed.filter(|v| !v.is_empty()) {
+            lines.push(field(name, value));
         }
     }
     coverage(run, &mut lines);
-    let origin = create::report_origin(s.origin.as_deref().unwrap_or_default());
-    lines.push(field("Repository", text(&s.repo, "unknown")));
+    let origin = create::report_origin(&context.origin);
+    lines.push(field("Repository", &context.repo));
     lines.push(field(
         "Origin",
         if origin.is_empty() { "none" } else { &origin },
     ));
     lines.push(format!(
         "{} (dirty: {})",
-        field("Revision", text(&s.revision, "unknown")),
-        s.dirty.map_or_else(|| "unknown".into(), |d| d.to_string())
+        field("Revision", &context.revision),
+        context.dirty
     ));
-    lines.push(field(
-        "Artifact",
-        s.artifact.as_deref().unwrap_or("not installed"),
-    ));
-    if let Some(arch) = &s.artifact_architecture {
-        lines.push(field("Artifact architecture", arch));
+    if let Some(receipt) = s.installation() {
+        lines.push(field("Artifact", &receipt.artifact));
+        lines.push(field("Artifact architecture", &receipt.architecture));
+        if let Some(emulated) = receipt.x64_emulated {
+            lines.push(field("x64-emulated smoke", &emulated.to_string()));
+        }
+        lines.push(field(
+            "Artifact checksum",
+            s.artifact_checksum().unwrap_or("unverified"),
+        ));
+    } else {
+        lines.push(field("Artifact", "not installed"));
     }
-    if let Some(emulated) = s.x64_emulated_smoke {
-        lines.push(field("x64-emulated smoke", &emulated.to_string()));
-    }
-    lines.push(field("Cleanup", s.status.as_str()));
+    lines.push(field("Cleanup", s.status().as_str()));
     lines.push(field(
         "Secret-bearing",
         match secret {
@@ -142,10 +143,7 @@ fn metadata(run: &Run, s: &RunState, checksum: Option<&str>, secret: Option<bool
     ));
     if secret == Some(true) {
         let aliases: BTreeSet<_> = s
-            .secret_uses
-            .iter()
-            .flatten()
-            .map(|event| event.alias.as_str())
+            .credential_aliases()
             .filter(|alias| safe_name(alias, 64))
             .collect();
         let aliases = aliases.into_iter().collect::<Vec<_>>().join(", ");
@@ -157,19 +155,16 @@ fn metadata(run: &Run, s: &RunState, checksum: Option<&str>, secret: Option<bool
             Platform::Macos => "- Sensitive evidence: application unified logs and diagnostic-report archives omitted",
         }.into());
     }
-    if s.artifact.is_some() {
-        lines.push(field("Artifact checksum", checksum.unwrap_or("unverified")));
-    }
-    lines
+    Ok(lines)
 }
 
 fn timings(s: &RunState) -> Vec<String> {
-    let started = s.started_at.as_deref().unwrap_or_default();
+    let started = s.context().map_or("", |ctx| ctx.started_at.as_str());
     let start = DateTime::parse_from_rfc3339(started).ok();
     let started = start.map_or("unknown", |_| started);
     let mut lines = vec![format!("- Artifact-ready/run-created: {started}")];
-    let mut add = |name: &str, time: &Option<String>, suffix: &str| {
-        let at = time.as_deref().filter(|t| !t.is_empty())?;
+    let mut add = |name: &str, time: Option<&str>, suffix: &str| {
+        let at = time.filter(|t| !t.is_empty())?;
         let elapsed = start
             .zip(DateTime::parse_from_rfc3339(at).ok())
             .filter(|(from, to)| to >= from)
@@ -180,11 +175,23 @@ fn timings(s: &RunState) -> Vec<String> {
         });
         elapsed
     };
-    add("VM ready", &s.ready_at, "");
-    add("Artifact installed", &s.installed_at, " cumulative");
-    add("App launched", &s.app_launched_at, " cumulative");
-    add("Evidence collected", &s.collected_at, " cumulative");
-    if let Some(seconds) = add("Cleanup finished", &s.finished_at, " total") {
+    add("VM ready", s.guest().map(|g| g.ready_at.as_str()), "");
+    add(
+        "Artifact installed",
+        s.installation().map(|r| r.installed_at.as_str()),
+        " cumulative",
+    );
+    add(
+        "App launched",
+        s.launch().map(|r| r.launched_at.as_str()),
+        " cumulative",
+    );
+    add(
+        "Evidence collected",
+        s.collected_at.as_deref(),
+        " cumulative",
+    );
+    if let Some(seconds) = add("Cleanup finished", s.finished_at(), " total") {
         lines.push(
             if seconds > 720 {
                 "- Timing: exceeded the 12-minute functional baseline"
@@ -218,134 +225,33 @@ fn recording(s: &RunState, valid: bool, secret: Option<bool>) -> Option<String> 
     })
 }
 
-// Only the atomic installation receipt can associate a digest with this
-// build. Staging files and transcripts may come from a later failed attempt.
-fn artifact_checksum(s: &RunState, require_readback: bool) -> Option<&str> {
-    let digest = s.artifact_sha256.as_deref().filter(|d| sha256_hex(d))?;
-    match s.artifact_transferred_sha256.as_deref() {
-        None if require_readback => None,
-        Some(guest) if guest != digest => None,
-        _ => Some(digest),
-    }
-}
-
-fn timestamp(at: &Option<String>) -> bool {
-    at.as_deref()
-        .is_some_and(|t| DateTime::parse_from_rfc3339(t).is_ok())
-}
-
-fn launch_confirmed(s: &RunState) -> bool {
-    let start = s.app_start_requested_at.is_some() || s.app_start_completed_at.is_some();
-    if start
-        && (!timestamp(&s.app_start_requested_at)
-            || !timestamp(&s.app_start_completed_at)
-            || s.installed_app.is_none())
-    {
-        return false;
-    }
-    match &s.launch_token {
-        None => {
-            !start && !s.app_launched && s.app_launched_at.is_none() && s.launched_app.is_none()
-        }
-        Some(None) => false, // Retired before installation or launch.
-        Some(Some(token)) => {
-            !token.trim().is_empty()
-                && s.installed_app.as_ref().is_none_or(|app| app == token)
-                && s.app_launched
-                && timestamp(&s.app_launched_at)
-                && s.launched_app
-                    .as_ref()
-                    .is_some_and(|app| !app.trim().is_empty())
-        }
-    }
-}
-
-fn artifact_matches(s: &RunState, target: &crate::Target) -> bool {
-    let (Some(file), Some(arch)) = (&s.artifact, s.artifact_architecture.as_deref()) else {
-        return false;
-    };
-    use crate::workflow::Format;
-    let Ok(format) = Format::from_path(target.platform, Path::new(file)) else {
-        return false;
-    };
-    match format {
-        Format::Bundle | Format::Zip | Format::Dmg => {
-            // Script-based apps need not contain a Mach-O executable.
-            matches!(arch, "" | "arm64" | "x86_64" | "universal")
-                && s.artifact_type.is_none()
-                && s.x64_emulated_smoke.is_none()
-        }
-        Format::Deb | Format::AppImage => {
-            let translated = s.linux_x64.unwrap_or_default();
-            s.artifact_type.is_none()
-                && s.x64_emulated_smoke == translated.then_some(true)
-                && format.accepts_linux(target.backend, translated, arch)
-        }
-        Format::Msi | Format::Exe => {
-            let kind = s.artifact_type.as_deref().unwrap_or_default();
-            crate::windows::emulation(target.backend, format, kind, arch)
-                .is_some_and(|emulated| s.x64_emulated_smoke == Some(emulated))
-        }
-    }
-}
-
-fn pass_blocker(
-    s: &RunState,
-    video_valid: bool,
-    checksum: Option<&str>,
-    secret: Option<bool>,
-) -> Option<&'static str> {
-    if s.status != Status::Deleted {
+fn pass_blocker(s: &RunState, video_valid: bool, secret: Option<bool>) -> Option<&'static str> {
+    if s.status() != Status::Deleted {
         return Some("VM deletion has not been proved.");
     }
-    if !timestamp(&s.ready_at) {
+    let Some(guest) = s.guest() else {
         return Some("Guest readiness was never confirmed.");
-    }
-    let Ok(target) = s.target() else {
+    };
+    let Ok(target) = s.checked_target() else {
         return Some("The recorded execution target is invalid.");
     };
-    if s.expected_architecture.as_deref() != Some(target.architecture)
-        || s.architecture != s.expected_architecture
-    {
+    if guest.architecture != target.architecture {
         return Some("Guest architecture does not match the recorded target.");
     }
-    if s.install_pending.is_some() {
-        return Some("The last guest installation was never confirmed.");
-    }
-    if s.artifact.is_some()
-        || s.installed_app.is_some()
-        || s.install_start_at.is_some()
-        || s.installed_at.is_some()
-        || s.artifact_sha256.is_some()
-        || s.artifact_transferred_sha256.is_some()
-        || s.artifact_architecture.is_some()
-        || s.artifact_type.is_some()
-        || s.x64_emulated_smoke.is_some()
-    {
-        if checksum.is_none() {
-            return Some("The installed artifact checksum could not be verified.");
-        }
-        if !timestamp(&s.install_start_at)
-            || !timestamp(&s.installed_at)
-            || s.artifact.as_ref().is_none_or(|p| p.trim().is_empty())
-            || s.installed_app.as_ref().is_none_or(|v| v.trim().is_empty())
-        {
-            return Some("The last guest installation was never confirmed.");
-        }
-        if !artifact_matches(s, &target) {
-            return Some("Artifact architecture or emulation could not be verified.");
-        }
-    }
-    if !launch_confirmed(s) {
-        return Some("Application setup did not complete.");
+    if let Some(reason) = s.application_blocker(&target) {
+        return Some(reason);
     }
     if s.blocked_reason.is_some() {
         return Some("The controller recorded a blocked operation.");
     }
-    if secret.is_none() || s.unconfirmed_credential() || s.untracked_credential() {
+    if secret.is_none() || s.unconfirmed_credential() {
         return Some("Credential safety could not be proved.");
     }
-    if s.collect_start_at.is_some() && !timestamp(&s.collected_at) {
+    if s.collect_start_at.is_some()
+        && s.collected_at
+            .as_deref()
+            .is_none_or(|t| DateTime::parse_from_rfc3339(t).is_err())
+    {
         return Some("Diagnostic collection did not complete.");
     }
     if !video_valid {
@@ -375,18 +281,14 @@ pub fn report(
         }
     }
     let s = run.state()?;
-    if s.recovery_only {
-        return Err(Error::blocked("recovery-only runs cannot publish reports"));
-    }
     let video_valid = if s.video.is_some() {
         video::check(run)
     } else {
         video::check_absent(run).is_ok()
     };
     timeline::render(&run.id, run.results()?)?;
-    let checksum = artifact_checksum(&s, run.requires_transfer_proof());
     let secret = s.secret_bearing().ok();
-    let blocked = pass_blocker(&s, video_valid, checksum, secret)
+    let blocked = pass_blocker(&s, video_valid, secret)
         .or_else(|| {
             (!matches!(
                 lock::reserved(&run.config, run.platform, &run.id),
@@ -405,7 +307,7 @@ pub fn report(
         format!("# Exuvia report: {outcome}"),
         summary,
         "## Run".into(),
-        metadata(run, &s, checksum, secret).join("\n"),
+        metadata(run, &s, secret)?.join("\n"),
         "## Timings".into(),
         timings(&s).join("\n"),
     ];
@@ -451,210 +353,96 @@ mod tests {
     const AT: &str = "2025-01-01T00:00:00Z";
 
     fn ready() -> RunState {
-        let mut s = RunState::for_test();
-        s.status = Status::Deleted;
-        s.ready_at = Some(AT.into());
-        s.expected_architecture = Some("arm64".into());
-        s.architecture = s.expected_architecture.clone();
-        s
+        let mut state = RunState::for_test();
+        state.begin(AT.into()).unwrap();
+        state.ready(crate::lifecycle::Guest::for_test()).unwrap();
+        state
     }
 
-    fn installed() -> RunState {
-        let mut s = ready();
-        s.platform = Some(Platform::Linux);
-        s.expected_architecture = Some("aarch64".into());
-        s.architecture = s.expected_architecture.clone();
-        s.artifact_architecture = Some("all".into());
-        s.artifact = Some("/tmp/build.deb".into());
-        s.installed_app = Some("desktop:fixture".into());
-        s.install_start_at = Some(AT.into());
-        s.installed_at = Some(AT.into());
-        s.artifact_sha256 = Some("a".repeat(64));
-        s
+    fn deleted() -> RunState {
+        let mut state = ready();
+        state.stop().unwrap();
+        state.finish(Status::Deleted).unwrap();
+        state
     }
 
     fn can_pass(s: &RunState) -> bool {
-        pass_blocker(
-            s,
-            true,
-            artifact_checksum(s, false),
-            s.secret_bearing().ok(),
-        )
-        .is_none()
+        pass_blocker(s, true, s.secret_bearing().ok()).is_none()
     }
 
     #[test]
     fn only_a_proved_safe_run_can_pass() {
-        let mut s = ready();
-        assert!(can_pass(&s));
-        assert!(pass_blocker(&s, false, None, Some(false)).is_some());
-        for status in [
-            Status::Created,
-            Status::Running,
-            Status::Kept,
-            Status::CleanupFailed,
-        ] {
-            s.status = status;
-            assert!(!can_pass(&s));
-        }
+        let mut running = ready();
+        assert!(!can_pass(&running));
+        running.stop().unwrap();
+        assert!(!can_pass(&running));
+        running.finish(Status::Kept).unwrap();
+        assert!(!can_pass(&running));
+        running.stop().unwrap();
+        running.finish(Status::CleanupFailed).unwrap();
+        assert!(!can_pass(&running));
+        running.stop().unwrap();
+        running.finish(Status::Deleted).unwrap();
+        assert!(can_pass(&running));
+        assert!(pass_blocker(&running, false, Some(false)).is_some());
+        let mut never_booted = RunState::for_test();
+        never_booted.finish(Status::Deleted).unwrap();
+        assert!(!can_pass(&never_booted));
+
         for invalid in [
-            json!({"ready_at":null}),
-            json!({"ready_at":"invalid"}),
             json!({"blocked_reason":"startup failed"}),
-            json!({"install_pending":{"started_at":AT}}),
-            json!({"install_pending":"invalid"}),
-            json!({"app_start_requested_at":AT}),
-            json!({"app_start_completed_at":AT}),
-            json!({"secret_pending_fields":["bad"]}),
+            json!({"application":{"status":"preparing","requested_at":AT}}),
+            json!({"credentials":{"status":"pending","uses":[]}}),
+            json!({"credentials":{"status":"unsafe","reason":"unverified", "uses":[]}}),
+            json!({"credentials":{"status":"unused","uses":[]}}),
             json!({"collect_start_at":AT,"collected_at":null}),
-            json!({"secret_bearing":"false"}),
-            json!({"secret_bearing":true, "secret_cleanup":"unsafe"}),
-            json!({"secret_bearing":true, "secret_cleanup":"safe", "secret_uses":[{"alias":"test","used_at":AT}]}),
-            json!({"secret_bearing":false, "secret_uses":[{"alias":"test","used_at":AT}]}),
             json!({"video":{"status":"omitted"}}),
-            json!({"secret_uses":false}),
+            json!({"expected_architecture":"x86_64"}),
         ] {
-            let mut record = serde_json::to_value(ready()).unwrap();
+            let mut record = json!(deleted());
             record
                 .as_object_mut()
                 .unwrap()
                 .extend(invalid.as_object().unwrap().clone());
             assert!(
-                !serde_json::from_value::<RunState>(record).is_ok_and(|s| can_pass(&s)),
+                !RunState::decode(record, "fixture", crate::state::Access::Normal)
+                    .is_ok_and(|(s, _)| can_pass(&s)),
                 "{invalid}"
             );
         }
     }
 
     #[test]
-    fn observed_architecture_and_translation_must_agree_with_the_target() {
-        let mut s = installed();
-        s.architecture = None;
+    fn observed_architecture_must_agree_with_the_target() {
+        let mut record = json!(deleted());
+        record["session"]["guest"]["architecture"] = json!("x86_64");
+        let s: RunState = serde_json::from_value(record).unwrap();
         assert!(!can_pass(&s));
-        s.architecture = Some("x86_64".into());
-        assert!(!can_pass(&s));
-        s.architecture = s.expected_architecture.clone();
-        s.linux_x64 = Some(true);
-        assert!(!can_pass(&s));
-        s.artifact_architecture = Some("amd64".into());
-        assert!(!can_pass(&s));
-        s.x64_emulated_smoke = Some(true);
-        assert!(can_pass(&s));
-        s.artifact_architecture = None;
-        assert!(!can_pass(&s));
-        s.artifact_architecture = Some("all".into());
-        assert!(!can_pass(&s));
-    }
-
-    #[test]
-    fn windows_emulation_depends_on_guest_and_installer() {
-        let mut s = installed();
-        s.platform = Some(Platform::Windows);
-        s.expected_architecture = Some("arm64".into());
-        s.architecture = s.expected_architecture.clone();
-        s.artifact = Some("/tmp/fixture.MSI".into());
-        s.artifact_type = Some("msi".into());
-        s.artifact_architecture = Some("x64".into());
-        assert!(!can_pass(&s));
-        s.x64_emulated_smoke = Some(true);
-        assert!(can_pass(&s));
-        s.artifact_type = Some("portable-exe".into());
-        assert!(!can_pass(&s));
-        s.artifact_type = Some("msi".into());
-        s.hypervisor = Some(Backend::Kvm);
-        s.execution_host = Some("worker".into());
-        s.expected_architecture = Some("x86_64".into());
-        s.architecture = s.expected_architecture.clone();
-        assert!(!can_pass(&s));
-        s.x64_emulated_smoke = Some(false);
-        assert!(can_pass(&s));
-        s.artifact_architecture = Some("arm64".into());
-        assert!(!can_pass(&s));
-    }
-
-    #[test]
-    fn an_install_only_run_is_valid_until_a_launch_is_attempted() {
-        let mut s = installed();
-        assert!(can_pass(&s));
-        s.launch_token = Some(None);
-        assert!(!can_pass(&s)); // Lost the SSH reply.
-        s.launch_token = Some(s.installed_app.clone());
-        assert!(!can_pass(&s)); // No driver confirmation.
-        s.app_launched = true;
-        s.app_launched_at = Some(AT.into());
-        s.launched_app = Some("Fixture".into());
-        assert!(can_pass(&s));
-        s.launch_token = None;
-        assert!(!can_pass(&s)); // An old launch event is not a receipt.
-        s.launch_token = Some(Some("desktop:other".into()));
-        assert!(!can_pass(&s));
-    }
-
-    #[test]
-    fn combined_start_needs_activation_and_the_current_installation_token() {
-        let mut s = installed();
-        s.app_start_requested_at = Some(AT.into());
-        assert!(!can_pass(&s));
-        s.launch_token = Some(s.installed_app.clone());
-        s.app_launched = true;
-        s.app_launched_at = Some(AT.into());
-        s.launched_app = Some("Fixture".into());
-        assert!(!can_pass(&s)); // Activation failed after a successful launch.
-        s.app_start_completed_at = Some(AT.into());
-        assert!(can_pass(&s));
-        s.launch_token = None;
-        assert!(!can_pass(&s));
-        s.launch_token = Some(Some("desktop:prior".into()));
-        assert!(!can_pass(&s));
-    }
-
-    #[test]
-    fn a_staging_path_cannot_supply_a_missing_installation_receipt() {
-        let mut s = installed();
-        s.artifact_sha256 = None;
-        for path in [
-            "/build/Test App.app",
-            "/tmp/maclab-app.G8x0nQ/Test App.zip",
-            "/tmp/build.deb",
-        ] {
-            s.artifact = Some(path.into());
-            assert!(!can_pass(&s));
-        }
-        s.artifact_sha256 = Some("bad".into());
-        assert!(!can_pass(&s));
-    }
-
-    #[test]
-    fn a_rebuild_at_the_same_path_needs_a_matching_guest_readback() {
-        let mut s = installed();
-        assert!(pass_blocker(&s, true, artifact_checksum(&s, true), Some(false)).is_some());
-        s.artifact_transferred_sha256 = s.artifact_sha256.clone();
-        assert!(pass_blocker(&s, true, artifact_checksum(&s, true), Some(false)).is_none());
-        s.artifact_sha256 = Some("b".repeat(64));
-        assert!(artifact_checksum(&s, true).is_none());
-        assert!(!can_pass(&s));
-        s.artifact_transferred_sha256 = s.artifact_sha256.clone();
-        assert!(can_pass(&s));
     }
 
     #[test]
     fn invalid_or_reversed_timestamps_cannot_prove_the_timing_baseline() {
-        let mut s = ready();
-        s.started_at = Some(AT.into());
-        for end in ["invalid", "2024-01-01T00:00:00Z"] {
-            s.finished_at = Some(end.into());
-            assert!(!timings(&s).join("\n").contains("within"));
-        }
+        let mut record = json!(deleted());
+        record["started_at"] = json!(AT);
+        record["session"]["finished_at"] = json!("invalid");
+        assert!(serde_json::from_value::<RunState>(record.clone()).is_err());
+        record["session"]["finished_at"] = json!("2024-01-01T00:00:00Z");
+        let s: RunState = serde_json::from_value(record).unwrap();
+        assert!(!timings(&s).join("\n").contains("within"));
     }
 
     #[test]
     fn baseline_includes_exactly_twelve_minutes_across_midnight() {
-        let mut s = ready();
-        s.started_at = Some("2024-12-31T23:59:59Z".into());
-        s.finished_at = Some("2025-01-01T00:11:59Z".into());
-        let exact = timings(&s).join("\n");
+        let mut record = json!(deleted());
+        record["started_at"] = json!("2024-12-31T23:59:59Z");
+        record["session"]["finished_at"] = json!("2025-01-01T00:11:59Z");
+        let exact = timings(&serde_json::from_value(record.clone()).unwrap()).join("\n");
         assert!(exact.contains("720s total") && exact.contains("within"));
-        s.finished_at = Some("2025-01-01T00:12:00Z".into());
-        assert!(timings(&s).join("\n").contains("exceeded"));
+        record["session"]["finished_at"] = json!("2025-01-01T00:12:00Z");
+        assert!(
+            timings(&serde_json::from_value(record).unwrap())
+                .join("\n")
+                .contains("exceeded")
+        );
     }
 }

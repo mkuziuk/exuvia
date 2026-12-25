@@ -4,11 +4,8 @@ mod process;
 pub(crate) use process::{exchange, foreground, read_stdout, status, vm_probe, with_timeout};
 
 use crate::{
-    Backend, Error, Platform, Result, Run, atomic_write, check_interrupted, checked_path,
-    evidence::{Directory, descend},
-    kvm,
-    run::checked_identity,
-    safe_name, safe_relative, signals, windows,
+    Backend, Error, Platform, Result, Run, atomic_write, check_interrupted, checked_path, evidence,
+    kvm, safe_name, safe_relative, signals, windows,
 };
 use crate::{Status, state::RunState};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -18,12 +15,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-pub fn user<'a>(run: &'a Run, state: &'a RunState) -> Result<&'a str> {
-    let user = state.ssh_user.as_deref().unwrap_or(&run.config.ssh_user);
-    if !safe_name(user, 64) {
-        return Err(Error::blocked("unsafe SSH user in run state"));
-    }
-    Ok(user)
+pub fn user(state: &RunState) -> Result<&str> {
+    let user = state.context()?.ssh_user.as_str();
+    safe_name(user, 64)
+        .then_some(user)
+        .ok_or_else(|| Error::blocked("unsafe SSH user in run state"))
 }
 
 // OpenSSH parses -o arguments as config lines, even when passed in one argv
@@ -42,9 +38,7 @@ fn known_hosts_option(path: &str) -> Result<String> {
 }
 
 fn known_hosts(run: &Run, state: &RunState) -> Result<String> {
-    let Some(path) = state.known_hosts.as_deref() else {
-        return Err(Error::blocked("missing SSH known_hosts in run state"));
-    };
+    let path = state.context()?.known_hosts.as_str();
     let expected = run.results()?.join("known_hosts");
     let meta = fs::symlink_metadata(&expected)?;
     if path != checked_path(&expected)?
@@ -70,27 +64,24 @@ impl Connection {
             return Err(Error::new(124, "guest command timed out"));
         }
         let state = run.state()?;
-        checked_identity(&state, run.platform, &run.id, signals::cleaning())?;
-        // A persisted address alone never authorizes guest access, even
-        // for older records or during a shutdown request.
+        // A persisted address alone never authorizes guest access.
         crate::lock::require_owner(run)?;
-        if state.recovery_only
-            || (!signals::cleaning() && !matches!(state.status, Status::Starting | Status::Running))
-        {
+        if !signals::cleaning() && !matches!(state.status(), Status::Starting | Status::Running) {
             return Err(Error::blocked("the recorded guest is no longer active"));
+        }
+        let context = state.context()?;
+        if context.ssh_authentication != "public-key-only" {
+            return Err(Error::blocked("invalid recorded SSH authentication policy"));
         }
         // If -i names a missing file, OpenSSH can fall back to default keys.
         if !run.config.ssh_key.is_file() {
             return Err(Error::blocked("dedicated guest SSH key is missing"));
         }
-        let user = user(run, &state)?;
+        let user = user(&state)?;
         let ip = state
             .ip
             .ok_or_else(|| Error::blocked("invalid guest address"))?;
-        let windows_shell = match state
-            .remote_shell
-            .unwrap_or_else(|| run.platform.default_shell())
-        {
+        let windows_shell = match context.remote_shell {
             crate::model::RemoteShell::Posix => None,
             shell => Some(shell.as_str()),
         };
@@ -436,168 +427,30 @@ pub(crate) fn push_files(run: &Run, files: &[PathBuf], directory: &str) -> Resul
     transfer(run, directory, Transfer::Push(files))
 }
 
-fn file_id(meta: &fs::Metadata) -> (u64, u64) {
-    (meta.dev(), meta.ino())
-}
-
-// Use one observation for the trust-file guard, type and inode. A second
-// lookup could describe a different entry than the one we authorized.
-fn pull_destination(run: &Run, relative: &Path) -> Result<(PathBuf, Option<fs::Metadata>)> {
-    let path = safe_relative(run.results()?, checked_path(relative)?)?;
-    let meta = match path.symlink_metadata() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((path, None)),
-        result => result?,
-    };
-    if meta.is_file() && meta.nlink() == 1 {
-        // On case-insensitive volumes even a different name may be the trust file.
-        let trust = run.results()?.join("known_hosts").symlink_metadata()?;
-        if file_id(&meta) == file_id(&trust) {
-            return Err(Error::blocked("cannot replace the run's SSH trust file"));
-        }
-    } else if !meta.is_dir() {
-        return Err(Error::blocked("unsafe guest transfer destination"));
-    }
-    Ok((path, Some(meta)))
-}
-
 // Checkpoints and diagnostic archives already own private staging files.
 pub fn pull(run: &Run, remote: &str, destination: &Path) -> Result<()> {
     let relative = destination
         .strip_prefix(run.results()?)
         .map_err(|_| Error::usage("result destination must stay inside the run directory"))?;
-    let (destination, meta) = pull_destination(run, relative)?;
-    if !meta.is_some_and(|m| m.is_file()) {
-        return Err(Error::blocked("expected a staging file for guest evidence"));
+    let path = safe_relative(run.results()?, checked_path(relative)?)?;
+    let meta = path.symlink_metadata()?;
+    // Even a different spelling may name the trust file on this volume.
+    let trust = run.results()?.join("known_hosts").symlink_metadata()?;
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || (meta.dev(), meta.ino()) == (trust.dev(), trust.ino())
+    {
+        return Err(Error::blocked(
+            "expected a private staging file for guest evidence",
+        ));
     }
-    transfer(run, remote, Transfer::StagedFile(&destination))
+    transfer(run, remote, Transfer::StagedFile(&path))
 }
 
-// Keep each previous file in the staging tree until the complete merge
-// succeeds. Swapping it back restores the original inode, mode and contents.
-struct Incoming {
-    relative: PathBuf,
-    previous: Option<(u64, u64)>,
-    incoming: (u64, u64),
-}
-
-impl Incoming {
-    fn publish(&self, stage: &Directory<'_>, parent: &Path, undo: bool) -> Result<()> {
-        use rustix::fs::{AtFlags, RenameFlags, renameat_with, statat};
-        let run = stage.run;
-        stage.path()?;
-        let destination = parent.join(&self.relative);
-        pull_destination(run, &destination)?;
-        let staged = descend(&stage.fd, self.relative.parent().unwrap(), false)?;
-        let public = descend(run.results_fd()?, destination.parent().unwrap(), false)?;
-        let (source, target) = if undo {
-            (public, staged)
-        } else {
-            (staged, public)
-        };
-        let name = self.relative.file_name().unwrap();
-        let identity = |dir: &fs::File| -> Result<_> {
-            match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-                Ok(m) => Ok(Some((m.st_dev as u64, m.st_ino))),
-                Err(rustix::io::Errno::NOENT) => Ok(None),
-                Err(error) => Err(std::io::Error::from(error).into()),
-            }
-        };
-        if identity(&source)? != Some(self.incoming) || identity(&target)? != self.previous {
-            return Err(Error::blocked("guest transfer destination changed"));
-        }
-        let flags = if self.previous.is_some() {
-            RenameFlags::EXCHANGE
-        } else {
-            RenameFlags::NOREPLACE
-        };
-        renameat_with(source, name, target, name, flags).map_err(std::io::Error::from)?;
-        Ok(())
-    }
-}
-
-/// SCP chooses the leaf name for a directory pull. Validate the entire
-/// received tree before touching any existing evidence. Move new subtrees
-/// as units and merge only directories already present on both sides.
 pub fn pull_evidence(run: &Run, remote: &str, relative: &str) -> Result<PathBuf> {
-    let relative = Path::new(relative);
-    let (destination, existing) = pull_destination(run, relative)?;
-    let original = existing.as_ref().map(file_id);
-    // Even when the requested leaf is new, do not adopt a replacement
-    // evidence directory while waiting for SCP. The run pins its own root.
-    let root = run.results()?;
-    let mut ancestor = destination.parent().unwrap();
-    while ancestor != root && !ancestor.try_exists()? {
-        ancestor = ancestor.parent().unwrap();
-    }
-    let anchor = (ancestor != root)
-        .then(|| Directory::pin(run, checked_path(ancestor.strip_prefix(root).unwrap())?))
-        .transpose()?;
-    // A staged entry and its final destination have the same path below
-    // their respective roots. Track it once, including for rollback.
-    let parent = relative.parent().unwrap();
-    let leaf = Path::new(destination.file_name().unwrap());
-    let stage = Directory::temporary(run, "pull")?;
-    let source = stage.path()?.join(leaf);
-    if existing.is_some_and(|m| m.is_dir()) {
-        fs::create_dir(&source)?;
-    }
-    transfer(run, remote, Transfer::Pull(&source))?;
-    stage.path()?;
-    if let Some(dir) = &anchor {
-        dir.path()?;
-    }
-
-    let mut changes = Vec::new();
-    let mut pending = vec![(leaf.to_owned(), false)];
-    while let Some((path, covered)) = pending.pop() {
-        check_interrupted()?;
-        let from = stage.path()?.join(&path);
-        let (_, existing) = pull_destination(run, &parent.join(&path))?;
-        let previous = existing.as_ref().map(file_id);
-        if path == leaf && previous != original {
-            return Err(Error::blocked("guest transfer destination changed"));
-        }
-        let meta = from.symlink_metadata()?;
-        if existing.is_some_and(|m| m.is_dir() != meta.is_dir()) {
-            return Err(Error::blocked("guest transfer file type conflict"));
-        }
-        if meta.is_dir() {
-            for entry in fs::read_dir(&from)? {
-                pending.push((path.join(entry?.file_name()), covered || previous.is_none()));
-            }
-        } else if !meta.is_file() || meta.nlink() != 1 {
-            return Err(Error::blocked("unexpected file type in guest transfer"));
-        }
-        if !covered && (!meta.is_dir() || previous.is_none()) {
-            changes.push(Incoming {
-                relative: path,
-                previous,
-                incoming: file_id(&meta),
-            });
-        }
-    }
-
-    // Keep publication and rollback order independent of the filesystem's
-    // directory iteration order.
-    changes.sort_unstable_by(|a, b| a.relative.cmp(&b.relative));
-    descend(run.results_fd()?, parent, true)?;
-    for (i, change) in changes.iter().enumerate() {
-        if let Err(error) = check_interrupted().and_then(|_| change.publish(&stage, parent, false))
-        {
-            let mut restored = true;
-            for prior in changes[..i].iter().rev() {
-                restored &= prior.publish(&stage, parent, true).is_ok();
-            }
-            if !restored {
-                return Err(Error::blocked(format!(
-                    "evidence changed during rollback. Preserved previous files in {}",
-                    stage.keep().display()
-                )));
-            }
-            return Err(error);
-        }
-    }
-    Ok(destination)
+    evidence::receive(run, relative, |path| {
+        transfer(run, remote, Transfer::Pull(path))
+    })
 }
 
 #[cfg(test)]

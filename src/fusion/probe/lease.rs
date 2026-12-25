@@ -6,11 +6,11 @@ use std::{collections::HashMap, net::Ipv4Addr, ops::RangeInclusive, path::Path};
 
 pub(super) fn lookup(mac: &str, started: u64) -> Result<Ipv4Addr> {
     let config = env_or(
-        "MACLAB_VMWARE_NAT_DHCP_CONFIG",
+        "EXUVIA_VMWARE_NAT_DHCP_CONFIG",
         "/Library/Preferences/VMware Fusion/vmnet8/dhcpd.conf",
     );
     let leases = env_or(
-        "MACLAB_VMWARE_NAT_LEASES",
+        "EXUVIA_VMWARE_NAT_LEASES",
         "/var/db/vmware/vmnet-dhcpd-vmnet8.leases",
     );
     let config = super::regular_text(Path::new(&config))?;

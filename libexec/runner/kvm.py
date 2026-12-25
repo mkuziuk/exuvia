@@ -23,13 +23,13 @@ import uuid
 import xml.etree.ElementTree as ET
 
 PROTOCOL = 1
-ROOT = Path('/var/lib/maclab')
-NETWORK = 'maclab'
+ROOT = Path('/var/lib/exuvia')
+NETWORK = 'exuvia'
 SUBNET = ipaddress.ip_network('192.168.153.0/24')
 LEASE_SECONDS = 900
 MAX_RUN_SECONDS = 7200
 ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z')
-OWNER_NS = 'urn:maclab:runner:1'
+OWNER_NS = 'urn:exuvia:runner:1'
 
 
 class Blocked(RuntimeError):
@@ -194,7 +194,7 @@ class Runner:
               'run ownership mismatch')
         check(s['platform'] in ('linux', 'windows'), 'invalid recorded platform')
         check(request.get('platform', s['platform']) == s['platform'], 'persisted platform mismatch')
-        expected = ('maclab2-run-linux-' if s['platform'] == 'linux' else 'maclab-run-windows-') + s['run_id']
+        expected = ('exuvia-run-linux-' if s['platform'] == 'linux' else 'exuvia-run-windows-') + s['run_id']
         check(s['vm_name'] == expected, 'recorded VM identity mismatch')
         check(str(uuid.UUID(s['uuid'])) == s['uuid'], 'invalid recorded domain UUID')
         check(s['vm_dir'] == str(self.root / 'vms' / s['run_id']), 'recorded VM path mismatch')
@@ -248,12 +248,12 @@ class Runner:
         check('QEMU' in version, 'libvirt QEMU is unavailable')
         self.inventory()
         network = ET.fromstring(self.virsh('net-dumpxml', NETWORK))
-        check(network.find('ip').get('address') == '192.168.153.1', 'unexpected maclab network')
-        check('Active:         yes' in self.virsh('net-info', NETWORK), 'maclab network is inactive')
-        self.execute(['systemctl', '--user', 'is-active', 'maclab-reap.timer'])
-        check(self.execute(['systemctl', '--user', 'show', 'maclab-reap.service', '--property=Result', '--value']) == 'success',
+        check(network.find('ip').get('address') == '192.168.153.1', 'unexpected exuvia network')
+        check('Active:         yes' in self.virsh('net-info', NETWORK), 'exuvia network is inactive')
+        self.execute(['systemctl', '--user', 'is-active', 'exuvia-reap.timer'])
+        check(self.execute(['systemctl', '--user', 'show', 'exuvia-reap.service', '--property=Result', '--value']) == 'success',
               'the last guest expiry service invocation failed')
-        self.execute(['systemctl', 'is-active', 'maclab-firewall.service'])
+        self.execute(['systemctl', 'is-active', 'exuvia-firewall.service'])
         result = {'architecture': 'x86_64', 'hypervisor': 'kvm', 'host': os.uname().nodename}
         if request.get('platform'):
             directory, manifest = self.template(request['platform'])
@@ -356,7 +356,7 @@ class Runner:
         check(not self.cancellation_path(record).exists(), 'remote start was cancelled')
         directory, manifest = self.template(platform)
         check(sha256(directory / 'manifest.json') == request.get('template_sha256'), 'selected template changed')
-        name = ('maclab2-run-linux-' if platform == 'linux' else 'maclab-run-windows-') + run_id
+        name = ('exuvia-run-linux-' if platform == 'linux' else 'exuvia-run-windows-') + run_id
         vm_dir = self.safe(self.root / 'vms' / run_id)
         check(not vm_dir.exists() and name not in self.domain_names(), 'VM destination already exists')
         self.available_slot()
@@ -381,7 +381,7 @@ class Runner:
             xml_path.write_text(self.xml(s, vm_dir / 'disk.qcow2', vm_dir / 'nvram.fd', manifest['firmware']))
             self.virsh('define', str(xml_path))
             self.assert_domain(s)
-            self.execute(['systemctl', '--user', 'start', 'maclab-awake.service'])
+            self.execute(['systemctl', '--user', 'start', 'exuvia-awake.service'])
             self.virsh('start', s['uuid'])
             s['status'] = 'starting'
             self.save(s)
@@ -454,7 +454,7 @@ class Runner:
             fence = self.cancellation_path(record)
             if fence.exists():
                 check(self.read(fence) == identity, 'cancelled run ownership mismatch')
-            name = ('maclab2-run-linux-' if platform == 'linux' else 'maclab-run-windows-') + run_id
+            name = ('exuvia-run-linux-' if platform == 'linux' else 'exuvia-run-windows-') + run_id
             check(not record.parent.exists() and name not in self.domain_names()
                   and not self.safe(self.root / 'vms' / run_id).exists(), 'unrecorded run assets exist')
             active = self.root / 'active.json'
@@ -491,7 +491,7 @@ class Runner:
                 if request.get('keep'):
                     s['status'] = 'kept'
                     self.save(s)
-                    self.execute(['systemctl', '--user', 'stop', 'maclab-awake.service'])
+                    self.execute(['systemctl', '--user', 'stop', 'exuvia-awake.service'])
                     self.release('run:' + s['run_id'])
                     return s
                 args = ['undefine', s['uuid'], '--nvram']
@@ -509,7 +509,7 @@ class Runner:
                 check(not any(p.is_symlink() for p in path.rglob('*')), 'symlink in VM assets')
                 shutil.rmtree(path)
             check(not path.exists() and s['uuid'] not in self.inventory(), 'VM deletion unproven')
-            self.execute(['systemctl', '--user', 'stop', 'maclab-awake.service'])
+            self.execute(['systemctl', '--user', 'stop', 'exuvia-awake.service'])
             s.update(status='deleted', deleted_at=self.now(), cleanup_proof={
                 'domain_absent': True, 'qemu_absent': True, 'disk_absent': True})
             self.save(s)
@@ -541,7 +541,7 @@ class Runner:
                     self.assert_domain(s)
                     check(self.virsh('domstate', s['uuid']) == 'shut off', 'retained domain not stopped')
                     self.qemu_absent(s)
-                    self.execute(['systemctl', '--user', 'stop', 'maclab-awake.service'])
+                    self.execute(['systemctl', '--user', 'stop', 'exuvia-awake.service'])
                     self.release(owner)
                 else:
                     self.down(request)

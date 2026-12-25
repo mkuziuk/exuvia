@@ -11,8 +11,8 @@ pub use probe::Probe;
 pub use template::{snapshot_name, template_vmx};
 
 use crate::{
-    Config, Error, Identity, Result, Run, append_log, check_interrupted, checked_path,
-    command_path, env_or, epoch,
+    Config, Error, Result, Run, append_log, check_interrupted, checked_path, command_path, env_or,
+    epoch,
     lifecycle::{self, Startup},
     need_command, pins, transport, windows,
 };
@@ -22,6 +22,8 @@ use std::{
     process::{Command, Output},
 };
 
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GuestDetails {
     pub guest_build: String,
     pub guest_update_level: String,
@@ -40,15 +42,15 @@ struct Fusion<'a> {
 impl<'a> Fusion<'a> {
     fn new(cfg: &'a Config) -> Result<Self> {
         cfg.validate_state_root()?;
-        let vmcli = env_or("MACLAB_VMCLI_BIN", "");
-        let vmrun = env_or("MACLAB_VMRUN_BIN", "");
+        let vmcli = env_or("EXUVIA_VMCLI_BIN", "");
+        let vmrun = env_or("EXUVIA_VMRUN_BIN", "");
         // Never mix an externally supplied adapter with the real service.
         if vmcli.is_empty() != vmrun.is_empty() {
             return Err(Error::blocked(
-                "set both MACLAB_VMCLI_BIN and MACLAB_VMRUN_BIN or neither",
+                "set both EXUVIA_VMCLI_BIN and EXUVIA_VMRUN_BIN or neither",
             ));
         }
-        let app = env_or("MACLAB_FUSION_APP", process::DEFAULT_APP);
+        let app = env_or("EXUVIA_FUSION_APP", process::DEFAULT_APP);
         let binary = |name: &str, override_path: &str| -> Result<PathBuf> {
             if !override_path.is_empty() {
                 return command_path(override_path);
@@ -96,10 +98,10 @@ impl<'a> Fusion<'a> {
     /// Both the script and the list of operations are fixed.
     fn shared(&self, args: &[&str]) -> Result<()> {
         const PROBES: &str = r#"
-typeset -gr MACLAB_HOME=$1
+typeset -gr EXUVIA_HOME=$1
 shift
-source "$MACLAB_HOME/config/pins.zsh"
-source "$MACLAB_HOME/libexec/windows-fusion.zsh"
+source "$EXUVIA_HOME/config/pins.zsh"
+source "$EXUVIA_HOME/libexec/windows-fusion.zsh"
 case "$1" in
   capabilities) windows_fusion_capabilities ;;
   clear) windows_fusion_clear_stopped_process "$2" "$3" ;;
@@ -110,8 +112,8 @@ esac"#;
             .args(["-efu", "-o", "pipefail", "-c", PROBES, "fusion"])
             .arg(&self.config.home)
             .args(args)
-            .env("MACLAB_VMCLI_BIN", &self.vmcli)
-            .env("MACLAB_VMRUN_BIN", &self.vmrun);
+            .env("EXUVIA_VMCLI_BIN", &self.vmcli)
+            .env("EXUVIA_VMRUN_BIN", &self.vmrun);
         let output = self.execute(command, args[0] == "capabilities")?;
         if !output.status.success() {
             let message = String::from_utf8_lossy(&output.stderr);
@@ -193,9 +195,9 @@ pub fn doctor(cfg: &Config, host_only: bool) -> Result<String> {
 
 /// Check the exact snapshot and template under the Windows lock. Once
 /// reserve() succeeds, every failure uses the common rollback path.
-pub fn up(run: &Run, startup: Startup, identity: &Identity) -> Result<()> {
+pub fn up(run: &Run, startup: Startup) -> Result<()> {
     let cfg = &run.config;
-    let vmx = recorded_vmx(run, false)?;
+    let vmx = recorded_vmx(run)?;
     let source = template_vmx(cfg)?;
     let snapshot = snapshot_name()?;
     let state = run.state()?;
@@ -219,12 +221,12 @@ pub fn up(run: &Run, startup: Startup, identity: &Identity) -> Result<()> {
                 "Clone",
                 &template.uid,
                 checked_path(&vmx)?,
-                &identity.vm,
+                &run.identity.vm,
             ],
             Some(&run.results()?.join("fusion.clone.log")),
         )
         .map_err(|_| Error::blocked("Fusion could not create the authorized full Windows clone"))?;
-    if recorded_vmx(run, false)? != vmx || !vmx.is_file() {
+    if recorded_vmx(run)? != vmx || !vmx.is_file() {
         return Err(Error::blocked(
             "Fusion clone did not produce the recorded run-owned VMX",
         ));

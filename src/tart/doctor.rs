@@ -30,7 +30,7 @@ pub fn template(platform: Platform, linux_x64: bool) -> Result<(&'static str, &'
 
 pub(super) fn binary(cfg: &Config) -> Result<PathBuf> {
     // launchctl needs an absolute path even when the caller uses PATH.
-    let requested = env_or("MACLAB_TART_BIN", "");
+    let requested = env_or("EXUVIA_TART_BIN", "");
     if !requested.is_empty() {
         return Ok(std::path::absolute(command_path(&requested)?)?);
     }
@@ -61,20 +61,10 @@ fn verified(manifest: &Value, platform: Platform, x64: bool, name: &str) -> bool
     }
     match platform {
         Platform::Macos => {
-            let pair = (
-                manifest["source"].as_str(),
-                manifest["peekaboo_version"].as_str(),
-            );
-            manifest["vision_proof"] == "passed"
+            manifest["source"] == pins::TAHOE_SOURCE
+                && manifest["peekaboo_version"] == pins::PEEKABOO_VERSION
                 && manifest["peekaboo_team_id"] == pins::PEEKABOO_TEAM_ID
-                && matches!(
-                    pair,
-                    (Some(pins::TAHOE_SOURCE), Some(pins::PEEKABOO_VERSION))
-                        | (
-                            Some(pins::PREVIOUS_TAHOE_SOURCE),
-                            Some(pins::PREVIOUS_PEEKABOO_VERSION)
-                        )
-                )
+                && manifest["vision_proof"] == "passed"
         }
         Platform::Linux => {
             manifest["source"] == pins::UBUNTU_SOURCE
@@ -110,7 +100,7 @@ pub(super) fn host(cfg: &Config, platform: Platform) -> Result<(PathBuf, String)
             .is_some_and(|(image, digest)| !image.is_empty() && crate::lowercase_sha256(digest))
     {
         return Err(Error::blocked(
-            "MACLAB_UBUNTU_SOURCE must be an immutable OCI digest",
+            "EXUVIA_UBUNTU_SOURCE must be an immutable OCI digest",
         ));
     }
     let codex = command_path("codex")?;
@@ -175,9 +165,8 @@ pub(super) fn verified_template(
     let path = cfg.state.join(filename);
     if let Some(run) = run {
         let state = run.state()?;
-        if state.template_name.as_deref() != Some(name)
-            || state.template_manifest.as_deref() != Some(checked_path(&path)?)
-        {
+        let context = state.context()?;
+        if context.template_name != name || context.template_manifest != checked_path(&path)? {
             return Err(Error::blocked(
                 "recorded Tart template does not match the run mode",
             ));
@@ -251,10 +240,12 @@ mod tests {
             "vision_proof":"passed"
         });
         assert!(verified(&manifest, Platform::Macos, false, name));
-        manifest["source"] = json!(pins::PREVIOUS_TAHOE_SOURCE);
+        manifest["source"] = json!("unrecognized image");
         assert!(!verified(&manifest, Platform::Macos, false, name));
-        manifest["peekaboo_version"] = json!(pins::PREVIOUS_PEEKABOO_VERSION);
-        assert!(verified(&manifest, Platform::Macos, false, name));
+        manifest["source"] = json!(pins::TAHOE_SOURCE);
+        manifest["peekaboo_version"] = json!("0.0.0");
+        assert!(!verified(&manifest, Platform::Macos, false, name));
+        manifest["peekaboo_version"] = json!(pins::PEEKABOO_VERSION);
         manifest["peekaboo_team_id"] = json!("another-signer");
         assert!(!verified(&manifest, Platform::Macos, false, name));
     }

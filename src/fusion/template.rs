@@ -13,13 +13,13 @@ pub(super) struct Template {
 
 pub fn template_vmx(cfg: &Config) -> Result<PathBuf> {
     cfg.validate_state_root()?;
-    let configured = env_or("MACLAB_WINDOWS_TEMPLATE_VMX", "");
+    let configured = env_or("EXUVIA_WINDOWS_TEMPLATE_VMX", "");
     let path = if configured.is_empty() {
         safe_relative(&cfg.state, pins::WINDOWS_TEMPLATE_RELATIVE_VMX)?
     } else {
         let invalid = || {
             Error::blocked(
-                "MACLAB_WINDOWS_TEMPLATE_VMX must name an absolute, non-symlink VMX path",
+                "EXUVIA_WINDOWS_TEMPLATE_VMX must name an absolute, non-symlink VMX path",
             )
         };
         let relative = configured.strip_prefix('/').ok_or_else(invalid)?;
@@ -37,7 +37,7 @@ pub fn template_vmx(cfg: &Config) -> Result<PathBuf> {
 
 pub fn snapshot_name() -> Result<String> {
     let name = env_or(
-        "MACLAB_WINDOWS_FUSION_SNAPSHOT",
+        "EXUVIA_WINDOWS_FUSION_SNAPSHOT",
         pins::WINDOWS_TEMPLATE_SNAPSHOT,
     );
     if name.trim().is_empty() || name.contains(['\n', '\r']) || name.chars().count() > 80 {
@@ -95,7 +95,7 @@ pub(super) fn verify(
     }
     let manifest = cfg.state.join("template-manifest-windows.json");
     let manifest = PathBuf::from(env_or(
-        "MACLAB_WINDOWS_TEMPLATE_MANIFEST",
+        "EXUVIA_WINDOWS_TEMPLATE_MANIFEST",
         checked_path(&manifest)?,
     ));
     if !manifest.symlink_metadata().is_ok_and(|m| m.is_file()) {

@@ -1,7 +1,7 @@
 //! Stage one immutable input. The adapters validate the guest-specific reply,
 //! and this module commits the same installation evidence on every platform.
 use super::{Format, posix};
-use crate::state::{PendingInstall, RunState};
+use crate::state::{Installation, RunState};
 use crate::{
     Error, Platform, Result, Run, Status, atomic_file, atomic_write, checked_path, now,
     safe_relative, sha256_file, windows, write_json,
@@ -49,7 +49,7 @@ pub struct StagedArtifact {
 
 /// Only an adapter that has verified the guest reply can identify the
 /// launch token. Keep the command's display output separate from it.
-pub struct InstallReceipt {
+pub struct InstallerReply {
     pub token: String,
     pub output: String,
     pub architecture: String,
@@ -57,28 +57,10 @@ pub struct InstallReceipt {
     pub x64_emulated: Option<bool>,
 }
 
-// A disconnected SSH client cannot cancel a guest installer. Check the
-// claimed state before staging and the current state after external work.
-fn check_install(state: &RunState, before_boot: bool) -> Result<()> {
-    if state
-        .install_pending
-        .as_ref()
-        .is_some_and(|attempt| !attempt.installer_exited)
-    {
-        return Err(Error::blocked(
-            "an earlier installer may still be running. Clean up and use a fresh guest",
-        ));
-    }
-    if before_boot || state.linux_x64 == Some(true) {
-        state.checked_target()?;
-    }
-    Ok(())
-}
-
 impl StagedArtifact {
     pub(super) fn new(run: &Run, state: &RunState, source: &Path, app_name: &str) -> Result<Self> {
-        let before_boot = state.status == Status::Created;
-        check_install(state, before_boot)?;
+        let before_boot = state.status() == Status::Created;
+        state.check_install(before_boot)?;
         let started_at = now();
         if !source.try_exists()? {
             return Err(Error::usage(format!(
@@ -95,7 +77,9 @@ impl StagedArtifact {
             ));
         }
         let source = source.canonicalize()?;
-        checked_path(&source)?;
+        if !super::valid_identity(checked_path(&source)?) {
+            return Err(Error::blocked("expected a single-line artifact path"));
+        }
         let staging = tempfile::Builder::new()
             .prefix("exuvia-artifact-")
             .tempdir()?;
@@ -139,19 +123,6 @@ impl StagedArtifact {
         Ok(())
     }
 
-    fn pending<'a>(&self, state: &'a mut RunState, exited: bool) -> Result<&'a mut PendingInstall> {
-        state
-            .install_pending
-            .as_mut()
-            .filter(|attempt| {
-                attempt.started_at == self.started_at && attempt.installer_exited == exited
-            })
-            .ok_or_else(|| Error::blocked("guest installation changed during execution"))
-    }
-
-    /// Once the installer can change the guest, a lost SSH reply cannot
-    /// prove the previously launched build is still installed. Keep its
-    /// checksum as history, but retire its launch and window before sending.
     pub fn invoke(
         &self,
         run: &Run,
@@ -159,23 +130,14 @@ impl StagedArtifact {
     ) -> Result<String> {
         run.modify(|state| {
             run.check_guest(state)?;
-            check_install(state, self.before_boot)?;
-            run.retire_launch(state, false);
-            state.install_pending = Some(PendingInstall {
-                started_at: self.started_at.clone(),
-                installer_exited: false,
-            });
-            Ok(())
+            state.begin_install(&self.started_at, self.before_boot)
         })?;
         let output = install()?;
         // Once the remote command has returned, an invalid receipt still
         // prevents a pass but a verified reinstall is safe. OpenSSH reserves
         // exit 255 for transport failures, including a lost reply.
         if matches!(output.status.code(), Some(0..=254)) {
-            run.modify(|state| {
-                self.pending(state, false)?.installer_exited = true;
-                Ok(())
-            })?;
+            run.modify(|state| state.installer_exited(&self.started_at))?;
         }
         // Only stdout can supply tokens. Keep both streams in the transcript.
         let path = safe_relative(run.results()?, "install/install.txt")?;
@@ -200,50 +162,50 @@ impl StagedArtifact {
         String::from_utf8(bytes).map_err(|_| Error::blocked("installer returned invalid UTF-8"))
     }
 
-    pub(super) fn install(mut self, run: &Run) -> Result<InstallReceipt> {
+    pub(super) fn install(mut self, run: &Run) -> Result<InstallerReply> {
         let state = run.state()?;
         run.check_guest(&state)?;
-        check_install(&state, self.before_boot)?;
-        let receipt = match self.format {
+        state.check_install(self.before_boot)?;
+        let require_readback = state.requires_transfer_proof();
+        let reply = match self.format {
             Format::Msi | Format::Exe => windows::install(run, &mut self),
             Format::Bundle | Format::Zip | Format::Dmg => posix::macos(run, &self),
-            Format::Deb | Format::AppImage => posix::linux(run, &mut self),
+            Format::Deb | Format::AppImage => posix::linux(run, &mut self, require_readback),
         }?;
         if self
             .host_architecture
             .as_deref()
-            .is_some_and(|arch| !self.format.agrees(arch, &receipt.architecture))
+            .is_some_and(|arch| !self.format.agrees(arch, &reply.architecture))
         {
             return Err(Error::blocked(
                 "guest architecture differs from the staged artifact",
             ));
         }
-        if self.guest_path.is_none() && run.requires_transfer_proof() {
+        if self.guest_path.is_none() && require_readback {
             return Err(Error::blocked("missing artifact guest SHA-256 readback"));
         }
         // The atomic state replacement is authoritative for reports.
         run.modify(|state| {
-            self.pending(state, true)?;
             let artifact = checked_path(&self.source)?;
-            self.save_checksum(run, artifact)?;
-            state.install_pending = None;
-            state.install_start_at = Some(self.started_at);
-            state.installed_at = Some(now());
-            state.installed_app = Some(receipt.token.clone());
-            state.artifact = Some(artifact.to_owned());
-            state.artifact_transferred_sha256 = self.guest_path.map(|_| self.digest.clone());
-            state.artifact_sha256 = Some(self.digest);
-            state.artifact_architecture = Some(receipt.architecture.clone());
-            state.artifact_type = receipt.artifact_type.clone();
-            state.x64_emulated_smoke = receipt.x64_emulated;
-            Ok(())
+            state.confirm_install(Installation {
+                started_at: self.started_at.clone(),
+                installed_at: now(),
+                token: reply.token.clone(),
+                artifact: artifact.to_owned(),
+                transferred_sha256: self.guest_path.as_ref().map(|_| self.digest.clone()),
+                sha256: self.digest.clone(),
+                architecture: reply.architecture.clone(),
+                artifact_type: reply.artifact_type.clone(),
+                x64_emulated: reply.x64_emulated,
+            })?;
+            self.save_checksum(run, artifact)
         })?;
         run.event(
             "Artifact installed",
             "Transferred and installed the supplied application artifact in the guest.",
             crate::Outcome::Pass,
         )?;
-        Ok(receipt)
+        Ok(reply)
     }
 
     fn save_checksum(&self, run: &Run, artifact: &str) -> Result<()> {

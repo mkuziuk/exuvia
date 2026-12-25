@@ -61,8 +61,8 @@ class WindowsUiContractTests(unittest.TestCase):
         ssh = self.root / "ssh"
         ssh.write_text(r"""#!/bin/sh
 set -eu
-printf '%s\n' "$@" > "$MOCK_MACLAB_ROOT/argv"
-cat "$MOCK_MACLAB_ROOT/reply"
+printf '%s\n' "$@" > "$MOCK_EXUVIA_ROOT/argv"
+cat "$MOCK_EXUVIA_ROOT/reply"
 exit "$MOCK_BRIDGE_STATUS"
 """)
         ssh.chmod(0o700)
@@ -70,26 +70,31 @@ exit "$MOCK_BRIDGE_STATUS"
             HOME=str(self.root),
             PATH=os.environ["PATH"],
             LANG="en_US.UTF-8",
-            MACLAB_HOME=str(self.harness),
-            MACLAB_TARGETS_FILE=str(self.harness / "config/targets.local.json"),
-            MACLAB_STATE_DIR=str(self.root / "state"),
-            MACLAB_RESULTS_DIR=str(self.root / "results"),
-            MACLAB_CONFIG_DIR=str(self.root / "config"),
-            MACLAB_SSH_BIN=str(ssh),
-            MACLAB_SCP_BIN=str(ROOT / "tests/mocks/scp-recording"),
-            MACLAB_VMCLI_BIN=str(ROOT / "tests/mocks/vmcli"),
-            MACLAB_VMRUN_BIN=str(ROOT / "tests/mocks/vmrun"),
-            MACLAB_SECURITY_BIN=str(ROOT / "tests/mocks/security"),
-            MOCK_MACLAB_ROOT=str(self.root),
+            EXUVIA_HOME=str(self.harness),
+            EXUVIA_TARGETS_FILE=str(self.harness / "config/targets.local.json"),
+            EXUVIA_STATE_DIR=str(self.root / "state"),
+            EXUVIA_RESULTS_DIR=str(self.root / "results"),
+            EXUVIA_CONFIG_DIR=str(self.root / "config"),
+            EXUVIA_SSH_BIN=str(ssh),
+            EXUVIA_SCP_BIN=str(ROOT / "tests/mocks/scp-recording"),
+            EXUVIA_VMCLI_BIN=str(ROOT / "tests/mocks/vmcli"),
+            EXUVIA_VMRUN_BIN=str(ROOT / "tests/mocks/vmrun"),
+            EXUVIA_SECURITY_BIN=str(ROOT / "tests/mocks/security"),
+            MOCK_EXUVIA_ROOT=str(self.root),
         )
         result = self.cli("new-run", "--repo", str(repo), "--platform", "windows")
         self.assertEqual(result.returncode, 0, result.stderr)
         record = json.loads(self.state.read_text())
         self.result = Path(record["result_dir"])
-        record.update(ip="192.0.2.20", status="running")
+        at = record["started_at"]
+        record.update(ip="192.0.2.20", status="running", start_requested_at=at, session={
+            "vm_start_at": at,
+            "guest": {"ready_at": at, "architecture": record["expected_architecture"],
+                      "guest_version": "Windows 11 Pro"},
+        })
         # This fixture starts after the mock helper upload. The real upload
         # and its guest-side hash failures are covered by test_windows_exuvia.
-        base = PureWindowsPath(r"C:\ProgramData\maclab")
+        base = PureWindowsPath(r"C:\ProgramData\exuvia")
         record["windows_runtime_helpers"] = []
         for name in ("bridge-client.ps1", "install-artifact.ps1", "interactive-runner.ps1"):
             fixed = name == "interactive-runner.ps1"
@@ -169,9 +174,9 @@ exit "$MOCK_BRIDGE_STATUS"
         return json.loads(base64.b64decode(args[args.index("-RequestBase64") + 1]))
 
     def test_powershell_argv_round_trips_without_interpolation(self) -> None:
-        sentinel = "'; Write-Output MACLAB_INJECTION_SENTINEL; #"
+        sentinel = "'; Write-Output EXUVIA_INJECTION_SENTINEL; #"
         argv = [
-            r"C:\ProgramData\maclab\winapp.exe",
+            r"C:\ProgramData\exuvia\winapp.exe",
             "ui",
             "inspect",
             "",
@@ -186,7 +191,7 @@ exit "$MOCK_BRIDGE_STATUS"
         payload = self.powershell_payload()
         self.assertEqual(self.encoded_argv_from_payload(payload), argv)
         self.assertNotIn(sentinel, payload)
-        self.assertNotIn("MACLAB_INJECTION_SENTINEL", payload)
+        self.assertNotIn("EXUVIA_INJECTION_SENTINEL", payload)
         self.assertIn("[Convert]::FromBase64String", payload)
         self.assertIn("[ScriptBlock]::Create($source)", payload)
         self.assertIn("& $exe @rest", payload)
@@ -200,13 +205,13 @@ exit "$MOCK_BRIDGE_STATUS"
 
     def test_verified_helper_uses_one_interpreter_and_literal_named_arguments(self) -> None:
         literal = "task 'name' $false – two words"
-        self.env["MACLAB_WINDOWS_BRIDGE_TASK_NAME"] = literal
+        self.env["EXUVIA_WINDOWS_BRIDGE_TASK_NAME"] = literal
         reply = self.bridge_reply({"invoked": True})
         result = self.cli("ui", "--", "invoke", reply=json.dumps(reply))
         self.assertEqual(result.returncode, 0, result.stderr)
         payload = self.powershell_payload()
         args = self.encoded_argv_from_payload(payload)
-        self.assertEqual(args[0], r"C:\ProgramData\maclab\runs\fixture-run\helpers\bridge-client.ps1")
+        self.assertEqual(args[0], r"C:\ProgramData\exuvia\runs\fixture-run\helpers\bridge-client.ps1")
         self.assertNotIn("powershell.exe", args)
         self.assertNotIn(literal, payload)
         self.assertEqual(args[args.index("-TaskName") + 1], literal)
@@ -220,7 +225,7 @@ exit "$MOCK_BRIDGE_STATUS"
             "windows": [
                 {
                     "hwnd": 42,
-                    "title": "Maclab Fixture",
+                    "title": "Exuvia Fixture",
                     "className": "WindowsForms10.Window",
                     "elementCount": 2,
                     "elements": [
@@ -262,7 +267,7 @@ exit "$MOCK_BRIDGE_STATUS"
         self.assertEqual(result["data"]["ui_elements"][0]["raw"],
                          {k: v for k, v in root.items() if k != "children"})
         self.assertEqual(result["data"]["ui_elements"][1]["raw"], root["children"][0])
-        self.assertEqual(result["data"]["window_title"], "Maclab Fixture")
+        self.assertEqual(result["data"]["window_title"], "Exuvia Fixture")
         self.assertRegex(result["data"]["snapshot_id"], r"^windows-fixture-run-")
         secure = result["data"]["ui_elements"][1]
         self.assertEqual(secure["id"], "fixture-password")
@@ -377,7 +382,7 @@ exit "$MOCK_BRIDGE_STATUS"
             self.assertEqual(len(result["data"]["ui_elements"]), 68)
             self.assertEqual(result["data"]["ui_elements"][-1]["selector"], "save")
 
-        path = r"C:\Windows\Temp\maclab-fixture-run-deep.png"
+        path = r"C:\Windows\Temp\exuvia-fixture-run-deep.png"
         reply = self.bridge_reply(self.observation(tree, path))
         observed = self.cli("observe", "--name", "deep", "--app", "Fixture",
                             reply=json.dumps(reply))
@@ -437,8 +442,8 @@ exit "$MOCK_BRIDGE_STATUS"
     def test_v05_command_schemas_remain_under_normalized_data(self) -> None:
         cases = {
             "list-windows": (
-                [{"hwnd": 42, "title": "Maclab Fixture", "processId": 7}],
-                {"windows": [{"hwnd": 42, "title": "Maclab Fixture", "processId": 7}]},
+                [{"hwnd": 42, "title": "Exuvia Fixture", "processId": 7}],
+                {"windows": [{"hwnd": 42, "title": "Exuvia Fixture", "processId": 7}]},
             ),
             "search": (
                 {"matchCount": 1, "hasMore": False, "matches": [{"selector": "fixture-status"}]},
@@ -450,9 +455,9 @@ exit "$MOCK_BRIDGE_STATUS"
             ),
             "screenshot": (
                 {"filePath": r"C:\Windows\Temp\proof.png", "width": 1440, "height": 900,
-                 "processId": 7, "windowTitle": "Maclab Fixture", "hwnd": 42},
+                 "processId": 7, "windowTitle": "Exuvia Fixture", "hwnd": 42},
                 {"filePath": r"C:\Windows\Temp\proof.png", "width": 1440, "height": 900,
-                 "processId": 7, "windowTitle": "Maclab Fixture", "hwnd": 42},
+                 "processId": 7, "windowTitle": "Exuvia Fixture", "hwnd": 42},
             ),
             "invoke": ({"invoked": True, "selector": "fixture-change-state"},
                        {"invoked": True, "selector": "fixture-change-state"}),
@@ -471,6 +476,20 @@ exit "$MOCK_BRIDGE_STATUS"
                 else:
                     self.assertEqual(result["data"], expected_data)
 
+    def install_fixture(self, token: str) -> None:
+        record = json.loads(self.state.read_text())
+        at = record["started_at"]
+        record["application"] = {
+            "status": "installed", "setup": {"status": "manual"},
+            "installation": {
+                "artifact": str(self.root / "fixture.msi"), "token": token,
+                "sha256": "a" * 64, "transferred_sha256": "a" * 64,
+                "architecture": "x64", "artifact_type": "msi", "x64_emulated": True,
+                "started_at": at, "installed_at": at,
+            },
+        }
+        self.state.write_text(json.dumps(record))
+
     def test_launch_allows_a_slow_window_query_within_its_budget(self) -> None:
         # One console task performs the launch and all read-only probes.
         # The guest leaves time for the response and allows a cold query.
@@ -481,8 +500,8 @@ exit "$MOCK_BRIDGE_STATUS"
         self.assertIn("-WaitForWindow -Probes $probes", launch)
         self.assertIn("$window.processId -ne $process.Id", launch)
         self.assertNotIn(".Kill(", launch)
-        token = r"C:\ProgramData\maclab\runs\fixture-run\apps\Fixture.exe"
-        self.state.write_text(json.dumps(dict(json.loads(self.state.read_text()), installed_app=token)))
+        token = r"C:\ProgramData\exuvia\runs\fixture-run\apps\Fixture.exe"
+        self.install_fixture(token)
         probes = [
             {"timeout_seconds": 30, "bridge_status": 0, "window_count": count}
             for count in (0, 1)
@@ -498,6 +517,10 @@ exit "$MOCK_BRIDGE_STATUS"
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(json.loads(completed.stdout)["data"]["hwnd"], "42")
+        application = json.loads(self.state.read_text())["application"]
+        self.assertEqual(application["status"], "launched")
+        self.assertEqual(application["launch"]["token"], token)
+        self.assertEqual(application["launch"]["app"], "5150")
         args = self.encoded_argv_from_payload(self.powershell_payload())
         self.assertEqual(args[args.index("-TimeoutMs") + 1], "60000")
         request = self.bridge_request()
@@ -510,7 +533,7 @@ exit "$MOCK_BRIDGE_STATUS"
     def test_failed_launch_records_only_numeric_probes_and_no_window(self) -> None:
         probe = {"timeout_seconds": 10, "bridge_status": 1, "window_count": 0}
         token = r"C:\Program Files\Fixture.exe"
-        self.state.write_text(json.dumps(dict(json.loads(self.state.read_text()), installed_app=token)))
+        self.install_fixture(token)
         output = {"processId": 5150, "probes": [dict(probe, title="omit me"),
                                                 dict(probe, window_count="omit me")]}
         result = self.cli(
@@ -521,6 +544,10 @@ exit "$MOCK_BRIDGE_STATUS"
         self.assertEqual(result.returncode, 2)
         self.assertNotIn("omit me", result.stdout + result.stderr)
         self.assertIsNone(json.loads(self.state.read_text()).get("windows_hwnd"))
+        application = json.loads(self.state.read_text())["application"]
+        self.assertEqual(application["status"], "launching")
+        self.assertEqual(application["token"], token)
+        self.assertNotIn("launch", application)
         log = (self.result / "windows-launch-probes.jsonl").read_text()
         self.assertEqual(json.loads(log), dict(probe, process_id=5150))
 
@@ -583,7 +610,7 @@ exit "$MOCK_BRIDGE_STATUS"
             self.assertEqual(self.cli("ui", "--", "invoke", reply=json.dumps(reply)).returncode, 2)
 
     def test_blocked_installs_retain_msi_log_until_secret_use(self) -> None:
-        self.env.update(MACLAB_SSH_BIN=str(ROOT / "tests/mocks/ssh-windows"),
+        self.env.update(EXUVIA_SSH_BIN=str(ROOT / "tests/mocks/ssh-windows"),
                         MOCK_WINDOWS_PE_ARCH="invalid")
         artifact = self.root / "fixture.msi"
         artifact.write_bytes(b"mock MSI")
@@ -591,10 +618,13 @@ exit "$MOCK_BRIDGE_STATUS"
         self.assertEqual(blocked.returncode, 2, blocked.stderr)
         log = self.result / "install/msiexec.log"
         self.assertTrue(log.is_file())
-        self.assertIn("C:/ProgramData/maclab/runs/fixture-run/install/msiexec.log",
+        self.assertIn("C:/ProgramData/exuvia/runs/fixture-run/install/msiexec.log",
                       (self.root / "scp-commands").read_text())
         record = json.loads(self.state.read_text())
-        record["secret_bearing"] = True
+        record["credentials"] = {
+            "status": "pending",
+            "uses": [{"alias": "fixture.password", "used_at": record["started_at"], "field": "a" * 64}],
+        }
         self.state.write_text(json.dumps(record))
         collected = self.cli("collect", "--app", "Fixture")
         self.assertEqual(collected.returncode, 0, collected.stderr)
@@ -651,7 +681,7 @@ foreach ($op in 0, 1, 255) {
     def test_readiness_owns_the_fixed_fixture_and_checks_it_before_input(self) -> None:
         runner = WINDOWS_INTERACTIVE_RUNNER.read_text(encoding="utf-8")
         proof = runner.split("        'readiness' {", 1)[1].split("        'see' {", 1)[0]
-        self.assertIn(r"Resolve-AllowedExecutable 'C:\ProgramData\maclab\runs\template\apps\notepad.exe'", proof)
+        self.assertIn(r"Resolve-AllowedExecutable 'C:\ProgramData\exuvia\runs\template\apps\notepad.exe'", proof)
         before_input, after_input = proof.split("@('click',", 1)
         self.assertIn("WaitForInputIdle($remaining)", before_input)
         self.assertIn("Get-ObservationWindow 'notepad' '' $deadline -WaitForWindow", before_input)
@@ -697,7 +727,7 @@ foreach ($op in 0, 1, 255) {
         # It never reads a secret frame. Keep the prohibition everywhere else.
         before, proof = runner.split("        'readiness' {", 1)
         proof, after = proof.split("        'see' {", 1)
-        self.assertIn("$marker = 'maclab windows per-run proof ' + $parts[0]", proof)
+        self.assertIn("$marker = 'exuvia windows per-run proof ' + $parts[0]", proof)
         self.assertIn("'send-keys', $marker, '--verbatim', '--via', 'send-input'", proof)
         self.assertEqual(proof.lower().count("send-keys"), 1)
         self.assertNotRegex(proof.lower(), r"\$secret|read-frame|valuepattern")
@@ -732,7 +762,7 @@ foreach ($op in 0, 1, 255) {
         self.assertIn("$uiArgv = @(Get-ValidatedArgv $request.argv)", source)
         self.assertIn("[IO.Path]::GetFullPath", source)
         self.assertIn("$env:ProgramData", source)
-        self.assertIn("'maclab\\runs'", source)
+        self.assertIn("'exuvia\\runs'", source)
         self.assertIn("StartsWith(", source)
         self.assertIn("OrdinalIgnoreCase", source)
         self.assertIn("Get-Item -LiteralPath $canonical", source)
@@ -740,7 +770,7 @@ foreach ($op in 0, 1, 255) {
         self.assertIn("ReparsePoint", source)
         self.assertRegex(
             source,
-            r"'exec'\s*\{[\s\S]*Resolve-AllowedExecutable[\s\S]*MaclabInteractiveNative\]::Start",
+            r"'exec'\s*\{[\s\S]*Resolve-AllowedExecutable[\s\S]*ExuviaInteractiveNative\]::Start",
         )
 
     def test_recorded_ui_binds_both_pipes_to_the_verified_console(self) -> None:
@@ -755,7 +785,7 @@ foreach ($op in 0, 1, 255) {
         self.assertIn(allowed, runner)
         self.assertIn(allowed, client.replace("$Command", "$command"))
         helper = runner.split("public static Process StartUiWorker", 1)[1].split("public static int Start", 1)[0]
-        self.assertIn(r'C:\ProgramData\maclab\interactive-runner.ps1', helper)
+        self.assertIn(r'C:\ProgramData\exuvia\interactive-runner.ps1', helper)
         self.assertIn("info.CreateNoWindow = true", helper)
         self.assertIn("CreateNoWindow = redirect", runner)
         self.assertIn("Process.Start(StartInfo(argv, false))", runner)
@@ -772,7 +802,7 @@ foreach ($op in 0, 1, 255) {
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name).resolve() / "Program Data"
-        run = root / "maclab/runs/fixture"
+        run = root / "exuvia/runs/fixture"
         staging = run / "staging"
         staging.mkdir(parents=True)
         external = run / "staging2"
@@ -802,10 +832,10 @@ foreach ($op in 0, 1, 255) {
         runner = WINDOWS_INTERACTIVE_RUNNER.read_text(encoding="utf-8")
         self.assertRegex(
             installer,
-            r"(?i)Join-Path\s+\$env:ProgramData\s+\"maclab\\runs\\\$RunId\\apps\"",
+            r"(?i)Join-Path\s+\$env:ProgramData\s+\"exuvia\\runs\\\$RunId\\apps\"",
         )
         self.assertIn("$env:ProgramData", runner)
-        self.assertIn("'maclab\\runs'", runner)
+        self.assertIn("'exuvia\\runs'", runner)
         self.assertIn("Get-MsiMetadata", installer)
         self.assertIn("ProductCode", installer)
         self.assertIn("ProductName", installer)
@@ -847,7 +877,7 @@ foreach ($op in 0, 1, 255) {
         self.assertIn("New-MsiInstallLogPath", installer)
         self.assertRegex(
             installer,
-            r"(?i)Join-Path\s+\$env:ProgramData\s+\"maclab\\runs\\\$Id\\install\"",
+            r"(?i)Join-Path\s+\$env:ProgramData\s+\"exuvia\\runs\\\$Id\\install\"",
         )
         self.assertIn('[Console]::Out.WriteLine("MSI_LOG=$installLog")', installer)
         self.assertIn("msiexec /i <artifact> /qn /norestart /l*v <run-owned log path>", runner_doc)
@@ -982,11 +1012,11 @@ foreach ($op in 0, 1, 255) {
                 self.assertIn(required, source)
         self.assertIn(".uiProof.markerObserved == true", bootstrap)
         self.assertIn(
-            '"$MACLAB_HOME/libexec/template/windows/verify-template.ps1"',
+            '"$EXUVIA_HOME/libexec/template/windows/verify-template.ps1"',
             bootstrap,
         )
         self.assertIn(
-            "-File C:/Windows/Temp/maclab-verify-template.ps1",
+            "-File C:/Windows/Temp/exuvia-verify-template.ps1",
             bootstrap,
         )
         self.assertNotIn(
@@ -1103,7 +1133,7 @@ foreach ($op in 0, 1, 255) {
         script = """
             set -euo pipefail
             template_root=$1 logs_dir=$1 template_vmx=fixture vmcli_bin=/usr/bin/true
-            MACLAB_WINDOWS_ISO_BUILD=26100.1742 MACLAB_WINDOWS_DISPLAY=1440x900
+            EXUVIA_WINDOWS_ISO_BUILD=26100.1742 EXUVIA_WINDOWS_DISPLAY=1440x900
             build_id=current previous_ubr=2000
             windows_fusion_vmx_processes() { if (( poll < 3 )); then print running; fi }
             windows_fusion_vmx_identity() { print mock-mac; }
@@ -1114,7 +1144,7 @@ foreach ($op in 0, 1, 255) {
               [[ $1 == 192.0.2.1 ]] || return 1
               case "$2" in
                 Get-Content*) print -r -- "$report" ;;
-                Set-Content*maclab-serviced-current*) [[ "$ack" == yes ]] ;;
+                Set-Content*exuvia-serviced-current*) [[ "$ack" == yes ]] ;;
                 *) return 1 ;;
               esac
             }
@@ -1215,7 +1245,7 @@ foreach ($op in 0, 1, 255) {
         script = cleanup + """
             set -euo pipefail
             state_dir=$1 staging_parent=$1/templates/windows/.staging-fixture
-            MACLAB_WINDOWS_TEMPLATE_NAME=fixture
+            EXUVIA_WINDOWS_TEMPLATE_NAME=fixture
             reservation_claimed=true reservation_must_persist=false
             expected=$staging_parent/fixture.vmwarevm/fixture.vmx
             mkdir -p "${expected:h}"
@@ -1251,11 +1281,11 @@ foreach ($op in 0, 1, 255) {
         fusion = (ROOT / "libexec" / "windows-fusion.zsh").read_text(encoding="utf-8")
         pins = (ROOT / "config" / "pins.zsh").read_text(encoding="utf-8")
         self.assertNotIn("keychain_secret_stream", fusion)
-        self.assertNotIn("MACLAB_WINDOWS_FUSION_PASSWORD_ALIAS", pins)
+        self.assertNotIn("EXUVIA_WINDOWS_FUSION_PASSWORD_ALIAS", pins)
         # Fusion is gated on a floor plus a live capability probe, never on one
         # exact build that an auto-update would invalidate.
-        self.assertIn("MACLAB_FUSION_MIN_BUNDLE_VERSION", pins)
-        self.assertNotIn("MACLAB_FUSION_BUILD", pins)
+        self.assertIn("EXUVIA_FUSION_MIN_BUNDLE_VERSION", pins)
+        self.assertNotIn("EXUVIA_FUSION_BUILD", pins)
         self.assertIn("windows_fusion_capabilities", fusion)
         self.assertIn("windows_fusion_version_at_least", fusion)
 
@@ -1301,7 +1331,7 @@ foreach ($op in 0, 1, 255) {
         )
 
     def test_fixture_is_single_file_self_contained_arm64(self) -> None:
-        project = (WINDOWS_FIXTURE / "MaclabFixture.csproj").read_text(
+        project = (WINDOWS_FIXTURE / "ExuviaFixture.csproj").read_text(
             encoding="utf-8"
         )
         for setting in (
@@ -1309,6 +1339,11 @@ foreach ($op in 0, 1, 255) {
             "<PlatformTarget>ARM64</PlatformTarget>",
             "<SelfContained>true</SelfContained>",
             "<PublishSingleFile>true</PublishSingleFile>",
+            "<AssemblyName>ExuviaFixture</AssemblyName>",
+            "<IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>",
+            "<GenerateRepositoryUrlAttribute>false</GenerateRepositoryUrlAttribute>",
+            "<EnableDefaultCompileItems>false</EnableDefaultCompileItems>",
+            '<Compile Include="Program.cs" />',
         ):
             with self.subTest(setting=setting):
                 self.assertIn(setting, project)
@@ -1329,18 +1364,22 @@ foreach ($op in 0, 1, 255) {
         self.assertEqual(binaries, [])
 
     def test_fixture_protocol_uses_exact_selectors_and_states(self) -> None:
-        protocol = (WINDOWS_FIXTURE / "protocol.md").read_text(encoding="utf-8")
+        source = (WINDOWS_FIXTURE / "Program.cs").read_text(encoding="utf-8")
         for expected in (
-            "`Maclab Fixture`",
-            "`fixture-status`",
-            "`fixture-input`",
-            "`fixture-change-state`",
-            "`maclab fixture ready`",
-            "`accepted`",
-            "`maclab fixture changed: accepted`",
+            "Exuvia Fixture", "fixture-status", "fixture-input", "fixture-change-state",
+            "exuvia fixture ready", "exuvia fixture changed: ",
         ):
-            with self.subTest(expected=expected):
-                self.assertIn(expected, protocol)
+            self.assertIn(f'"{expected}"', source)
+        protocols = ROOT / "tests/exuvia"
+        for path in (WINDOWS_FIXTURE / "protocol.md", protocols / "windows.md", protocols / "windows-x64.md"):
+            protocol = path.read_text(encoding="utf-8")
+            self.assertIn("ExuviaFixture.exe", protocol)
+            for expected in (
+                "Exuvia Fixture", "fixture-status", "fixture-input",
+                "fixture-change-state", "exuvia fixture ready", "accepted", "exuvia fixture changed: accepted",
+            ):
+                with self.subTest(path=path.name, expected=expected):
+                    self.assertIn(f"`{expected}`", protocol)
 
 
 if __name__ == "__main__":

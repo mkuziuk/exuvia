@@ -15,7 +15,7 @@ from gi.repository import GdkPixbuf
 app, window_id = sys.argv[1:]
 if app.lower() not in {"gnome-text-editor", "l3afpad"}:
     sys.exit(1)
-ui = runpy.run_path("/usr/local/bin/maclab-linux-ui")
+ui = runpy.run_path("/usr/local/bin/exuvia-linux-ui")
 args = argparse.Namespace(app=app, window_title=None, window_id=window_id)
 for _ in range(10):
     atspi, _, _, window = ui["selected_tree"](args)
@@ -24,8 +24,8 @@ for _ in range(10):
             continue
         text = ref.node.get_text_iface()
         # Accessible.get_text() is a different (deprecated) method under GI.
-        if text and atspi.Text.get_text(text, 0, -1) == "maclab linux ui proof":
-            image = GdkPixbuf.Pixbuf.new_from_file("/tmp/maclab-linux-proof.png")
+        if text and atspi.Text.get_text(text, 0, -1) == "exuvia linux ui proof":
+            image = GdkPixbuf.Pixbuf.new_from_file("/tmp/exuvia-linux-proof.png")
             pixels = image.get_pixels()
             if len(set(pixels[::image.get_n_channels()])) < 2:
                 sys.exit(1)

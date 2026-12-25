@@ -7,11 +7,10 @@ use crate::{Error, Result};
 // Keep the CLI, state file and adapter spellings in one place. In particular
 // "macos", "cleanup_failed" and "PASS_WITH_RETRY" are wire values.
 macro_rules! string_enum {
-    ($(#[$meta:meta])* $name:ident, $($(#[$attr:meta])* $variant:ident => $wire:literal),+ $(,)?) => {
-        $(#[$meta])*
+    ($name:ident, $($variant:ident => $wire:literal),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
         pub enum $name {
-            $($(#[$attr])* #[serde(rename = $wire)] $variant),+
+            $(#[serde(rename = $wire)] $variant),+
         }
 
         impl<'de> Deserialize<'de> for $name {
@@ -47,28 +46,20 @@ macro_rules! string_enum {
 string_enum!(Platform, Macos => "macos", Linux => "linux", Windows => "windows");
 string_enum!(Backend, Tart => "tart", Fusion => "fusion", Kvm => "kvm");
 string_enum!(RemoteShell, Posix => "posix", WindowsPowerShell => "powershell.exe", PowerShell => "pwsh.exe");
-string_enum!(#[derive(Default)] Status,
-    #[default] Created => "created", Starting => "starting", Running => "running", Stopping => "stopping",
+string_enum!(Status,
+    Created => "created", Starting => "starting", Running => "running", Stopping => "stopping",
     Blocked => "blocked", CleanupFailed => "cleanup_failed", Deleted => "deleted", Kept => "kept",
 );
 string_enum!(Outcome,
     Pass => "PASS", PassWithRetry => "PASS_WITH_RETRY", Fail => "FAIL",
     Blocked => "BLOCKED", Skipped => "SKIPPED",
 );
-string_enum!(CredentialCleanup, Safe => "safe", Unsafe => "unsafe", Unconfirmed => "unconfirmed");
 
 impl Platform {
     pub fn default_shell(self) -> RemoteShell {
         match self {
             Self::Windows => RemoteShell::WindowsPowerShell,
             Self::Macos | Self::Linux => RemoteShell::Posix,
-        }
-    }
-
-    pub fn local_backend(self) -> Backend {
-        match self {
-            Self::Windows => Backend::Fusion,
-            Self::Macos | Self::Linux => Backend::Tart,
         }
     }
 }
@@ -82,8 +73,7 @@ pub struct Target {
 }
 
 impl Target {
-    /// A missing execution host is local for older records. A remote host
-    /// always requires the explicit KVM protocol, including during teardown.
+    /// Remote hosts require the KVM protocol, including during teardown.
     pub fn validated(platform: Platform, backend: Backend, host: String) -> Result<Self> {
         let architecture = match (platform, backend, host.as_str()) {
             (Platform::Macos, Backend::Tart, "local")
@@ -123,15 +113,11 @@ pub struct Identity {
 }
 
 pub fn identity(platform: Platform, id: &str) -> Identity {
-    if platform == Platform::Windows {
-        Identity {
-            vm: format!("maclab-run-windows-{id}"),
-            label: String::new(),
-        }
-    } else {
-        Identity {
-            vm: format!("maclab2-run-{platform}-{id}"),
-            label: format!("com.maclab.run.{platform}.{id}"),
-        }
+    Identity {
+        vm: format!("exuvia-run-{platform}-{id}"),
+        label: match platform {
+            Platform::Windows => String::new(),
+            Platform::Macos | Platform::Linux => format!("com.exuvia.run.{platform}.{id}"),
+        },
     }
 }

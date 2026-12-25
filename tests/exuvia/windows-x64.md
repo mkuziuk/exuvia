@@ -4,16 +4,16 @@ Run the owned x64 portable fixture under Windows emulation in a local Fusion gue
 
 ## Artifact
 
-Use the existing `dist/windows-x64/MaclabFixture.exe` built from `tests/fixtures/windows`. Before boot, verify its SHA-256 is `44c2b2669b0ff468e6007504af7c0d6d9b051ee68bcaad8b59a14dbd42ac30fd` and its PE machine is x64. If it is absent or mismatched, report `BLOCKED`. Do not rebuild it or run an installer.
+Use the existing `dist/windows-x64/ExuviaFixture.exe` built from `tests/fixtures/windows`. Before boot, verify its SHA-256 is `696fd1354c441a17e5f60e6ca1b8483373007a3ede4e82c1796bcf7fedf2b154` and its PE machine is x64. If it is absent or mismatched, report `BLOCKED`. Do not rebuild it or run an installer.
 
 The fixture uses no network, credentials or external services. Interact only with its window on the unlocked local console.
 
 ## Steps
 
-1. Keep VMware Fusion open and use the default local targets. Create one run with `new-run --platform windows`. Before boot, confirm the record names host `local`, hypervisor `fusion` and expected architecture `arm64`. Use `start --run-id <id> --artifact dist/windows-x64/MaclabFixture.exe --app-name MaclabFixture`. Confirm guest architecture `arm64`, artifact architecture `x64` and `x64_emulated_smoke: true`.
-2. Run `observe --run-id <id> --name ready --window-title 'Maclab Fixture'`. Require one exact window and a visible `fixture-status` value of `maclab fixture ready`. Stop on ambiguity.
+1. Keep VMware Fusion open and use the default local targets. Create one run with `new-run --platform windows`. Before boot, confirm the record names host `local`, hypervisor `fusion` and expected architecture `arm64`. Use `start --run-id <id> --artifact dist/windows-x64/ExuviaFixture.exe --app-name ExuviaFixture`. Confirm guest architecture `arm64`, artifact architecture `x64` and `application.installation.x64_emulated = true`.
+2. Run `observe --run-id <id> --name ready --window-title 'Exuvia Fixture'`. Require one window titled `Exuvia Fixture` and a visible `fixture-status` value of `exuvia fixture ready`. Stop on ambiguity.
 3. From the fresh UI Automation tree, target `fixture-input` with `ui --run-id <id> -- set-value fixture-input accepted -w <hwnd> --json`. Observe again with the name `input` and verify the field reads exactly `accepted`.
-4. Using the fresh selector and the same HWND, run `ui --run-id <id> -- invoke fixture-change-state -w <hwnd> --json`. Require a successful invocation. Observe with the name `changed` and verify `fixture-status` reads exactly `maclab fixture changed: accepted`.
+4. Target `fixture-change-state` using the fresh selector and the same HWND. Run `ui --run-id <id> -- invoke fixture-change-state -w <hwnd> --json`. Require a successful invocation. Observe with the name `changed` and verify `fixture-status` reads exactly `exuvia fixture changed: accepted`.
 
 For each observation, inspect the pulled PNG and accessibility JSON and record the result with `timeline add --name`. Record any evaluation watermark as a property of the guest.
 

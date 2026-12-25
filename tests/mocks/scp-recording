@@ -1,7 +1,7 @@
 #!/bin/zsh
 set -euo pipefail
 
-root=${MOCK_MACLAB_ROOT:?}
+root=${MOCK_EXUVIA_ROOT:?}
 if [[ ${MOCK_WINDOWS_HELPER_STALL:-0} == 1 && "$*" == *'/install-artifact.ps1'* ]]; then
   print -r -- $$ > "$root/helper-upload.pid"
   exec /bin/sleep 5
@@ -10,9 +10,9 @@ fi
 # Helpers the image carries were copied off the tools ISO, so they arrive with
 # the read-only attribute set and cannot be opened for writing until it is
 # cleared — regardless of ACLs or elevation. ssh-windows records the clearing.
-if [[ ${MOCK_WINDOWS_RUNNER_READONLY:-0} == 1 && "$*" == *'maclab/interactive-runner.ps1'* ]] \
+if [[ ${MOCK_WINDOWS_RUNNER_READONLY:-0} == 1 && "$*" == *'exuvia/interactive-runner.ps1'* ]] \
   && ! /usr/bin/grep -Fq 'interactive-runner.ps1' "$root/guest-readonly-cleared" 2>/dev/null; then
-  print -u2 -r -- 'scp: dest open "C:/ProgramData/maclab/interactive-runner.ps1": Permission denied'
+  print -u2 -r -- 'scp: dest open "C:/ProgramData/exuvia/interactive-runner.ps1": Permission denied'
   exit 1
 fi
 
@@ -31,7 +31,7 @@ upload_helper() {
 
 # A multi-source command names only the destination directory. Record the
 # individual files separately so the guest hash check can detect partial SCPs.
-if [[ "$destination" == *:C:/ProgramData/maclab/* ]]; then
+if [[ "$destination" == *:C:/ProgramData/exuvia/* ]]; then
   guest="C:/${destination##*:C:/}"
   if [[ "$guest" == */runs/*/helpers ]]; then
     [[ "${@[-4]}" == -- && "${@[-3]}" == */bridge-client.ps1 && "${@[-2]}" == */install-artifact.ps1 ]]
@@ -51,15 +51,15 @@ if [[ "$destination" == *:C:/ProgramData/maclab/* ]]; then
 fi
 
 # Pulls need to leave a file for callers that validate collected evidence.
-if [[ "$destination" == *:/tmp/maclab-artifacts/*artifact.* ]]; then
+if [[ "$destination" == *:/tmp/exuvia-artifacts/*artifact.* ]]; then
   /bin/cp "${@[-2]}" "$root/linux-upload"
 fi
 if [[ "$destination" != *:* && "$destination" != /dev/null ]]; then
   mkdir -p "${destination:h}"
-  if [[ "$*" == *':/tmp/maclab-diagnostic-reports.tar.gz '* ]]; then
+  if [[ "$*" == *':/tmp/exuvia-diagnostic-reports.tar.gz '* ]]; then
     [[ ${MOCK_FAIL_ARCHIVE_PULL:-0} != 1 ]] || exit 1
     print -r -- 'mock diagnostic archive' > "$destination"
-  elif [[ "$*" == *':/usr/local/libexec/maclab/fixture-amd64.deb '* ]]; then
+  elif [[ "$*" == *':/usr/local/libexec/exuvia/fixture-amd64.deb '* ]]; then
     print -r -- "${MOCK_X64_FIXTURE_CONTENT:-mock amd64 fixture}" > "$destination"
   elif [[ "$destination" == */template-linux(-x64|)/fixture.png ]]; then
     # 64x48 grayscale ramp for the simulated editor window.

@@ -14,10 +14,8 @@ use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 use crate::{
-    Backend, Config, Error, NewRun, Outcome, Platform, Result, Status, Target, check_interrupted,
-    checked_path, fusion, identity, now, pins, safe_relative,
-    state::{self, RunState},
-    tart, timeline,
+    Backend, Config, Error, NewRun, Outcome, Platform, Result, Target, check_interrupted,
+    checked_path, fusion, now, pins, safe_relative, state::RunState, tart, timeline,
 };
 pub use repo::{report_origin, secret_scope};
 
@@ -156,10 +154,9 @@ fn initial_record(
 ) -> Result<RunState> {
     let platform = target.platform;
     let id = &options.id;
-    let guest = identity(platform, id);
     let driver = match platform {
         Platform::Macos => "peekaboo",
-        Platform::Linux => "maclab-linux-ui",
+        Platform::Linux => "exuvia-linux-ui",
         Platform::Windows => "winapp",
     };
     let (name, manifest) = match target.backend {
@@ -173,47 +170,34 @@ fn initial_record(
         ),
         Backend::Kvm => {
             let name = format!("{platform}-x64-v1");
-            let path = PathBuf::from("/var/lib/maclab/templates")
+            let path = PathBuf::from("/var/lib/exuvia/templates")
                 .join(&name)
                 .join("manifest.json");
             (name, path)
         }
     };
-    let mut record = RunState {
-        state_schema: state::SCHEMA,
-        identity_schema: Some(2),
-        run_id: id.clone(),
-        status: Status::Created,
-        result_dir: result.to_owned(),
-        started_at: Some(now()),
-        platform: Some(platform),
-        hypervisor: Some(target.backend),
-        execution_host: Some(target.host.clone()),
-        expected_architecture: Some(target.architecture.into()),
-        linux_x64: (platform == Platform::Linux).then_some(options.linux_x64),
-        known_hosts: Some(checked_path(&result.join("known_hosts"))?.to_owned()),
-        ssh_user: Some(cfg.ssh_user.clone()),
-        remote_shell: Some(platform.default_shell()),
-        vm_name: guest.vm,
-        launch_label: Some(guest.label),
-        template_name: Some(name),
-        template_manifest: Some(checked_path(&manifest)?.to_owned()),
-        video: options
-            .record_video
-            .then_some(crate::video::Video::Requested {}),
-        repo: Some(checked_path(&options.repo)?.into()),
-        repo_slug: Some(repo.slug.clone()),
-        origin: Some(repo.origin.clone()),
-        revision: Some(repo.revision.clone()),
-        dirty: Some(repo.dirty),
-        runner_lease_seconds: Some(options.lease_seconds),
-        ssh_authentication: Some("public-key-only".into()),
-        ui_driver: Some(driver.into()),
-        secret_scope: Some(repo.scope.clone()),
-        secret_bearing: Some(false),
-        secret_uses: Some(Vec::new()),
-        ..RunState::default()
+    let context = crate::state::RunContext {
+        started_at: now(),
+        expected_architecture: target.architecture.into(),
+        known_hosts: checked_path(&result.join("known_hosts"))?.to_owned(),
+        ssh_user: cfg.ssh_user.clone(),
+        remote_shell: platform.default_shell(),
+        template_name: name,
+        template_manifest: checked_path(&manifest)?.to_owned(),
+        repo: checked_path(&options.repo)?.into(),
+        repo_slug: repo.slug.clone(),
+        origin: repo.origin.clone(),
+        revision: repo.revision.clone(),
+        dirty: repo.dirty,
+        runner_lease_seconds: options.lease_seconds,
+        ssh_authentication: "public-key-only".into(),
+        ui_driver: driver.into(),
+        secret_scope: repo.scope.clone(),
     };
+    let mut record = RunState::created(id, target, options.linux_x64, result.to_owned(), context);
+    record.video = options
+        .record_video
+        .then_some(crate::video::Video::Requested {});
     match target.backend {
         Backend::Tart => {}
         Backend::Fusion => {
@@ -227,7 +211,7 @@ fn initial_record(
         Backend::Kvm => {
             record.runner_protocol = Some(crate::kvm::PROTOCOL);
             record.runner_owner = Some(Uuid::new_v4().to_string());
-            record.vm_dir = Some(format!("/var/lib/maclab/vms/{id}"));
+            record.vm_dir = Some(format!("/var/lib/exuvia/vms/{id}"));
         }
     }
     Ok(record)

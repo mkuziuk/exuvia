@@ -1,7 +1,7 @@
 use super::{GUEST_ROOT, INSTALLER, absolute_path, helper, helpers::powershell};
 use crate::{
     Backend, Error, Result, Run, safe_name, transport,
-    workflow::{Format, InstallReceipt, StagedArtifact, installed_field},
+    workflow::{Format, InstallerReply, StagedArtifact, installed_field},
 };
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -180,7 +180,7 @@ pub fn inspect(
     }
 }
 
-pub fn install(run: &Run, staged: &mut StagedArtifact) -> Result<InstallReceipt> {
+pub fn install(run: &Run, staged: &mut StagedArtifact) -> Result<InstallerReply> {
     let extension = staged.format.extension();
     let sensitive = run.secret_bearing()?;
     let installer = helper(run, INSTALLER)?;
@@ -242,7 +242,7 @@ pub fn install(run: &Run, staged: &mut StagedArtifact) -> Result<InstallReceipt>
         }
     }
     staged.verify(installed_field(&text, "ARTIFACT_SHA256=")?, &remote)?;
-    Ok(InstallReceipt {
+    Ok(InstallerReply {
         token: path.to_owned(),
         architecture: arch.to_owned(),
         artifact_type: Some(kind.to_owned()),

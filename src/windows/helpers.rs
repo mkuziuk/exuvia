@@ -246,7 +246,7 @@ mod tests {
         let resolve_bridge = |entries| resolve_for("run-a", entries);
         assert_eq!(
             resolve_bridge(json!(records)).unwrap(),
-            r"C:\ProgramData\maclab\runs\run-a\helpers\bridge-client.ps1"
+            r"C:\ProgramData\exuvia\runs\run-a\helpers\bridge-client.ps1"
         );
         assert!(resolve_for("run-b", json!(records)).is_err());
         assert!(resolve("run-a", None, BRIDGE).is_err());

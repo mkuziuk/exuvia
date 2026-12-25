@@ -27,11 +27,11 @@ sys.dont_write_bytecode = True
 
 
 ROOT = Path(__file__).resolve().parents[1]
-HELPER = ROOT / "libexec" / "guest" / "linux" / "maclab-linux-ui.py"
+HELPER = ROOT / "libexec" / "guest" / "linux" / "exuvia-linux-ui.py"
 
 
 def load_helper_module():
-    spec = importlib.util.spec_from_file_location("maclab_linux_ui_under_test", HELPER)
+    spec = importlib.util.spec_from_file_location("exuvia_linux_ui_under_test", HELPER)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"could not load {HELPER}")
     module = importlib.util.module_from_spec(spec)
@@ -338,13 +338,13 @@ class LinuxUiContractTests(unittest.TestCase):
 
         def cgroup(path):
             if str(path) == "/proc/456/cgroup":
-                return "0::/user.slice/maclab-app-demo.service\n"
-            return "0::/user.slice/maclab-app-demo.service-other\n"
+                return "0::/user.slice/exuvia-app-demo.service\n"
+            return "0::/user.slice/exuvia-app-demo.service-other\n"
 
         with (
             mock.patch.object(UI, "resolve_launch_token", return_value=(["/bin/wrapper"], "Editor")),
             mock.patch.object(UI, "load_atspi", return_value=FakeAtspi),
-            mock.patch.object(UI, "safe_unit_name", return_value="maclab-app-demo"),
+            mock.patch.object(UI, "safe_unit_name", return_value="exuvia-app-demo"),
             mock.patch.object(UI, "desktop_root", side_effect=desktop),
             mock.patch.object(UI, "require_success", return_value=""),
             mock.patch.object(UI.time, "sleep"),
@@ -621,7 +621,7 @@ keyboard() {
 }
 exec 3>&1
 """
-        script = commands + helper.replace("/usr/local/bin/maclab-linux-ui", "focus").replace("/usr/bin/xdotool", "keyboard")
+        script = commands + helper.replace("/usr/local/bin/exuvia-linux-ui", "focus").replace("/usr/bin/xdotool", "keyboard")
         self.assertNotIn('/usr/bin/printf', script)
         marker = "  -λ $0 #\\  ".encode()
         for data, code in [(marker + b"\n", 0), (b"\n", 13), (b"a\nb\n", 13), (b"\xff\n", 13)]:

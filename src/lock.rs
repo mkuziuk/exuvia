@@ -1,53 +1,43 @@
 //! Persistent platform reservations are also understood by the shell template
 //! builders. Publish the entire directory (including its owner) in one move.
 //! A process dying halfway through setup cannot leave an ownerless live lock.
-use std::{fs, io, path::Path};
+use std::fs;
 
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 
-use crate::{Config, Error, Platform, Result, Run, safe_relative};
-
-fn owner(path: &Path) -> Result<Option<String>> {
-    match path.symlink_metadata() {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Ok(m) if m.is_file() => {
-            let text = fs::read_to_string(path)?;
-            let id = text.trim_end_matches('\n');
-            if id.is_empty() || id.contains(['\n', '\r']) {
-                return Err(Error::blocked("invalid VM lock owner"));
-            }
-            Ok(Some(id.into()))
-        }
-        _ => Err(Error::blocked("cannot verify VM lock owner")),
-    }
-}
+use crate::{Config, Error, Platform, Result, Run, safe_name, safe_relative};
 
 fn slot(cfg: &Config, platform: Platform) -> Result<std::path::PathBuf> {
     safe_relative(&cfg.state, &format!("active/{platform}"))
 }
 
-fn current(cfg: &Config, platform: Platform) -> Result<Option<String>> {
+fn valid_owner(owner: &str, platform: Platform) -> bool {
+    match owner.split_once(':') {
+        Some(("run", id)) => safe_name(id, 128),
+        Some(("template", name)) => name == platform.as_str(),
+        _ => false,
+    }
+}
+
+pub fn busy(cfg: &Config, platform: Platform) -> Result<Option<String>> {
+    // An unscoped reservation is an obstruction, never an ownership token.
+    if platform == Platform::Macos && safe_relative(&cfg.state, "active/owner")?.try_exists()? {
+        return Err(Error::blocked("cannot verify unscoped macOS reservation"));
+    }
     let dir = slot(cfg, platform)?;
     if !dir.try_exists()? {
         return Ok(None);
     }
-    Ok(Some(
-        owner(&dir.join("owner"))?.unwrap_or_else(|| "owner unknown".into()),
-    ))
-}
-
-fn legacy(cfg: &Config, platform: Platform) -> Result<Option<String>> {
-    if platform != Platform::Macos {
-        return Ok(None);
+    let file = safe_relative(&dir, "owner")?;
+    if !file.is_file() {
+        return Err(Error::blocked("cannot verify VM lock owner"));
     }
-    owner(&safe_relative(&cfg.state, "active/owner")?)
-}
-
-pub fn busy(cfg: &Config, platform: Platform) -> Result<Option<String>> {
-    match legacy(cfg, platform)? {
-        Some(id) => Ok(Some(format!("legacy owner {id}"))),
-        None => current(cfg, platform),
+    let text = fs::read_to_string(file).map_err(|_| Error::blocked("cannot read VM lock owner"))?;
+    let owner = text.strip_suffix('\n').unwrap_or(&text);
+    if !valid_owner(owner, platform) {
+        return Err(Error::blocked("invalid VM lock owner"));
     }
+    Ok(Some(owner.into()))
 }
 
 pub fn acquire(run: &Run) -> Result<()> {
@@ -71,41 +61,24 @@ pub fn acquire(run: &Run) -> Result<()> {
 }
 
 pub fn owns(run: &Run) -> Result<bool> {
-    let legacy = legacy(&run.config, run.platform)?;
-    let current = current(&run.config, run.platform)?;
-    if legacy.as_ref().is_some_and(|id| id != &run.id)
-        || current
-            .as_ref()
-            .is_some_and(|id| id != &run.id && id != &format!("run:{}", run.id))
-    {
-        return Err(Error::blocked(format!(
-            "another owner holds the {} VM lock",
+    match busy(&run.config, run.platform)? {
+        None => Ok(false),
+        Some(owner) if owner.strip_prefix("run:") == Some(run.id.as_str()) => Ok(true),
+        Some(owner) => Err(Error::blocked(format!(
+            "{owner} already owns the {} VM lock",
             run.platform
-        )));
+        ))),
     }
-    Ok(current.is_some() || legacy.is_some())
 }
 
 /// A report for a deleted guest can coexist with a later run on this
 /// platform. Only an outstanding claim for this ID needs reconciliation.
 pub fn reserved(cfg: &Config, platform: Platform, id: &str) -> Result<bool> {
-    let active = current(cfg, platform)?;
-    if active.as_deref() == Some("owner unknown") {
-        return Err(Error::blocked("cannot verify VM lock owner"));
-    }
-    Ok(active.is_some_and(|o| o == id || o == format!("run:{id}"))
-        || legacy(cfg, platform)?.as_deref() == Some(id))
+    Ok(busy(cfg, platform)?.is_some_and(|owner| owner.strip_prefix("run:") == Some(id)))
 }
 
 pub fn require_owner(run: &Run) -> Result<()> {
-    // Historical untyped owners authorize cleanup only.
-    let owned = if crate::signals::cleaning() {
-        owns(run)?
-    } else {
-        legacy(&run.config, run.platform)?.is_none()
-            && current(&run.config, run.platform)? == Some(format!("run:{}", run.id))
-    };
-    if !owned {
+    if !owns(run)? {
         return Err(Error::blocked("run no longer owns its platform lock"));
     }
     Ok(())
@@ -117,23 +90,39 @@ pub fn release(run: &Run) -> Result<()> {
     }
     let slot = slot(&run.config, run.platform)?;
     let parent = slot.parent().unwrap();
-    if slot.try_exists()? {
-        for entry in fs::read_dir(&slot)? {
-            if entry?.file_name() != "owner" {
-                return Err(Error::blocked("unexpected file in VM lock directory"));
-            }
+    for entry in fs::read_dir(&slot)? {
+        if entry?.file_name() != "owner" {
+            return Err(Error::blocked("unexpected file in VM lock directory"));
         }
-        // Detach only this platform's directory. Never remove the parent:
-        // other guests and the legacy macOS reservation can coexist there.
-        let retired = tempfile::Builder::new()
-            .prefix(".release-")
-            .tempdir_in(parent)?;
-        fs::rename(&slot, retired.path().join("lock"))?;
     }
-    if run.platform == Platform::Macos
-        && legacy(&run.config, run.platform)?.as_deref() == Some(&run.id)
-    {
-        fs::remove_file(parent.join("owner"))?;
-    }
+    // Detach only this platform's directory. Other guests share the parent.
+    let retired = tempfile::Builder::new()
+        .prefix(".release-")
+        .tempdir_in(parent)?;
+    fs::rename(&slot, retired.path().join("lock"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_typed_owner_can_reserve_its_platform() {
+        assert!(valid_owner("run:demo_123.test", Platform::Macos));
+        assert!(valid_owner("template:linux", Platform::Linux));
+        for owner in [
+            "",
+            "demo",
+            "run:",
+            "run:../demo",
+            "run:demo\n",
+            "run:template:linux",
+            "template:macos",
+            "template:linux:extra",
+            "guest:demo",
+        ] {
+            assert!(!valid_owner(owner, Platform::Linux), "{owner:?}");
+        }
+    }
 }

@@ -1,15 +1,20 @@
-//! The state file is a flat, versioned object shared with the recorder and
-//! launcher. Only the controller owns lifecycle transitions and receipts.
+//! Current run records. Only the controller owns lifecycle transitions and receipts.
+mod application;
 mod credentials;
-use crate::model::{CredentialCleanup, RemoteShell};
-use credentials::CredentialUse;
+mod lifecycle;
+use crate::model::RemoteShell;
+pub use application::{Application, Installation};
+pub use credentials::Credentials;
+use lifecycle::Lifecycle;
 
 use crate::{Backend, Error, Outcome, Platform, Result, Status, Target, checked_path};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::{Map, Value};
 use std::path::PathBuf;
 
-pub const SCHEMA: u8 = 1;
+const SCHEMA: u8 = 2;
 
 /// A guarded command may recover a damaged record at claim time only.
 /// Once restricted to ownership, no later write can re-enable guest access.
@@ -21,9 +26,8 @@ pub enum Access {
     OwnershipOnly,
 }
 
-// Missing and null have different meanings. An absent route may have an old
-// local default, but an explicitly invalid one must never select an adapter.
-fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+// A missing optional receipt is distinct from a malformed or null receipt.
+pub(crate) fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
@@ -33,29 +37,54 @@ fn zero(n: &u64) -> bool {
     *n == 0
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PendingInstall {
-    pub started_at: String,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub installer_exited: bool,
+pub(crate) fn timestamp<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<String, D::Error> {
+    let at = String::deserialize(d)?;
+    chrono::DateTime::parse_from_rfc3339(&at).map_err(serde::de::Error::custom)?;
+    Ok(at)
 }
 
-// The flat format distinguishes missing fields from explicit null. Name the
+fn optional_timestamp<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    timestamp(d).map(Some)
+}
+
+// Missing fields are distinct from explicit nulls. Name the
 // adapter alongside its proofs so recovery can set unrelated data aside.
 macro_rules! run_state {
-    (ownership { $($key:ident: $ty:ty $(=> $backend:ident)?,)* } observations { $($obs:ident: $kind:ty,)* }) => {
-        #[derive(Debug, Default, Serialize, Deserialize)]
+    (
+        context { $($param:ident: $value:ty,)* }
+        ownership { $($key:ident: $ty:ty $(=> $backend:ident)?,)* }
+        observations { $($obs:ident: $kind:ty,)* }
+    ) => {
+        /// Every normal command uses the complete context captured at creation.
+        /// Ownership-only recovery withholds it as a unit.
+        #[derive(Debug, Serialize, Deserialize)]
+        pub struct RunContext {
+            $(pub $param: $value,)*
+        }
+
+        #[derive(Debug, Serialize, Deserialize)]
         pub struct RunState {
             pub state_schema: u8,
-            pub recovery_only: bool,
             pub run_id: String,
-            pub status: Status,
+            #[serde(flatten)]
+            lifecycle: Lifecycle,
+            #[serde(flatten)]
+            context: Option<RunContext>,
             pub result_dir: PathBuf,
             // A missing or malformed stamp cannot identify any directory.
             #[serde(default)]
             pub result_directory: Option<DirectoryId>,
+            pub platform: Platform,
+            pub hypervisor: Backend,
+            pub execution_host: String,
+            #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+            pub linux_x64: Option<bool>,
             pub vm_name: String,
+            pub launch_label: String,
             $(
                 #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
                 pub $key: Option<$ty>,
@@ -64,8 +93,6 @@ macro_rules! run_state {
                 #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
                 pub $obs: Option<$kind>,
             )*
-            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-            pub app_launched: bool,
             #[serde(default, skip_serializing_if = "zero")]
             pub ui_failure_evidence_count: u64,
             // Future fields and uninterpreted evidence survive state changes.
@@ -73,26 +100,63 @@ macro_rules! run_state {
             pub extra: Map<String, Value>,
         }
 
+        impl RunState {
+            pub fn created(id: &str, target: &Target, linux_x64: bool, result_dir: PathBuf, context: RunContext) -> Self {
+                let guest = crate::identity(target.platform, id);
+                let mut state = Self {
+                    state_schema: SCHEMA,
+                    run_id: id.into(),
+                    lifecycle: Lifecycle::Created,
+                    context: Some(context),
+                    result_dir,
+                    result_directory: None,
+                    platform: target.platform,
+                    hypervisor: target.backend,
+                    execution_host: target.host.clone(),
+                    linux_x64: (target.platform == Platform::Linux).then_some(linux_x64),
+                    vm_name: guest.vm,
+                    launch_label: guest.label,
+                    $($key: None,)*
+                    $($obs: None,)*
+                    ui_failure_evidence_count: 0,
+                    extra: Map::new(),
+                };
+                state.credentials = Some(Credentials::Unused {});
+                state.application = Some(Application::Idle {});
+                state
+            }
+        }
+
         const PROOFS: &[(Backend, &str)] = &[
             $($( (Backend::$backend, stringify!($key)), )?)*
         ];
         const OBSERVATIONS: &[&str] = &[
-            $(stringify!($obs),)* "app_launched", "ui_failure_evidence_count",
+            $(stringify!($param),)* $(stringify!($obs),)* "ui_failure_evidence_count",
         ];
     };
 }
 
 run_state! {
+    context {
+        started_at: String,
+        expected_architecture: String,
+        ssh_user: String,
+        ssh_authentication: String,
+        known_hosts: String,
+        remote_shell: RemoteShell,
+        template_name: String,
+        template_manifest: String,
+        runner_lease_seconds: u64,
+        repo: String,
+        repo_slug: String,
+        origin: String,
+        revision: String,
+        dirty: bool,
+        secret_scope: String,
+        ui_driver: String,
+    }
     ownership {
-        identity_schema: u8,
-        platform: Platform,
-        hypervisor: Backend,
-        execution_host: String,
-        linux_x64: bool,
-        launch_label: String,
         start_requested_at: String,
-        vm_start_at: String,
-        ready_at: String,
         blocked_reason: String,
 
         tart_clone_confirmed: bool => Tart,
@@ -104,71 +168,26 @@ run_state! {
         clone_type: String => Fusion,
         runner_protocol: u8 => Kvm,
         runner_owner: String => Kvm,
-        runner_start_fence_required: bool => Kvm,
     }
     observations {
         video: crate::video::Video,
-        started_at: String,
-        expected_architecture: String,
-        ssh_user: String,
-        ssh_authentication: String,
-        known_hosts: String,
-        remote_shell: RemoteShell,
-        template_name: String,
-        template_manifest: String,
         template_vmx: String,
         fusion_snapshot: String,
         runner_template_sha256: String,
-        runner_lease_seconds: u64,
         runner_lease_at: u64,
-        repo: String,
-        repo_slug: String,
-        origin: String,
-        revision: String,
-        dirty: bool,
-        secret_scope: String,
-        secret_bearing: bool,
-        secret_uses: Vec<CredentialUse>,
-        secret_pending_fields: Vec<String>,
-        secret_cleanup: CredentialCleanup,
-        secret_field_cleared_at: String,
-        secret_failure: String,
+        credentials: Credentials,
+        application: Application,
 
         ip: std::net::IpAddr,
         desktop_uid: u64,
-        guest_version: String,
-        architecture: String,
-        guest_session: String,
-        guest_build: String,
-        guest_update_level: String,
-        guest_tools_version: String,
-        ui_driver: String,
-        ui_driver_version: String,
         windows_runtime_helpers: Vec<crate::windows::Helper>,
         windows_hwnd: Option<String>,
         windows_window_title: Option<String>,
         windows_app: Option<String>,
 
-        app_start_requested_at: String,
-        app_start_completed_at: String,
-        install_pending: PendingInstall,
-        install_start_at: String,
-        installed_at: String,
-        installed_app: String,
-        artifact: String,
-        artifact_sha256: String,
-        artifact_transferred_sha256: String,
-        artifact_architecture: String,
-        artifact_type: String,
-        x64_emulated_smoke: bool,
-        app_launched_at: String,
-        launched_app: String,
         secure_snapshot_sha256: String,
-        // Missing before launch, null when retired, otherwise a confirmed token.
-        launch_token: Option<String>,
         collect_start_at: String,
         collected_at: String,
-        finished_at: String,
         outcome: Outcome,
         reported_at: String,
     }
@@ -189,60 +208,43 @@ impl RunState {
             "result_directory",
             "fusion_directory",
             "fusion_delete_directory",
-            "install_pending",
+            "session",
+            "application",
+            "credentials",
         ] {
             if record.get(key).is_some_and(Value::is_array) {
                 return None;
             }
         }
-        let state: Self = crate::json::object(record)?;
-        match (state.platform, state.remote_shell) {
-            (_, None)
-            | (
-                Some(Platform::Windows),
-                Some(RemoteShell::WindowsPowerShell | RemoteShell::PowerShell),
-            )
-            | (None | Some(Platform::Macos | Platform::Linux), Some(RemoteShell::Posix)) => {
-                Some(state)
+        if let Some(session) = record.get("session") {
+            let session = session.as_object()?;
+            if let Some(guest) = session.get("guest") {
+                let guest = guest.as_object()?;
+                if guest.get("fusion").is_some_and(|v| !v.is_object()) {
+                    return None;
+                }
             }
+        }
+        let state: Self = crate::json::object(record)?;
+        match (
+            state.platform,
+            state.context.as_ref().map(|ctx| ctx.remote_shell),
+        ) {
+            (_, None)
+            | (Platform::Windows, Some(RemoteShell::WindowsPowerShell | RemoteShell::PowerShell))
+            | (Platform::Macos | Platform::Linux, Some(RemoteShell::Posix)) => Some(state),
             _ => None,
         }
-    }
-
-    /// Called only with the run directory locked for explicit deletion.
-    /// Both old controllers used VM identity schema 2. Neither recorded a
-    /// state version. Never promote a run based on guesses about its writer.
-    pub fn migrate(record: &mut Value, id: &str) -> Result<bool> {
-        let fields = record
-            .as_object_mut()
-            .ok_or_else(|| Error::blocked("expected a run record"))?;
-        if fields.contains_key("state_schema") {
-            return Ok(false);
-        }
-        if fields.get("identity_schema") != Some(&json!(2)) {
-            fields.entry("run_id").or_insert_with(|| json!(id));
-            fields
-                .entry("status")
-                .or_insert_with(|| json!(Status::Blocked));
-        }
-        fields.insert("state_schema".into(), json!(SCHEMA));
-        fields.insert("recovery_only".into(), json!(true));
-        Ok(true)
     }
 
     fn ownership_only(mut record: Value) -> Result<Self> {
         let fields = record
             .as_object_mut()
             .ok_or_else(|| Error::blocked("expected a run record"))?;
-        // Only a missing hypervisor permits the old local default. Routing
-        // fields remain in the record and still undergo full target checks.
-        let backend = match fields.get("hypervisor") {
-            Some(value) => Backend::deserialize(value),
-            None => fields.get("platform").map_or(Ok(Backend::Tart), |p| {
-                Platform::deserialize(p).map(Platform::local_backend)
-            }),
-        }
-        .map_err(|_| Error::blocked("invalid recorded route"))?;
+        let backend = fields
+            .get("hypervisor")
+            .and_then(|v| Backend::deserialize(v).ok())
+            .ok_or_else(|| Error::blocked("invalid recorded route"))?;
         // A missing or malformed stamp can never authorize evidence I/O.
         if fields
             .get("result_directory")
@@ -250,34 +252,18 @@ impl RunState {
         {
             fields.remove("result_directory");
         }
-        // Only a shell clone can use a start time as ownership evidence.
-        // The reason for a failed clone can veto that proof. Fusion also
-        // checks it when an explicit clone type was recorded.
-        let legacy = fields.get("recovery_only") == Some(&Value::Bool(true))
-            && !fields.contains_key("start_requested_at")
-            && match backend {
-                Backend::Tart => !fields.contains_key("tart_clone_confirmed"),
-                Backend::Fusion => !fields.contains_key("clone_type"),
-                Backend::Kvm => false,
-            };
+        // A preflight marker matters only while still in Created. A failed
+        // Fusion clone also vetoes deletion even if a VMX later appears.
         let mut opaque = Map::new();
-        // A confirmed versioned clone has its own ownership proof. The
-        // preflight marker must still veto any legacy timestamp fallback.
-        if fields.get("recovery_only") == Some(&Value::Bool(false))
-            && fields.get("status") != Some(&json!(Status::Created))
+        if fields.get("status").and_then(Value::as_str) != Some(Status::Created.as_str())
             && let Some(start) = fields.remove("start_requested_at")
         {
             opaque.insert("start_requested_at".into(), start);
         }
-        if !legacy {
-            for key in ["vm_start_at", "ready_at", "blocked_reason"] {
-                if key == "blocked_reason" && backend == Backend::Fusion {
-                    continue;
-                }
-                if let Some(value) = fields.remove(key) {
-                    opaque.insert(key.into(), value);
-                }
-            }
+        if backend != Backend::Fusion
+            && let Some(reason) = fields.remove("blocked_reason")
+        {
+            opaque.insert("blocked_reason".into(), reason);
         }
         let other_proofs = PROOFS
             .iter()
@@ -287,15 +273,34 @@ impl RunState {
                 opaque.insert(key.into(), value);
             }
         }
-        let mut state = Self::from_record(&record)
-            .ok_or_else(|| Error::blocked("invalid recorded ownership"))?;
+        let invalid = || Error::blocked("invalid recorded ownership");
+        let mut state = if let Some(state) = Self::from_record(&record) {
+            state
+        } else {
+            // Corrupt session telemetry cannot grant live access, change a
+            // preflight collision into an owned VM, or reopen a deleted run.
+            let status = record
+                .get("status")
+                .and_then(|v| Status::deserialize(v).ok())
+                .ok_or_else(invalid)?;
+            let fields = record.as_object_mut().ok_or_else(invalid)?;
+            if let Some(raw) = fields.remove("session") {
+                fields.entry("damaged_session").or_insert(raw);
+            }
+            match status {
+                Status::Created => (),
+                Status::Deleted => return Err(invalid()),
+                _ => {
+                    fields.insert("status".into(), Value::from(Status::Stopping.as_str()));
+                    fields.insert("session".into(), Value::Object(Map::new()));
+                }
+            }
+            Self::from_record(&record).ok_or_else(invalid)?
+        };
         state.extra.extend(opaque);
         // Deletion replaces finished_at and a guarded finish replaces outcome.
         // Repairing either field must not make a later rerender eligible to pass.
-        if !state.recovery_only
-            && state.blocked_reason.is_none()
-            && !state.extra.contains_key("blocked_reason")
-        {
+        if state.blocked_reason.is_none() && !state.extra.contains_key("blocked_reason") {
             state.blocked_reason =
                 Some("Damaged run state required ownership-only cleanup.".into());
         }
@@ -303,28 +308,20 @@ impl RunState {
     }
 
     pub fn decode(record: Value, id: &str, access: Access) -> Result<(Self, Access)> {
-        if record.get("state_schema").is_none() {
-            return Err(Error::blocked(
-                "unversioned run. Use status or cleanup, then start a new run",
-            ));
+        // A version change never grants ownership of a foreign record.
+        if record.get("state_schema").and_then(Value::as_u64) != Some(SCHEMA.into())
+            || record.get("identity_schema").is_some()
+            || record.get("recovery_only").is_some()
+        {
+            return Err(Error::blocked("unsupported run state version"));
         }
-        // A healthy guest can still shut down over its pinned SSH connection.
-        // Damaged receipts and pre-migration records authorize only the
-        // hypervisor's own teardown, with the original observations preserved.
-        let migrated = record.get("recovery_only") == Some(&Value::Bool(true));
-        if migrated && matches!(access, Access::Normal | Access::Guarded) {
-            return Err(Error::blocked(
-                "migrated runs allow status and cleanup only",
-            ));
-        }
-        // A well-formed earlier Rust record can carry a saved or active
-        // recording. Keep its credential policy for the local video worker.
-        // The recovery_only flag still disables all SSH access.
+        // Once restricted, later writes cannot restore SSH access.
         let complete = if access == Access::OwnershipOnly {
             None
         } else {
-            Self::from_record(&record)
-                .filter(|s| !migrated || (s.video.is_some() && s.secret_bearing().is_ok()))
+            Self::from_record(&record).filter(|s| {
+                s.context.is_some() && s.application.is_some() && s.secret_bearing().is_ok()
+            })
         };
         let (state, next) = match complete {
             Some(state) if access == Access::Guarded => (state, Access::Normal),
@@ -334,9 +331,6 @@ impl RunState {
             }
             None => (Self::ownership_only(record)?, Access::OwnershipOnly),
         };
-        if state.state_schema != SCHEMA {
-            return Err(Error::blocked("unsupported run state version"));
-        }
         if state.run_id != id {
             return Err(Error::blocked(
                 "recorded run ID does not match the requested ID",
@@ -345,8 +339,7 @@ impl RunState {
         let result = &state.result_dir;
         if !result.is_absolute()
             || result.parent().is_none()
-            || (state.identity_schema == Some(2)
-                && result.file_name().and_then(|s| s.to_str()) != Some(id))
+            || result.file_name().and_then(|s| s.to_str()) != Some(id)
         {
             return Err(Error::blocked("invalid recorded result directory"));
         }
@@ -354,47 +347,170 @@ impl RunState {
         Ok((state, next))
     }
 
+    pub fn context(&self) -> Result<&RunContext> {
+        self.context
+            .as_ref()
+            .ok_or_else(|| Error::blocked("run context unavailable during ownership-only cleanup"))
+    }
+
     pub fn checked_target(&self) -> Result<Target> {
         let target = self.target()?;
-        if self.expected_architecture.as_deref() != Some(target.architecture) {
+        if self.context()?.expected_architecture != target.architecture {
             return Err(Error::blocked("unexpected recorded guest architecture"));
         }
         Ok(target)
     }
 
     pub fn target(&self) -> Result<Target> {
-        let platform = self.platform.unwrap_or(Platform::Macos);
-        let target = Target::validated(
-            platform,
-            self.hypervisor.unwrap_or_else(|| platform.local_backend()),
-            self.execution_host
-                .clone()
-                .unwrap_or_else(|| "local".into()),
-        )?;
-        target.check_translation(self.linux_x64.unwrap_or_default())?;
+        if (self.platform == Platform::Linux) != self.linux_x64.is_some() {
+            return Err(Error::blocked(
+                "invalid recorded Linux translation selection",
+            ));
+        }
+        let target =
+            Target::validated(self.platform, self.hypervisor, self.execution_host.clone())?;
+        target.check_translation(self.linux_x64 == Some(true))?;
         Ok(target)
     }
 
     #[cfg(test)]
-    pub fn for_test() -> Self {
-        Self {
-            state_schema: SCHEMA,
-            identity_schema: Some(2),
-            run_id: "fixture".into(),
-            secret_bearing: Some(false),
-            secret_uses: Some(Vec::new()),
-            platform: Some(Platform::Macos),
-            vm_name: "maclab2-run-macos-fixture".into(),
-            launch_label: Some("com.maclab.run.macos.fixture".into()),
-            result_dir: "/tmp/results/fixture".into(),
-            ..Self::default()
+    fn test_context() -> RunContext {
+        RunContext {
+            started_at: crate::now(),
+            expected_architecture: "arm64".into(),
+            ssh_user: "admin".into(),
+            ssh_authentication: "public-key-only".into(),
+            known_hosts: "/tmp/results/fixture/known_hosts".into(),
+            remote_shell: RemoteShell::Posix,
+            template_name: "test".into(),
+            template_manifest: "/tmp/template-manifest.json".into(),
+            runner_lease_seconds: 900,
+            repo: "/tmp/test".into(),
+            repo_slug: "test".into(),
+            origin: String::new(),
+            revision: "fixture".into(),
+            dirty: false,
+            secret_scope: "test".into(),
+            ui_driver: "peekaboo".into(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn for_test() -> Self {
+        let target = Target::validated(Platform::Macos, Backend::Tart, "local".into()).unwrap();
+        Self::created(
+            "fixture",
+            &target,
+            false,
+            "/tmp/results/fixture".into(),
+            Self::test_context(),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_command_can_promote_a_different_state_format() {
+        let current = json!(RunState::for_test());
+        assert_eq!(current["state_schema"], 2);
+        assert!(current.get("identity_schema").is_none());
+        assert!(current.get("recovery_only").is_none());
+        for key in [
+            "state_schema",
+            "platform",
+            "hypervisor",
+            "execution_host",
+            "launch_label",
+        ] {
+            let mut raw = current.clone();
+            raw.as_object_mut().unwrap().remove(key);
+            assert!(
+                RunState::decode(raw, "fixture", Access::Cleanup).is_err(),
+                "{key}"
+            );
+        }
+        for (key, value) in [
+            ("state_schema", json!(1)),
+            ("state_schema", json!(3)),
+            ("state_schema", json!("2")),
+            ("state_schema", json!(2.0)),
+            ("identity_schema", json!(2)),
+            ("recovery_only", json!(false)),
+            ("recovery_only", json!(true)),
+        ] {
+            let mut raw = current.clone();
+            raw[key] = value;
+            for access in [
+                Access::Normal,
+                Access::Guarded,
+                Access::Cleanup,
+                Access::OwnershipOnly,
+            ] {
+                assert!(
+                    RunState::decode(raw.clone(), "fixture", access).is_err(),
+                    "{raw}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn translation_selection_is_explicit_and_exclusive_to_linux() {
+        for (platform, backend, host) in [
+            (Platform::Macos, Backend::Tart, "local"),
+            (Platform::Linux, Backend::Tart, "local"),
+            (Platform::Windows, Backend::Fusion, "local"),
+            (Platform::Linux, Backend::Kvm, "worker"),
+            (Platform::Windows, Backend::Kvm, "worker"),
+        ] {
+            let target = Target::validated(platform, backend, host.into()).unwrap();
+            let mut state = RunState::created(
+                "id",
+                &target,
+                false,
+                "/tmp/id".into(),
+                RunState::test_context(),
+            );
+            assert_eq!(state.target().unwrap(), target);
+            assert_eq!(
+                state.linux_x64,
+                (platform == Platform::Linux).then_some(false)
+            );
+            state.linux_x64 = Some(true);
+            assert_eq!(
+                state.target().is_ok(),
+                platform == Platform::Linux && backend == Backend::Tart
+            );
+            state.linux_x64 = None;
+            assert_eq!(state.target().is_ok(), platform != Platform::Linux);
+        }
+    }
+
+    #[test]
+    fn incomplete_creation_context_never_grants_transport_access() {
+        for missing in [
+            "revision",
+            "dirty",
+            "ssh_user",
+            "secret_scope",
+            "runner_lease_seconds",
+            "template_manifest",
+        ] {
+            let mut raw = json!(RunState::for_test());
+            raw.as_object_mut().unwrap().remove(missing);
+            assert!(RunState::decode(raw.clone(), "fixture", Access::Normal).is_err());
+            let (recovered, access) =
+                RunState::decode(raw.clone(), "fixture", Access::Cleanup).unwrap();
+            assert_eq!(access, Access::OwnershipOnly);
+            assert!(recovered.context().is_err());
+            let saved = json!(recovered);
+            assert!(saved.get(missing).is_none());
+            assert_eq!(saved["known_hosts"], raw["known_hosts"]);
+        }
+    }
 
     #[test]
     fn malformed_endpoints_never_authorize_guest_access() {
@@ -422,7 +538,8 @@ mod tests {
             ("result_directory", json!(["12", "345"])),
             ("fusion_directory", json!(["12", "345"])),
             ("fusion_delete_directory", json!(["12", "345"])),
-            ("install_pending", json!(["2026-01-01T00:00:00Z", true])),
+            ("application", json!(["idle"])),
+            ("credentials", json!(["unused"])),
             (
                 "video",
                 json!({"status":"recording","console":["1".repeat(32),123]}),

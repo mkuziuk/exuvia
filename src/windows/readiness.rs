@@ -88,7 +88,7 @@ impl Proof {
         };
         let launch = &output["launch"];
         let pid = launch["processId"].as_u64().unwrap_or_default();
-        if pid == 0 || launch["filePath"] != r"C:\ProgramData\maclab\runs\template\apps\notepad.exe"
+        if pid == 0 || launch["filePath"] != r"C:\ProgramData\exuvia\runs\template\apps\notepad.exe"
         {
             return Err(Error::blocked("launch-process-id"));
         }
@@ -174,8 +174,8 @@ fn fixture(run: &Run) -> Result<()> {
             return Err(Error::blocked(step));
         }
     };
-    let image = format!(r"C:\ProgramData\maclab\runs\{}\readiness.png", run.id);
-    let marker = format!("maclab windows per-run proof {}", run.id);
+    let image = format!(r"C:\ProgramData\exuvia\runs\{}\readiness.png", run.id);
+    let marker = format!("exuvia windows per-run proof {}", run.id);
     let proof = Proof::parse(&response["output"], &marker, &image)?;
     write_json(
         &run.results()?.join("windows-ui-readiness-list.json"),
@@ -241,7 +241,7 @@ mod tests {
 
     fn reply() -> Value {
         json!({
-            "launch":{"processId":12, "filePath":r"C:\ProgramData\maclab\runs\template\apps\notepad.exe"},
+            "launch":{"processId":12, "filePath":r"C:\ProgramData\exuvia\runs\template\apps\notepad.exe"},
             "window":{"processId":12,"hwnd":"0x2a","title":"Notepad","width":1440,"height":900},
             "inspect":r#"{"windows":[{"hwnd":"0x2a","title":"Notepad"}]}"#,
             "screenshot":r#"{"hwnd":"0x2a","processId":12,"windowTitle":"*Notepad","width":1426,"height":893,"path":"image.png"}"#,
