@@ -6,6 +6,19 @@ trap 'rm -rf "$temp"' EXIT
 trap 'if [[ -o errexit ]]; then print -ru2 -- "failed at $0:$LINENO"; fi' ZERR
 source "$EXUVIA_HOME/tests/platform_test_helpers.zsh"
 platform_test_setup
+# Each worker call starts Python. Allow for a busy host during preflight,
+# lease renewal, guest transfers and rollback, including rejected starts.
+export EXUVIA_VM_TIMEOUT_SECONDS=5 EXUVIA_SSH_TIMEOUT_SECONDS=5
+
+reject_worker_call() {
+  local fault=$1 budget=$EXUVIA_VM_TIMEOUT_SECONDS
+  shift
+  # Only these two cases deliberately outlive the controller's deadline.
+  case $fault in
+    stalled|stalled-down) budget=1 ;;
+  esac
+  EXUVIA_VM_TIMEOUT_SECONDS=$budget MOCK_RUNNER_FAULT=$fault expect_exit 2 exuvia "$@"
+}
 
 # Terminate only after the mock has accepted the request. Reap the controller
 # even if setup fails before the mock can publish its marker.
@@ -215,14 +228,12 @@ for platform in linux windows; do
 done
 cp "$EXUVIA_HOME/config/targets.json" "$EXUVIA_TARGETS_FILE"
 exuvia doctor --run-id kvm-up-linux --host-only >/dev/null
-MOCK_RUNNER_FAULT=wrong-clone expect_exit 2 exuvia up --run-id kvm-mismatch
+reject_worker_call wrong-clone up --run-id kvm-mismatch
 jq -e '.status == "deleted" and .ip == null' "$(state_path kvm-mismatch)" >/dev/null
 
 # Terminate the controller after SSH accepted the entire up request. Let the
 # real worker with fake libvirt process down first, then deliver that same up.
-# This fixture imports the worker on each call. Give it startup time on a busy
-# Mac while keeping the deliberate stalled-call tests below at one second.
-EXUVIA_VM_TIMEOUT_SECONDS=5 MOCK_RUNNER_FAULT=delayed "$EXUVIA_HOME/bin/exuvia" up --run-id kvm-delayed >"$temp/late.log" 2>&1 &
+MOCK_RUNNER_FAULT=delayed "$EXUVIA_HOME/bin/exuvia" up --run-id kvm-delayed >"$temp/late.log" 2>&1 &
 interrupt_after_marker "$!" "$mock_root/worker/pending.json"
 jq -e '.status == "deleted"' "$(state_path kvm-delayed)" >/dev/null
 jq -e '.cleanup_proof | .never_created and .start_fenced' "$(result_for kvm-delayed)/runner-cleanup.json" >/dev/null
@@ -252,15 +263,15 @@ PY
 
 # An unanswered start must remain reserved until the worker proves durable
 # cancellation. A missing or malformed fence is never sufficient.
-MOCK_RUNNER_FAULT=missing-fence expect_exit 2 exuvia up --run-id kvm-unconfirmed
+reject_worker_call missing-fence up --run-id kvm-unconfirmed
 jq -e '.status == "cleanup_failed"' "$(state_path kvm-unconfirmed)" >/dev/null
 jq -e '.cleanup_proof | .never_created and (has("start_fenced") | not)' \
   "$(result_for kvm-unconfirmed)/runner-cleanup.json" >/dev/null
 [[ $(<"$state/active/linux/owner") == run:kvm-unconfirmed ]]
-MOCK_RUNNER_FAULT=bad-fence expect_exit 2 exuvia cleanup --run-id kvm-unconfirmed
+reject_worker_call bad-fence cleanup --run-id kvm-unconfirmed
 jq -e '.status == "cleanup_failed"' "$(state_path kvm-unconfirmed)" >/dev/null
 [[ $(<"$state/active/linux/owner") == run:kvm-unconfirmed ]]
-EXUVIA_VM_TIMEOUT_SECONDS=5 MOCK_RUNNER_FAULT=delayed exuvia cleanup --run-id kvm-unconfirmed >/dev/null
+MOCK_RUNNER_FAULT=delayed exuvia cleanup --run-id kvm-unconfirmed >/dev/null
 jq -e '.status == "deleted"' "$(state_path kvm-unconfirmed)" >/dev/null
 jq -e '.cleanup_proof | .never_created and .start_fenced == true' \
   "$(result_for kvm-unconfirmed)/runner-cleanup.json" >/dev/null
@@ -271,14 +282,18 @@ for platform in linux windows; do
   id="kvm-blocked-$platform"
   file=$(state_path "$id")
   result=$(result_for "$id")
-  MOCK_RUNNER_FAULT=wrong-key expect_exit 2 exuvia up --run-id "$id"
+  reject_worker_call wrong-key up --run-id "$id"
   jq -e '.status == "created" and (has("session") | not)' "$file" >/dev/null
   [[ ! -e "$state/active/$platform" && ! -e "$result/runner-created.json" ]]
 
   # ARM Linux and an expired Windows evaluation both require proven deletion.
   MOCK_LINUX_ARCHITECTURE=aarch64 MOCK_WINDOWS_CPU=AMD64 MOCK_WINDOWS_LICENSE=2 \
     expect_exit 2 exuvia up --run-id "$id"
-  jq -e '.status == "deleted" and .blocked_reason != null' "$file" >/dev/null
+  reason='Linux guest architecture'
+  [[ $platform != windows ]] || reason='Windows evaluation'
+  jq -e --arg reason "$reason" '
+    (.status == "deleted" and ((.blocked_reason // "") | startswith($reason)))
+    or error("\(.run_id) ended \(.status) with reason \(.blocked_reason)")' "$file" >/dev/null
   jq -e '.cleanup_proof.disk_absent' "$result/runner-cleanup.json" >/dev/null
   [[ ! -e "$state/active/$platform" ]]
   if [[ "$platform" == windows ]]; then
@@ -337,12 +352,12 @@ SH
     jq '.runner_lease_at = 0' "$file" > "$file.tmp"
     mv "$file.tmp" "$file"
     for fault in expired changed-ip owner platform run_id protocol positional stalled; do
-      MOCK_RUNNER_FAULT=$fault expect_exit 2 exuvia exec --run-id "$id" -- hostname
+      reject_worker_call "$fault" exec --run-id "$id" -- hostname
       jq -e '.runner_lease_at == 0' "$file" >/dev/null
     done
     [[ ! -s "$mock_root/ssh-commands" ]]
     for fault in missing-proof wrong-type conflicting-proof owner protocol positional stalled-down; do
-      MOCK_RUNNER_FAULT=$fault expect_exit 2 exuvia down --run-id "$id"
+      reject_worker_call "$fault" down --run-id "$id"
       jq -e '.status == "cleanup_failed"' "$file" >/dev/null
       [[ $(<"$state/active/$platform/owner") == "run:$id" ]]
     done
