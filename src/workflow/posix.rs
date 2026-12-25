@@ -9,7 +9,7 @@ use crate::{
 
 const STAGING: &str = "/tmp/maclab-artifacts";
 
-fn stage(run: &Run, staged: &mut StagedArtifact) -> Result<(String, String)> {
+fn destination(run: &Run, staged: &StagedArtifact) -> Result<(String, String)> {
     // An earlier SCP may outlive the controller. Never let it write to
     // the file another attempt is about to verify or install. Keep the
     // basename stable because the AppImage installer derives its token from it.
@@ -17,17 +17,6 @@ fn stage(run: &Run, staged: &mut StagedArtifact) -> Result<(String, String)> {
     let remote = format!("{directory}/artifact.{}", staged.format.extension());
     transport::remote(run, &["/bin/mkdir", "-p", &directory])
         .map_err(|_| Error::blocked("could not prepare the artifact staging directory"))?;
-    transport::push(run, &staged.payload, &remote)?;
-    if run.linux_x64 || run.backend == Backend::Kvm {
-        let readback = transport::remote(run, &["/usr/bin/sha256sum", &remote])
-            .map_err(|_| Error::blocked("cannot verify artifact on guest"))?;
-        let actual = readback
-            .split_ascii_whitespace()
-            .next()
-            .filter(|_| !readback.contains(['\n', '\r']))
-            .ok_or_else(|| Error::blocked("expected one artifact checksum from the guest"))?;
-        staged.verify(actual, &remote)?;
-    }
     Ok((directory, remote))
 }
 
@@ -50,8 +39,8 @@ fn execute(run: &Run, staged: &StagedArtifact, args: &[&str]) -> Result<String> 
     String::from_utf8(log).map_err(|_| Error::blocked("installer returned invalid UTF-8"))
 }
 
-pub(super) fn macos(run: &Run, mut staged: StagedArtifact) -> Result<InstallReceipt> {
-    let (directory, remote) = stage(run, &mut staged)?;
+pub(super) fn macos(run: &Run, staged: StagedArtifact) -> Result<InstallReceipt> {
+    let (directory, remote) = destination(run, &staged)?;
     let app_name = staged.app_name.as_str();
     let guest_name = if app_name.is_empty() && staged.format == Format::Bundle {
         staged
@@ -62,12 +51,9 @@ pub(super) fn macos(run: &Run, mut staged: StagedArtifact) -> Result<InstallRece
     } else {
         app_name
     };
-    let helper = format!("{directory}/maclab-install-artifact.zsh");
-    transport::push(
-        run,
-        &run.config.home.join("libexec/install-artifact.zsh"),
-        &helper,
-    )?;
+    let installer = run.config.home.join("libexec/install-artifact.zsh");
+    transport::push_files(run, &[staged.payload.clone(), installer], &directory)?;
+    let helper = format!("{directory}/install-artifact.zsh");
     let output = execute(run, &staged, &["/bin/zsh", &helper, &remote, guest_name])?;
     let token = workflow::installed_field(&output, "INSTALLED_APP=")?;
     if !token
@@ -132,7 +118,18 @@ pub(super) fn linux(run: &Run, mut staged: StagedArtifact) -> Result<InstallRece
         "MACLAB_LINUX_INSTALLER",
         "/usr/local/libexec/maclab/install-artifact.sh",
     );
-    let (_, remote) = stage(run, &mut staged)?;
+    let (_, remote) = destination(run, &staged)?;
+    transport::push(run, &staged.payload, &remote)?;
+    if run.linux_x64 || run.backend == Backend::Kvm {
+        let readback = transport::remote(run, &["/usr/bin/sha256sum", &remote])
+            .map_err(|_| Error::blocked("cannot verify artifact on guest"))?;
+        let actual = readback
+            .split_ascii_whitespace()
+            .next()
+            .filter(|_| !readback.contains(['\n', '\r']))
+            .ok_or_else(|| Error::blocked("expected one artifact checksum from the guest"))?;
+        staged.verify(actual, &remote)?;
+    }
     let mut args = vec![installer.as_str(), &remote, &staged.app_name];
     if run.linux_x64 {
         args.push("--linux-x64");

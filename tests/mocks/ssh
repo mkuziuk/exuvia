@@ -108,7 +108,7 @@ elif [[ "$joined" == *'peekaboo list windows '* ]]; then
       ($w + {window_id:47,isOnScreen:false}),
       ($w + {window_id:46,isMinimized:true}), $w
     ] + (if $duplicate == "1" then [($w + {window_id:50})] else [] end))}}'
-elif [[ "$joined" == *'maclab-install-artifact.zsh'* && "$joined" != *'/bin/chmod'* ]]; then
+elif [[ "$joined" == *'install-artifact.zsh'* && "$joined" != *'/bin/chmod'* ]]; then
   [[ ${MOCK_CONSENT:-none} != install ]] || touch "$MOCK_MACLAB_ROOT/installed"
   print -r -- 'INSTALLED_APP=/Applications/Maclab Fixture.app'
   print -r -- 'BUNDLE_ID=com.maclab.fixture'

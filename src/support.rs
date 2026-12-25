@@ -135,15 +135,15 @@ impl StagedArtifact {
             .tempdir()?;
         // Never reopen the build output after validation. A rebuild may
         // replace it while the VM is booting or SSH is preparing a transfer.
-        let payload = if bundle {
-            let zip = staging.path().join("artifact.zip");
-            package_app(&source, &zip)?;
-            zip
+        let payload = staging
+            .path()
+            .canonicalize()?
+            .join(format!("artifact.{}", format.extension()));
+        if bundle {
+            package_app(&source, &payload)?;
         } else {
-            let copy = staging.path().join(source.file_name().unwrap());
-            fs::copy(&source, &copy)?;
-            copy
-        };
+            fs::copy(&source, &payload)?;
+        }
         let before_boot = state.status == Status::Created;
         if before_boot || run.linux_x64 {
             run.state()?.checked_target()?;
