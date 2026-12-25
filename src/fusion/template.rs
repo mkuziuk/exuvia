@@ -49,11 +49,6 @@ pub fn snapshot_name() -> Result<String> {
 }
 
 #[derive(Deserialize)]
-struct Snapshots {
-    snapshots: Vec<Snapshot>,
-}
-
-#[derive(Deserialize)]
 struct Snapshot {
     #[serde(alias = "displayName")]
     name: String,
@@ -62,9 +57,11 @@ struct Snapshot {
 }
 
 pub(super) fn snapshot_uid(data: &[u8], name: &str) -> Result<String> {
-    let inventory: Snapshots = serde_json::from_slice(data)?;
     let invalid = || Error::blocked("the exact Windows template snapshot could not be resolved");
-    let mut matching = inventory.snapshots.iter().filter(|s| s.name == name);
+    let inventory = crate::json::parse(data)?;
+    let snapshots: Vec<Snapshot> =
+        crate::json::objects(&inventory["snapshots"]).ok_or_else(invalid)?;
+    let mut matching = snapshots.iter().filter(|s| s.name == name);
     let entry = matching.next().ok_or_else(invalid)?;
     if matching.next().is_some() {
         return Err(invalid());
@@ -79,13 +76,7 @@ pub(super) fn snapshot_uid(data: &[u8], name: &str) -> Result<String> {
         })
     };
     let selected = id(entry).filter(|n| *n != 0).ok_or_else(invalid)?;
-    if inventory
-        .snapshots
-        .iter()
-        .filter(|s| id(s) == Some(selected))
-        .count()
-        != 1
-    {
+    if snapshots.iter().filter(|s| id(s) == Some(selected)).count() != 1 {
         return Err(invalid());
     }
     Ok(selected.to_string())
@@ -182,12 +173,15 @@ mod tests {
             )
         };
         assert_eq!(select(r#"{"uid":42,"displayName":"clean"}"#).unwrap(), "42");
+        assert!(snapshot_uid(br#"[[{"name":"clean","uid":42}]]"#, "clean").is_err());
         assert_eq!(
             select(r#"{"snapshotUID":"42","name":"clean"}"#).unwrap(),
             "42"
         );
         for bad in [
             "",
+            r#"["clean",42]"#,
+            r#"{"name":"clean","uid":42,"uid":42}"#,
             r#"{"name":"other","uid":42}"#,
             r#"{"name":"clean","uid":"-1"}"#,
             r#"{"name":"clean","uid":1.5}"#,

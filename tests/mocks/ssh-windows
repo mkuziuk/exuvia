@@ -227,7 +227,9 @@ elif [[ "$semantic" == *'Get-FileHash'* && "$semantic" == *'ConvertTo-Json'* ]];
     hash=$(/usr/bin/shasum -a 256 -- "$MACLAB_HOME/libexec/guest/windows/$helper" | /usr/bin/awk '{print $1}')
     [[ ${MOCK_WINDOWS_HELPER_STALE:-} != "$helper" ]] || hash=$(printf '%064d' 0)
     [[ ${MOCK_WINDOWS_HELPER_WRONG_PATH:-0} != 1 ]] || guest_path="C:\\wrong\\$helper"
-    /usr/bin/jq -cn --arg guest_path "$guest_path" --arg sha256 "$hash" '{guest_path:$guest_path,sha256:$sha256}'
+    /usr/bin/jq -cn --arg guest_path "$guest_path" --arg sha256 "$hash" '
+      if env.MOCK_WINDOWS_HELPER_TUPLE == "1" then [$guest_path,$sha256]
+      else {guest_path:$guest_path,sha256:$sha256} end'
   done | /usr/bin/jq -cs .
 elif [[ "$semantic" == *'Get-FileHash'* && ${remote_argv[-1]} == *'\staging\'*'artifact.'* ]]; then
   [[ "$semantic" == *'Get-FileHash -LiteralPath $args[0]'* ]]
@@ -280,7 +282,8 @@ elif [[ "$semantic" == *'Win32_OperatingSystem'* && "$semantic" == *'Win32_Proce
     print -r -- "$tools" >> "$root/probed-system"
   fi
   /usr/bin/jq -cn --arg architecture "$architecture" --arg tools "$tools" \
-    '{caption:"Microsoft Windows 11 Pro",version:"10.0.26100",build:"26100",updateLevel:"1742",architecture:$architecture,toolsStatus:$tools,toolsVersion:"13.0.0",displayWidth:1440,displayHeight:900}'
+    '{caption:"Microsoft Windows 11 Pro",version:"10.0.26100",build:"26100",updateLevel:"1742",architecture:$architecture,toolsStatus:$tools,toolsVersion:"13.0.0",displayWidth:1440,displayHeight:900}
+     | if env.MOCK_WINDOWS_SYSTEM_TUPLE == "1" then [.[]] else . end'
 elif [[ "$semantic" == *'prove-image.ps1'* ]]; then
   # Earlier controllers still run the standalone variance probe in comparisons.
   if [[ ${MOCK_WINDOWS_FAIL_VARIANCE:-0} == 1 ]]; then

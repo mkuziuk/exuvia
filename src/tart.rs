@@ -43,8 +43,8 @@ impl Inventory {
             running: bool,
         }
 
-        let rows: Vec<Vm> =
-            serde_json::from_slice(bytes).map_err(|_| Error::blocked("invalid Tart inventory"))?;
+        let rows: Vec<Vm> = crate::json::objects(&crate::json::parse(bytes)?)
+            .ok_or_else(|| Error::blocked("invalid Tart inventory"))?;
         let mut vms = HashMap::with_capacity(rows.len());
         for row in rows {
             let power = if row.running {
@@ -445,6 +445,8 @@ mod tests {
             "",
             "{}",
             "[] []",
+            r#"[["owned",false]]"#,
+            r#"[{"Name":"owned","Running":true,"Running":false}]"#,
             r#"[{"Name":"","Running":false}]"#,
             r#"[{"Name":"owned"}]"#,
             r#"[{"Name":"owned","Running":"false"}]"#,

@@ -3,13 +3,28 @@
 //! occurrence of a repeated key, including inside nested adapter metadata.
 use serde::{
     Deserializer,
-    de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor},
+    de::{DeserializeOwned, DeserializeSeed, Error, MapAccess, SeqAccess, Visitor},
 };
 use serde_json::{Map, Value};
 use std::fmt;
 
 pub fn parse(input: &[u8]) -> serde_json::Result<Value> {
     parse_document(input, 127)
+}
+
+/// Derived Serde structs also accept positional arrays. Inventories and
+/// receipts must identify each field by name, independent of Rust field order.
+pub fn object<T: DeserializeOwned>(record: &Value) -> Option<T> {
+    record.as_object()?;
+    T::deserialize(record).ok()
+}
+
+pub fn objects<T: DeserializeOwned>(list: &Value) -> Option<Vec<T>> {
+    list.as_array()?.iter().map(object).collect()
+}
+
+pub fn parse_object<T: DeserializeOwned>(input: &str) -> Option<T> {
+    object(&parse(input.as_bytes()).ok()?)
 }
 
 /// Windows UI Automation uses an object and a children array per group.

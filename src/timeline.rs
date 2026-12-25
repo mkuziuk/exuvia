@@ -112,8 +112,8 @@ fn refresh(id: &str, result: &Path, next: Option<Entry>) -> Result<()> {
     };
     let mut entries = Vec::new();
     for line in log.lines().filter(|s| !s.trim().is_empty()) {
-        let entry: Entry = serde_json::from_str(line)
-            .map_err(|_| Error::failed("failed to read the action timeline"))?;
+        let entry: Entry = crate::json::parse_object(line)
+            .ok_or_else(|| Error::failed("failed to read the action timeline"))?;
         // Historical files can have been removed. Their links still have to
         // be safe to embed, and untrusted text cannot inject Markdown.
         if entry.sequence != entries.len() + 1
@@ -226,8 +226,10 @@ mod tests {
             assert_eq!(fs::read(&log).unwrap(), bytes);
             assert_eq!(fs::read(&view).unwrap(), before);
         }
-        fs::write(&log, b"{").unwrap();
-        assert!(render("test", result).is_err());
-        assert_eq!(fs::read(view).unwrap(), before);
+        for invalid in [r#"[1,"2026-01-02T03:04:05Z","Test","Details","FAIL"]"#, "{"] {
+            fs::write(&log, invalid).unwrap();
+            assert!(render("test", result).is_err());
+            assert_eq!(fs::read(&view).unwrap(), before);
+        }
     }
 }

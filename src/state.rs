@@ -198,7 +198,7 @@ impl RunState {
         if record["video"].get("console").is_some_and(Value::is_array) {
             return None;
         }
-        Self::deserialize(record).ok()
+        crate::json::object(record)
     }
 
     /// Called only with the run directory locked for explicit deletion.
@@ -238,7 +238,7 @@ impl RunState {
         // A missing or malformed stamp can never authorize evidence I/O.
         if fields
             .get("result_directory")
-            .is_some_and(|id| !id.is_object() || DirectoryId::deserialize(id).is_err())
+            .is_some_and(|id| crate::json::object::<DirectoryId>(id).is_none())
         {
             fields.remove("result_directory");
         }

@@ -221,7 +221,9 @@ pub fn ship_helpers(run: &Run) -> Result<()> {
     }
 
     let paths: Vec<_> = helpers.iter().map(|h| h.file.guest_path.as_str()).collect();
-    let proof: Vec<FileProof> = serde_json::from_str(&powershell(run, READBACK, &paths)?)?;
+    let raw = powershell(run, READBACK, &paths)?;
+    let proof: Vec<FileProof> = crate::json::objects(&crate::json::parse(raw.as_bytes())?)
+        .ok_or_else(|| Error::blocked("invalid Windows helper readback"))?;
     if proof.iter().ne(helpers.iter().map(|h| &h.file)) {
         return Err(Error::blocked(
             "Windows guest helper hashes did not match their working-tree sources",

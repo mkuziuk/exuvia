@@ -109,9 +109,8 @@ pub(super) fn system(run: &Run) -> Result<crate::lifecycle::Guest> {
         ],
     )
     .map_err(invalid)?;
-    let system: System = serde_json::from_str(&raw)
-        .map_err(Error::from)
-        .map_err(invalid)?;
+    let system: System = crate::json::parse_object(&raw)
+        .ok_or_else(|| Error::blocked("invalid Windows system readiness record"))?;
     if system.architecture != "arm64"
         || system.tools_status != "Running"
         || format!("{}x{}", system.display_width, system.display_height) != pins::WINDOWS_DISPLAY
