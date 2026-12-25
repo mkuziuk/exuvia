@@ -100,6 +100,7 @@ class FakeAtspi:
         SHOWING = "showing"
         VISIBLE = "visible"
         FOCUSABLE = "focusable"
+        FOCUSED = "focused"
         EDITABLE = "editable"
 
 
@@ -343,7 +344,7 @@ class LinuxUiContractTests(unittest.TestCase):
             mock.patch.object(UI, "resolve_launch_token", return_value=(["fixture"], "Fixture")),
             mock.patch.object(UI, "load_atspi", return_value=FakeAtspi),
             mock.patch.object(UI, "desktop_root", return_value=root),
-            mock.patch.object(UI, "require_success", return_value=""),
+            mock.patch.object(UI, "require_success", return_value="") as run,
             self.assertRaises(UI.UiError) as raised,
         ):
             UI.cmd_launch(
@@ -353,6 +354,9 @@ class LinuxUiContractTests(unittest.TestCase):
                     timeout=1,
                 )
             )
+        overview, launch = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(overview[-3:], ["org.gnome.Shell", "OverviewActive", "<false>"])
+        self.assertEqual(launch[0], "systemd-run")
         self.assertEqual(raised.exception.code, "ambiguous_launch")
         candidates = raised.exception.details["candidates"]
         self.assertEqual([candidate["id"] for candidate in candidates], ["atspi:0/0", "atspi:0/1"])
@@ -542,6 +546,50 @@ class LinuxUiContractTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn(secret, result.stdout)
         self.assertNotIn(secret, result.stderr)
+
+    def test_window_activation_without_keyboard_focus_never_sends_input(self) -> None:
+        window = UI.NodeRef(FakeNode("Target", "frame"), (0, 0))
+        target = (FakeAtspi, None, None, window)
+        for focus in ("", "43\n", "42\n43\n"):
+            with (
+                self.subTest(focus=focus),
+                mock.patch.object(UI, "selected_tree", return_value=target),
+                mock.patch.object(UI, "x11_window_id", return_value="42"),
+                mock.patch.object(UI, "require_success", return_value=focus) as run,
+            ):
+                with self.assertRaises(UI.UiError) as raised:
+                    UI.cmd_type(argparse.Namespace(clear=False, text="never-send"))
+                self.assertEqual(raised.exception.code, "window_focus_failed")
+                self.assertNotIn("never-send", repr(run.call_args_list))
+
+    def test_editable_click_proves_focus_instead_of_invoking_default_action(self) -> None:
+        for role in ("entry", "password text", "text"):
+            field = FakeNode("Field", role)
+            field.get_action_iface = mock.Mock()
+            component = mock.Mock()
+            field.get_component_iface = lambda: component
+            field.clear_cache = mock.Mock()
+            frame = FakeNode("Target", "frame", [field])
+            root = FakeNode("Desktop", "desktop", [frame])
+            args = argparse.Namespace(element_id="atspi:0/0/0")
+            target = (FakeAtspi, root, None, UI.NodeRef(frame, (0,)))
+            with (
+                self.subTest(role=role),
+                mock.patch.object(UI, "selected_tree", return_value=target),
+                mock.patch.object(UI, "activate_window", return_value="42"),
+                mock.patch.object(UI, "require_success", return_value="42\n"),
+            ):
+                component.grab_focus.return_value = True
+                self.assertEqual(UI.cmd_click(args)["element_id"], args.element_id)
+                component.grab_focus.assert_called_once()
+                field.clear_cache.assert_called_once()
+                component.grab_focus.return_value = False
+                with self.assertRaisesRegex(UI.UiError, "focus"):
+                    UI.cmd_click(args)
+                component.grab_focus.return_value = True
+                with mock.patch.object(UI, "state_contains", return_value=False), self.assertRaisesRegex(UI.UiError, "focus"):
+                    UI.cmd_click(args)
+                field.get_action_iface.assert_not_called()
 
     def test_type_and_scroll_return_only_normalized_action_metadata(self) -> None:
         window = UI.NodeRef(FakeNode("Fixture Window", "frame"), (0, 0))

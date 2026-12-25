@@ -453,7 +453,16 @@ UPDATES
     app=$("$MACLAB_JQ_BIN" -er 'select(.success == true) | .data.app | select(ascii_downcase == "l3afpad")' \
       "$LINUX_TEMPLATE_DIR/fixture-launch.json") || fail "BLOCKED: unexpected x64 fixture application" 2
   fi
-  /bin/sleep 2
+  local field window
+  field=$(linux_template_ssh "$ip" "${env_prefix[@]}" "$MACLAB_LINUX_UI" search --role text --app "$app" --json |
+    "$MACLAB_JQ_BIN" -er 'select(.success == true) | .data.element |
+      select(.role == "text" and .is_actionable == true) | .id | select(test("^atspi:0(/[0-9]+)+$"))') \
+    || fail "BLOCKED: Linux editor has no unique editable control" 2
+  linux_template_ssh "$ip" "${env_prefix[@]}" "$MACLAB_LINUX_UI" click --element-id "$field" --app "$app" --json \
+    > "$LINUX_TEMPLATE_DIR/fixture-click.json" \
+    && "$MACLAB_JQ_BIN" -e --arg field "$field" '.success == true and .data.action == "click" and .data.element_id == $field' \
+      "$LINUX_TEMPLATE_DIR/fixture-click.json" >/dev/null \
+    || fail "BLOCKED: Linux editor field did not receive focus" 2
   linux_template_ssh "$ip" "${env_prefix[@]}" "$MACLAB_LINUX_UI" type 'maclab linux ui proof' --app "$app" --json \
     > "$LINUX_TEMPLATE_DIR/fixture-type.json" || fail "BLOCKED: Linux UI fixture input failed" 2
   see_json=$(linux_template_ssh "$ip" "${env_prefix[@]}" "$MACLAB_LINUX_UI" see --app "$app" --json --path /tmp/maclab-linux-proof.png) \
@@ -468,16 +477,15 @@ UPDATES
   resolution=$(/usr/bin/sips -g pixelWidth -g pixelHeight "$LINUX_TEMPLATE_DIR/fixture.png" 2>/dev/null | \
     /usr/bin/awk '/pixelWidth/{w=$2}/pixelHeight/{h=$2}END{print w "x" h}')
   [[ "$resolution" == <1->x<1-> ]] || fail "BLOCKED: Linux fixture capture dimensions are unreadable" 2
+  window=$("$MACLAB_JQ_BIN" -er --arg app "$app" '
+    .data | select(.app == $app and .image_path == "/tmp/maclab-linux-proof.png") |
+    .window_id | select(test("^atspi:0(/[0-9]+)+$"))' "$LINUX_TEMPLATE_DIR/fixture-see.json") \
+    || fail "BLOCKED: Linux fixture window could not be identified" 2
+  proof=$(linux_template_ssh "$ip" "${env_prefix[@]}" /usr/bin/python3 - "$app" "$window" \
+    < "$MACLAB_HOME/libexec/template/linux/verify-editor.py") \
+    && [[ "$resolution" == "$proof" && "$resolution" == <2->x<2-> ]] \
+    || fail "BLOCKED: Linux editor text or painted window could not be verified" 2
   if [[ "$LINUX_TEMPLATE_KIND" == linux-x64 ]]; then
-    local window
-    window=$("$MACLAB_JQ_BIN" -er --arg app "$app" '
-      .data | select(.app == $app and .image_path == "/tmp/maclab-linux-proof.png") |
-      .window_id | select(test("^atspi:0(/[0-9]+)+$"))' "$LINUX_TEMPLATE_DIR/fixture-see.json") \
-      || fail "BLOCKED: Linux x64 fixture window could not be identified" 2
-    proof=$(linux_template_ssh "$ip" "${env_prefix[@]}" /usr/bin/python3 - "$app" "$window" \
-      < "$MACLAB_HOME/libexec/template/linux/verify-x64.py") \
-      && [[ "$resolution" == "$proof" && "$resolution" == <2->x<2-> ]] \
-      || fail "BLOCKED: Linux x64 editor text or painted window could not be verified" 2
     # Do not let an unsaved proof document hold up guest shutdown.
     linux_template_ssh "$ip" "${env_prefix[@]}" /usr/bin/systemctl --user stop maclab-app-template-x64-proof.service \
       || fail "BLOCKED: Linux x64 fixture did not stop" 2
@@ -491,7 +499,7 @@ UPDATES
     || fail "BLOCKED: Linux architecture could not be collected" 2
   [[ "$architecture" == aarch64 || "$architecture" == arm64 ]] || fail "BLOCKED: Linux template architecture is $architecture" 2
   packages=$(linux_template_ssh "$ip" /usr/bin/dpkg-query -W -f='${Package}=${Version}\n' \
-    gdm3 at-spi2-core python3-gi dbus-x11 scrot imagemagick xdotool x11-utils | /usr/bin/tr '\n' ';') \
+    gdm3 at-spi2-core python3-gi libglib2.0-bin dbus-x11 scrot imagemagick xdotool x11-utils | /usr/bin/tr '\n' ';') \
     || fail "BLOCKED: Linux automation package versions could not be collected" 2
   session_type=x11
   linux_template_stop "$binary" || fail "BLOCKED: could not stop the verified Linux staging VM" 2

@@ -52,7 +52,7 @@ if [[ "$destination" != *:* && "$destination" != /dev/null ]]; then
     print -r -- 'mock diagnostic archive' > "$destination"
   elif [[ "$*" == *':/usr/local/libexec/maclab/fixture-amd64.deb '* ]]; then
     print -r -- "${MOCK_X64_FIXTURE_CONTENT:-mock amd64 fixture}" > "$destination"
-  elif [[ "$destination" == */template-linux-x64/fixture.png ]]; then
+  elif [[ "$destination" == */template-linux(-x64|)/fixture.png ]]; then
     # 64x48 grayscale ramp for the simulated editor window.
     print -rn -- 'iVBORw0KGgoAAAANSUhEUgAAAEAAAAAwCAAAAACEICPDAAAAZUlEQVR4nGNgYGRiZmFlY+fg5OLm4eXjFxAUEhYRFROXkJSSlpGVk1dQVFJWUVVT19DU0tbR1dM3MDQyNjE1M7ewtLK2sbWzZxg1YNSAUQNGDRg1YNSAUQNGDRg1YNSAUQOGqwEAA0B6EFsr0i8AAAAASUVORK5CYII=' \
       | /usr/bin/base64 -D > "$destination"

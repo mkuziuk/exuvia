@@ -372,12 +372,21 @@ def x11_window_id(window: NodeRef, Atspi: Any, allow_window_mapping: bool = Fals
     )
 
 
+def check_focus(xid: str) -> None:
+    # _NET_ACTIVE_WINDOW can still name our application while the shell
+    # owns keyboard input. Check the actual X11 focus before sending keys.
+    focused = require_success(["xdotool", "getwindowfocus"], code="window_focus_failed")
+    if focused.strip() != xid:
+        fail("window_focus_failed", "the selected X11 window does not have keyboard focus")
+
+
 def activate_window(window: NodeRef, Atspi: Any, allow_window_mapping: bool = False) -> str:
     xid = x11_window_id(window, Atspi, allow_window_mapping)
     require_success(
         ["xdotool", "windowactivate", "--sync", xid],
         code="window_activation_failed",
     )
+    check_focus(xid)
     return xid
 
 
@@ -578,6 +587,14 @@ def cmd_launch(args: argparse.Namespace) -> dict[str, Any]:
         for ref in direct_children(NodeRef(root, ()))
         if accessible_name(ref.node)
     }
+    # The login overview can intercept keystrokes as desktop searches even
+    # after an application has mapped its window. Leave it before launch.
+    require_success(
+        ["gdbus", "call", "--session", "--dest", "org.gnome.Shell", "--object-path",
+         "/org/gnome/Shell", "--method", "org.freedesktop.DBus.Properties.Set",
+         "org.gnome.Shell", "OverviewActive", "<false>"],
+        code="overview_unavailable",
+    )
     require_success(
         ["systemd-run", "--user", "--collect", "--unit", unit, "--", *argv],
         code="launch_failed",
@@ -669,9 +686,19 @@ def cmd_click(args: argparse.Namespace) -> dict[str, Any]:
     element = resolve_element(root, args.element_id)
     ensure_descendant(element, window)
 
-    # Exact activation is required even when the semantic action succeeds. This
-    # keeps a subsequent secret-safe keyboard operation tied to this window.
-    activate_window(window, Atspi, getattr(args, "window_id", None) is not None)
+    xid = activate_window(window, Atspi, getattr(args, "window_id", None) is not None)
+    if role_name(element.node) in TEXT_ROLES:
+        # A GTK entry's default action can submit the form. It does not
+        # establish focus. Prove the exact field and window before returning.
+        component = safe_call(None, element.node.get_component_iface)
+        if component is None or not safe_call(False, component.grab_focus):
+            fail("field_focus_failed", "could not focus the selected text field")
+        element.node.clear_cache()
+        if not state_contains(element.node, Atspi.StateType.FOCUSED):
+            fail("field_focus_failed", "the selected text field does not have focus")
+        check_focus(xid)
+        return {"action": "click", "element_id": element.element_id}
+
     action = safe_call(None, element.node.get_action_iface)
     invoked = False
     if action is not None and action_count(element.node) > 0:

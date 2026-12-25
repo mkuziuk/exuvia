@@ -200,6 +200,8 @@ print -r -- "$MACLAB_LINUX_TEMPLATE_STAGING_NAME" >> "$mock_root/vms"
 cp "$state/template-manifest-linux.json" "$temp/old-manifest"
 cp "$mock_root/vms" "$temp/old-inventory"
 MOCK_LINUX_UPDATE_FAILED=1 expect_exit 2 exuvia template verify --platform linux --replace
+MOCK_LINUX_FOCUS_FAILED=1 expect_exit 2 exuvia template verify --platform linux --replace
+MOCK_LINUX_WRONG_TEXT=1 expect_exit 2 exuvia template verify --platform linux --replace
 cmp "$temp/old-manifest" "$state/template-manifest-linux.json"
 cmp "$temp/old-inventory" "$mock_root/vms"
 replacement_output=$(exuvia template verify --platform linux --replace)

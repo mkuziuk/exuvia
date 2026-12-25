@@ -13,7 +13,7 @@ from gi.repository import GdkPixbuf
 # Limit readback to the known editor and marker in this clean template. Never
 # expose text values in the functional accessibility or recording commands.
 app, window_id = sys.argv[1:]
-if app.lower() != "l3afpad":
+if app.lower() not in {"gnome-text-editor", "l3afpad"}:
     sys.exit(1)
 ui = runpy.run_path("/usr/local/bin/maclab-linux-ui")
 args = argparse.Namespace(app=app, window_title=None, window_id=window_id)

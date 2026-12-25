@@ -93,14 +93,14 @@ Then verify with:
 bin/exuvia template verify --platform linux
 ```
 
-Verification must launch the pinned fixture and prove all of the following before finalizing the immutable template:
+Before activating a template, verification launches the pinned editor and checks the following conditions.
 
-- key-only SSH;
-- an unlocked local `admin` session on `seat0` with `Type=x11`;
-- working user D-Bus and AT-SPI initialization;
-- an inspectable fixture accessibility tree;
-- text input into the fixture;
-- a nonblank pulled PNG at exactly `1440x900`.
+- key-only SSH
+- an unlocked local `admin` session on `seat0` with `Type=x11`
+- working user D-Bus and AT-SPI initialization
+- one identifiable text control in the editor's accessibility tree
+- keyboard focus on that control and a readback of the exact test phrase
+- a `1440x900` display and a nonblank PNG matching the captured editor window's dimensions
 
 The Linux manifest records the pinned source digest, Tart version, OS release, kernel, arm64 architecture, X11 session identity, display size, installed automation-package versions, and live template proof timestamp. Template verification proves template readiness; it is not a substitute for the end-to-end application acceptance described in `docs/acceptance.md`.
 

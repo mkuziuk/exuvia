@@ -84,9 +84,11 @@ elif [[ "$joined" == *'maclab-linux-ui'*'health'* ]]; then
   MOCK_LINUX_FAIL_HEALTH_CAPTURE=${MOCK_LINUX_FAIL_HEALTH_CAPTURE:-0} \
   MOCK_LINUX_FAIL_HEALTH_INPUT=${MOCK_LINUX_FAIL_HEALTH_INPUT:-0} \
     "$MACLAB_HOME/tests/mocks/linux-ui" health
-elif [[ "$joined" == *'/usr/bin/python3 - l3afpad atspi:0/1 '* ]]; then
-  [[ ${MOCK_X64_WRONG_TEXT:-0} == 0 ]] || exit 1
+elif [[ "$joined" == *'/usr/bin/python3 - l3afpad atspi:0/1 '* || "$joined" == *'/usr/bin/python3 - gnome-text-editor atspi:0/1 '* ]]; then
+  [[ ${MOCK_X64_WRONG_TEXT:-0} == 0 && ${MOCK_LINUX_WRONG_TEXT:-0} == 0 ]] || exit 1
   print -r -- '64x48'
+elif [[ "$joined" == *'maclab-linux-ui'*' see --app gnome-text-editor '* ]]; then
+  print -r -- '{"success":true,"data":{"app":"gnome-text-editor","window_id":"atspi:0/1","image_path":"/tmp/maclab-linux-proof.png"}}'
 elif [[ "$joined" == *'maclab-linux-ui'*' see --app l3afpad '* ]]; then
   jq -n --arg app "${MOCK_X64_PROOF_APP:-l3afpad}" \
     '{success:true,data:{app:$app,window_id:"atspi:0/1",image_path:"/tmp/maclab-linux-proof.png"}}'
@@ -97,7 +99,10 @@ elif [[ "$joined" == *'maclab-linux-ui'* ]]; then
       'if .success then .data.image_path = $image | .data.window_id = "atspi:0/1" else . end'
   elif [[ "$joined" == *' windows '* ]]; then
     "$MACLAB_HOME/tests/mocks/linux-ui" windows
+  elif [[ "$joined" == *' search '* ]]; then
+    print -r -- '{"success":true,"data":{"element":{"id":"atspi:0/1/4","role":"text","is_actionable":true}}}'
   elif [[ "$joined" == *' click '* ]]; then
+    [[ ${MOCK_LINUX_FOCUS_FAILED:-0} == 0 ]] || exit 1
     "$MACLAB_HOME/tests/mocks/linux-ui" click
   elif [[ "$joined" == *' type '* ]]; then
     "$MACLAB_HOME/tests/mocks/linux-ui" type

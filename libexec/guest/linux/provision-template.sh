@@ -124,6 +124,7 @@ as_root /usr/bin/env DEBIAN_FRONTEND=noninteractive \
     at-spi2-core \
     python3-gi \
     gir1.2-atspi-2.0 \
+    libglib2.0-bin \
     dbus-x11 \
     scrot \
     imagemagick \
