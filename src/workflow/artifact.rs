@@ -1,42 +1,97 @@
-//! Reject an incompatible application before acquiring a VM. The guest
-//! installer still validates the transferred package before running it.
+//! Identify the private copy once. A report checks the receipt using the same
+//! package rules without opening a possibly rebuilt application.
 
-use crate::{Error, Platform, Result, Run, windows, workflow::LinuxPackage};
+use crate::{Backend, Error, Platform, Result, Run, windows};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-pub fn check_start_artifact(run: &Run, artifact: &Path, app_name: &str) -> Result<()> {
-    let target = run.state()?.checked_target()?;
-    let kind = artifact.symlink_metadata()?.file_type();
-    match target.platform {
-        Platform::Macos => {
-            let ext = artifact.extension().unwrap_or_default();
-            // Staging has already packaged a .app directory as a ZIP.
-            match ext.to_ascii_lowercase().to_str() {
-                Some("dmg" | "zip") if kind.is_file() => (),
-                _ => return Err(Error::blocked("expected an app bundle, DMG or ZIP")),
-            }
-        }
-        _ if !kind.is_file() => return Err(Error::blocked("expected a regular artifact")),
-        Platform::Windows => {
-            windows::check_artifact(artifact, app_name, target.backend)?;
-        }
-        Platform::Linux => {
-            let package = LinuxPackage::from_path(artifact)?;
-            let arch = match package {
-                LinuxPackage::Deb => deb_architecture(artifact)?,
-                LinuxPackage::AppImage => {
-                    appimage_architecture(File::open(artifact)?, run.linux_x64)?.into()
-                }
-            };
-            if !package.accepts(target.backend, run.linux_x64, &arch) {
-                return Err(Error::blocked("incompatible Linux artifact architecture"));
-            }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Format {
+    Bundle,
+    Zip,
+    Dmg,
+    Deb,
+    AppImage,
+    Msi,
+    Exe,
+}
+
+impl Format {
+    pub fn from_path(platform: Platform, source: &Path) -> Result<Self> {
+        let extension = source.extension().unwrap_or_default();
+        match (platform, extension.to_ascii_lowercase().to_str()) {
+            (Platform::Macos, Some("app")) if extension == "app" => Ok(Self::Bundle),
+            (Platform::Macos, Some("zip")) => Ok(Self::Zip),
+            (Platform::Macos, Some("dmg")) => Ok(Self::Dmg),
+            (Platform::Linux, Some("deb")) => Ok(Self::Deb),
+            (Platform::Linux, Some("appimage")) => Ok(Self::AppImage),
+            (Platform::Windows, Some("msi")) => Ok(Self::Msi),
+            (Platform::Windows, Some("exe")) => Ok(Self::Exe),
+            _ => Err(Error::blocked(format!(
+                "unsupported {platform} artifact type"
+            ))),
         }
     }
-    Ok(())
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Bundle | Self::Zip => "zip",
+            Self::Dmg => "dmg",
+            Self::Deb => "deb",
+            Self::AppImage => "AppImage",
+            Self::Msi => "msi",
+            Self::Exe => "exe",
+        }
+    }
+
+    pub fn inspect(
+        self,
+        run: &Run,
+        payload: &Path,
+        app: &str,
+        before_boot: bool,
+    ) -> Result<Option<String>> {
+        if !payload.symlink_metadata()?.is_file() {
+            return Err(Error::blocked("expected a regular staged artifact"));
+        }
+        // Native standalone Linux installs rely on the guest package tools.
+        // Combined starts and translated installs reject unsupported CPUs early.
+        match self {
+            Self::Deb | Self::AppImage if before_boot || run.linux_x64 => {
+                let arch = if self == Self::Deb {
+                    deb_architecture(payload)?
+                } else {
+                    appimage_architecture(File::open(payload)?, run.linux_x64)?.into()
+                };
+                if !self.accepts_linux(run.backend, run.linux_x64, &arch) {
+                    return Err(Error::blocked("incompatible Linux artifact architecture"));
+                }
+                Ok(Some(arch))
+            }
+            Self::Exe | Self::Msi => windows::inspect(self, payload, app, run.backend),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn agrees(self, host: &str, guest: &str) -> bool {
+        host == guest
+            || (self == Self::AppImage
+                && matches!((host, guest), ("aarch64", "arm64") | ("x86_64", "amd64")))
+    }
+
+    pub fn accepts_linux(self, backend: Backend, translated: bool, architecture: &str) -> bool {
+        matches!(
+            (backend, translated, self, architecture),
+            (Backend::Tart, true, Self::Deb, "amd64")
+                | (Backend::Tart, true, Self::AppImage, "x86_64")
+                | (Backend::Tart, false, Self::Deb, "arm64" | "all")
+                | (Backend::Tart, false, Self::AppImage, "arm64" | "aarch64")
+                | (Backend::Kvm, false, Self::Deb, "amd64" | "all")
+                | (Backend::Kvm, false, Self::AppImage, "amd64" | "x86_64")
+        )
+    }
 }
 
 // bsdtar understands both the outer Debian archive and the compressed
@@ -89,6 +144,15 @@ fn appimage_architecture(mut file: impl Read, translated: bool) -> Result<&'stat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_equivalent_elf_machine_names_may_differ() {
+        assert!(Format::AppImage.agrees("aarch64", "arm64"));
+        assert!(Format::AppImage.agrees("x86_64", "amd64"));
+        assert!(!Format::AppImage.agrees("aarch64", "amd64"));
+        assert!(!Format::Deb.agrees("all", "arm64"));
+        assert!(!Format::Exe.agrees("arm64", "x64"));
+    }
 
     #[test]
     fn appimage_architecture_and_signature_are_checked_independently() {

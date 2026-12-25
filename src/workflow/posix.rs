@@ -1,28 +1,20 @@
 //! Host staging and evidence. Installation itself belongs to the guest helpers.
 
-use std::path::Path;
+use super::Format;
 
 use crate::{
-    Backend, Error, InstallReceipt, Platform, Result, Run, StagedArtifact, atomic_write, env_or,
-    safe_name, safe_relative, transport, workflow,
+    Backend, Error, InstallReceipt, Result, Run, StagedArtifact, atomic_write, env_or, safe_name,
+    safe_relative, transport, workflow,
 };
 
 const STAGING: &str = "/tmp/maclab-artifacts";
 
-pub fn install(run: &Run, artifact: StagedArtifact, app_name: &str) -> Result<InstallReceipt> {
-    match run.platform {
-        Platform::Macos => macos(run, artifact, app_name),
-        Platform::Linux => linux(run, artifact, app_name),
-        Platform::Windows => Err(Error::blocked("unsupported installer target")),
-    }
-}
-
-fn stage(run: &Run, staged: &mut StagedArtifact, extension: &str) -> Result<(String, String)> {
+fn stage(run: &Run, staged: &mut StagedArtifact) -> Result<(String, String)> {
     // An earlier SCP may outlive the controller. Never let it write to
     // the file another attempt is about to verify or install. Keep the
     // basename stable because the AppImage installer derives its token from it.
     let directory = format!("{STAGING}/{}", uuid::Uuid::new_v4().simple());
-    let remote = format!("{directory}/artifact.{extension}");
+    let remote = format!("{directory}/artifact.{}", staged.format.extension());
     transport::remote(run, &["/bin/mkdir", "-p", &directory])
         .map_err(|_| Error::blocked("could not prepare the artifact staging directory"))?;
     transport::push(run, &staged.payload, &remote)?;
@@ -58,25 +50,10 @@ fn execute(run: &Run, staged: &StagedArtifact, args: &[&str]) -> Result<String> 
     String::from_utf8(log).map_err(|_| Error::blocked("installer returned invalid UTF-8"))
 }
 
-fn macos(run: &Run, mut staged: StagedArtifact, app_name: &str) -> Result<InstallReceipt> {
-    let extension = match staged
-        .payload
-        .extension()
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .to_str()
-    {
-        Some("zip") => "zip",
-        Some("dmg") => "dmg",
-        _ => {
-            return Err(Error::blocked(
-                "expected a macOS application bundle, ZIP or DMG",
-            ));
-        }
-    };
-    let (directory, remote) = stage(run, &mut staged, extension)?;
-    let guest_name = if app_name.is_empty() && staged.source.extension().is_some_and(|s| s == "app")
-    {
+pub(super) fn macos(run: &Run, mut staged: StagedArtifact) -> Result<InstallReceipt> {
+    let (directory, remote) = stage(run, &mut staged)?;
+    let app_name = staged.app_name.as_str();
+    let guest_name = if app_name.is_empty() && staged.format == Format::Bundle {
         staged
             .source
             .file_stem()
@@ -132,37 +109,7 @@ fn mach_architecture(output: &str) -> &'static str {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LinuxPackage {
-    Deb,
-    AppImage,
-}
-
-impl LinuxPackage {
-    pub fn from_path(artifact: &Path) -> Result<Self> {
-        let extension = artifact
-            .extension()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        match extension.to_str() {
-            Some("deb") => Ok(Self::Deb),
-            Some("appimage") => Ok(Self::AppImage),
-            _ => Err(Error::blocked("unsupported Linux artifact type")),
-        }
-    }
-
-    pub fn accepts(self, backend: Backend, translated: bool, architecture: &str) -> bool {
-        matches!(
-            (backend, translated, self, architecture),
-            (Backend::Tart, true, Self::Deb, "amd64")
-                | (Backend::Tart, true, Self::AppImage, "x86_64")
-                | (Backend::Tart, false, Self::Deb, "arm64" | "all")
-                | (Backend::Tart, false, Self::AppImage, "arm64" | "aarch64")
-                | (Backend::Kvm, false, Self::Deb, "amd64" | "all")
-                | (Backend::Kvm, false, Self::AppImage, "amd64" | "x86_64")
-        )
-    }
-
+impl Format {
     fn accepts_token(self, token: &str) -> bool {
         match self {
             Self::Deb => token.strip_prefix("desktop:").is_some_and(|id| {
@@ -175,38 +122,34 @@ impl LinuxPackage {
                 .strip_prefix("exec:/opt/maclab/apps/")
                 .and_then(|name| name.strip_suffix(".AppImage"))
                 .is_some_and(|stem| safe_name(stem, 128)),
+            _ => false,
         }
     }
 }
 
-fn linux(run: &Run, mut staged: StagedArtifact, app_name: &str) -> Result<InstallReceipt> {
-    let package = LinuxPackage::from_path(&staged.payload)?;
-    let extension = match package {
-        LinuxPackage::Deb => "deb",
-        LinuxPackage::AppImage => "AppImage",
-    };
+pub(super) fn linux(run: &Run, mut staged: StagedArtifact) -> Result<InstallReceipt> {
     let installer = env_or(
         "MACLAB_LINUX_INSTALLER",
         "/usr/local/libexec/maclab/install-artifact.sh",
     );
-    if run.linux_x64 {
-        workflow::check_start_artifact(run, &staged.payload, app_name)?;
-    }
-    let (_, remote) = stage(run, &mut staged, extension)?;
-    let mut args = vec![installer.as_str(), &remote, app_name];
+    let (_, remote) = stage(run, &mut staged)?;
+    let mut args = vec![installer.as_str(), &remote, &staged.app_name];
     if run.linux_x64 {
         args.push("--linux-x64");
     }
 
     let output = execute(run, &staged, &args)?;
     let token = workflow::installed_field(&output, "INSTALLED_APP=")?;
-    if !package.accepts_token(token) {
+    if !staged.format.accepts_token(token) {
         return Err(Error::blocked(
             "Linux installer did not return a deterministic launch token",
         ));
     }
     let architecture = workflow::installed_field(&output, "ARCHITECTURE=")?;
-    if !package.accepts(run.backend, run.linux_x64, architecture) {
+    if !staged
+        .format
+        .accepts_linux(run.backend, run.linux_x64, architecture)
+    {
         return Err(Error::blocked(
             "Linux installer returned an incompatible artifact architecture",
         ));
@@ -226,36 +169,41 @@ fn linux(run: &Run, mut staged: StagedArtifact, app_name: &str) -> Result<Instal
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Platform;
+    use std::path::Path;
 
     #[test]
     fn linux_package_selection_uses_the_final_extension() {
-        use LinuxPackage::{AppImage, Deb};
+        use Format::{AppImage, Deb};
         for (path, expected) in [
             ("A.DEB", Deb),
             ("B.AppImage", AppImage),
             ("c.appimage", AppImage),
         ] {
-            assert_eq!(LinuxPackage::from_path(Path::new(path)).unwrap(), expected);
+            assert_eq!(
+                Format::from_path(Platform::Linux, Path::new(path)).unwrap(),
+                expected
+            );
         }
-        assert!(LinuxPackage::from_path(Path::new("other.deb.zip")).is_err());
+        assert!(Format::from_path(Platform::Linux, Path::new("other.deb.zip")).is_err());
     }
 
     #[test]
     fn translation_cannot_be_confused_with_native_guest_architectures() {
-        use LinuxPackage::{AppImage, Deb};
-        assert!(Deb.accepts(Backend::Tart, false, "all"));
-        assert!(!Deb.accepts(Backend::Tart, true, "all"));
-        assert!(Deb.accepts(Backend::Tart, true, "amd64"));
-        assert!(!Deb.accepts(Backend::Kvm, true, "amd64"));
-        assert!(!AppImage.accepts(Backend::Tart, false, "x86_64"));
-        assert!(!AppImage.accepts(Backend::Tart, true, "amd64"));
-        assert!(AppImage.accepts(Backend::Tart, true, "x86_64"));
-        assert!(AppImage.accepts(Backend::Kvm, false, "amd64"));
+        use Format::{AppImage, Deb};
+        assert!(Deb.accepts_linux(Backend::Tart, false, "all"));
+        assert!(!Deb.accepts_linux(Backend::Tart, true, "all"));
+        assert!(Deb.accepts_linux(Backend::Tart, true, "amd64"));
+        assert!(!Deb.accepts_linux(Backend::Kvm, true, "amd64"));
+        assert!(!AppImage.accepts_linux(Backend::Tart, false, "x86_64"));
+        assert!(!AppImage.accepts_linux(Backend::Tart, true, "amd64"));
+        assert!(AppImage.accepts_linux(Backend::Tart, true, "x86_64"));
+        assert!(AppImage.accepts_linux(Backend::Kvm, false, "amd64"));
     }
 
     #[test]
     fn linux_tokens_are_bound_to_the_installer_contract() {
-        use LinuxPackage::{AppImage, Deb};
+        use Format::{AppImage, Deb};
         assert!(Deb.accepts_token("desktop:Stock Tracker"));
         assert!(!Deb.accepts_token("desktop:../outside"));
         assert!(AppImage.accepts_token("exec:/opt/maclab/apps/App.AppImage"));

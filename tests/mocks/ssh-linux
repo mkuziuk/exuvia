@@ -118,9 +118,10 @@ elif [[ "$joined" == *'scrot'* ]]; then
   fi
 elif [[ "$joined" == *'install-artifact.sh'* ]]; then
   # The remote artifact path and optional app name are the final arguments.
-  artifact=""
+  # Native start fixtures package an architecture-independent DEB.
+  arch=arm64
   case "$joined" in
-    *.deb*) artifact=/tmp/maclab-artifacts/fixture.deb ;;
+    *.deb*) artifact=/tmp/maclab-artifacts/fixture.deb; arch=all ;;
     *.AppImage*) artifact=/tmp/maclab-artifacts/Fixture.AppImage ;;
     *) artifact=/tmp/maclab-artifacts/unsupported ;;
   esac
@@ -133,7 +134,7 @@ elif [[ "$joined" == *'install-artifact.sh'* ]]; then
     print -r -- "ARCHITECTURE=${MOCK_LINUX_INSTALL_ARCH:-$arch}"
     exit 0
   fi
-  MOCK_LINUX_INSTALL_ARCH=${MOCK_LINUX_INSTALL_ARCH:-arm64} \
+  MOCK_LINUX_INSTALL_ARCH=${MOCK_LINUX_INSTALL_ARCH:-$arch} \
     "$MACLAB_HOME/tests/mocks/linux-installer" "$artifact" 'Maclab Fixture'
 elif [[ "$joined" == *'/etc/os-release'* ]]; then
   if [[ "$joined" == *'xdotool'*'mousemove_relative'*'--sync'* ]]; then

@@ -1,7 +1,8 @@
 use super::{GUEST_ROOT, INSTALLER, absolute_path, helper, helpers::powershell};
 use crate::{
     Backend, Error, InstallReceipt, Result, Run, StagedArtifact, atomic_write, safe_name,
-    safe_relative, transport, workflow::installed_field,
+    safe_relative, transport,
+    workflow::{Format, installed_field},
 };
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -21,8 +22,11 @@ struct Installed<'a> {
 }
 
 /// Installation and subsequent reports require the same package and CPU.
-pub fn emulation(backend: Backend, extension: &str, kind: &str, arch: &str) -> Option<bool> {
-    if !matches!((extension, kind), ("exe", "portable-exe") | ("msi", "msi")) {
+pub fn emulation(backend: Backend, format: Format, kind: &str, arch: &str) -> Option<bool> {
+    if !matches!(
+        (format, kind),
+        (Format::Exe, "portable-exe") | (Format::Msi, "msi")
+    ) {
         return None;
     }
     match (backend, arch) {
@@ -32,11 +36,11 @@ pub fn emulation(backend: Backend, extension: &str, kind: &str, arch: &str) -> O
     }
 }
 
-fn parse_install<'a>(output: &'a str, extension: &str, backend: Backend) -> Result<Installed<'a>> {
+fn parse_install(output: &str, format: Format, backend: Backend) -> Result<Installed<'_>> {
     let path = installed_field(output, "INSTALLED_APP=")?;
     let kind = installed_field(output, "ARTIFACT_TYPE=")?;
     let arch = installed_field(output, "ARTIFACT_ARCHITECTURE=")?;
-    let emulated = emulation(backend, extension, kind, arch).ok_or_else(|| {
+    let emulated = emulation(backend, format, kind, arch).ok_or_else(|| {
         Error::blocked("Windows installer returned an incompatible package or architecture")
     })?;
     if !path.to_ascii_lowercase().ends_with(".exe") || !absolute_path(path) {
@@ -156,37 +160,26 @@ fn check_pe(mut file: impl Read + Seek, x64_only: bool) -> Result<&'static str> 
     entry_backed.then_some(architecture).ok_or_else(invalid)
 }
 
-pub enum Artifact {
-    Msi,
-    Portable(&'static str),
-}
-
-/// Shared by the pre-boot check for start and the standalone install command.
-pub fn check_artifact(artifact: &Path, app_name: &str, backend: Backend) -> Result<Artifact> {
-    let extension = artifact
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    match extension.as_str() {
-        "exe" if safe_name(app_name, 64) => {
-            check_pe(File::open(artifact)?, backend == Backend::Kvm).map(Artifact::Portable)
+pub fn inspect(
+    format: Format,
+    artifact: &Path,
+    app_name: &str,
+    backend: Backend,
+) -> Result<Option<String>> {
+    match format {
+        Format::Exe if safe_name(app_name, 64) => {
+            check_pe(File::open(artifact)?, backend == Backend::Kvm).map(|arch| Some(arch.into()))
         }
-        "exe" => Err(Error::blocked(
+        Format::Exe => Err(Error::blocked(
             "portable Windows EXE requires an explicit safe --app-name",
         )),
-        "msi" if app_name.is_empty() || safe_name(app_name, 64) => Ok(Artifact::Msi),
-        "msi" => Err(Error::blocked("unsafe Windows --app-name")),
-        _ => Err(Error::blocked("unsupported Windows artifact type")),
+        Format::Msi if app_name.is_empty() || safe_name(app_name, 64) => Ok(None),
+        _ => Err(Error::blocked("unsafe Windows --app-name")),
     }
 }
 
-pub fn install(run: &Run, mut staged: StagedArtifact, app_name: &str) -> Result<InstallReceipt> {
-    let package = check_artifact(&staged.payload, app_name, run.backend)?;
-    let extension = match package {
-        Artifact::Msi => "msi",
-        Artifact::Portable(_) => "exe",
-    };
+pub fn install(run: &Run, mut staged: StagedArtifact) -> Result<InstallReceipt> {
+    let extension = staged.format.extension();
     let sensitive = run.secret_bearing()?;
     let installer = helper(run, INSTALLER)?;
     let root = format!(r"{GUEST_ROOT}\runs\{}", run.id);
@@ -203,6 +196,7 @@ pub fn install(run: &Run, mut staged: StagedArtifact, app_name: &str) -> Result<
         staged.verify(&actual.trim().to_ascii_lowercase(), &remote)?;
     }
 
+    let app_name = staged.app_name.as_str();
     let mut args = vec![&installer, "-RunId", &run.id, "-Artifact", &remote];
     if !app_name.is_empty() {
         args.extend(["-AppName", app_name]);
@@ -212,7 +206,7 @@ pub fn install(run: &Run, mut staged: StagedArtifact, app_name: &str) -> Result<
 
     // Keep the run-scoped MSI log even when resolution or the installer
     // fails. Credentials disable this evidence, including on later installs.
-    if extension == "msi" && !sensitive {
+    if staged.format == Format::Msi && !sensitive {
         let _ = crate::collect::msi_log(run, &format!(r"{root}\install\msiexec.log"));
     }
     let output = output?;
@@ -234,13 +228,8 @@ pub fn install(run: &Run, mut staged: StagedArtifact, app_name: &str) -> Result<
         kind,
         arch,
         emulated,
-    } = parse_install(text, extension, run.backend)?;
-    if let Artifact::Portable(machine) = package {
-        if machine != arch {
-            return Err(Error::blocked(
-                "guest EXE architecture differs from the host PE header",
-            ));
-        }
+    } = parse_install(text, staged.format, run.backend)?;
+    if staged.format == Format::Exe {
         // The helper strips one optional .exe suffix, then appends .exe
         // under this run's apps directory. No other path can be its output.
         let name = if app_name.to_ascii_lowercase().ends_with(".exe") {
@@ -391,10 +380,12 @@ mod tests {
         let output =
             format!("INSTALLED_APP={path}\r\nARTIFACT_TYPE=msi\r\nARTIFACT_ARCHITECTURE=x64\r\n");
         assert_eq!(
-            parse_install(&output, "msi", Backend::Fusion).unwrap().path,
+            parse_install(&output, Format::Msi, Backend::Fusion)
+                .unwrap()
+                .path,
             path
         );
-        assert!(parse_install(&output, "exe", Backend::Fusion).is_err());
+        assert!(parse_install(&output, Format::Exe, Backend::Fusion).is_err());
         for invalid in [
             output.replace("x64", "x86"),
             output.replace(path, "Demo.exe"),
@@ -403,7 +394,7 @@ mod tests {
             output.replace(path, r"C:\Temp\Demo.cmd"),
             format!("{output}ARTIFACT_ARCHITECTURE=arm64\r\n"),
         ] {
-            assert!(parse_install(&invalid, "msi", Backend::Fusion).is_err());
+            assert!(parse_install(&invalid, Format::Msi, Backend::Fusion).is_err());
         }
     }
 }

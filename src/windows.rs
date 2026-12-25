@@ -11,7 +11,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
 pub use helpers::{Helper, helper, ship_helpers};
-pub use install::{check_artifact, emulation, install};
+pub use install::{emulation, inspect, install};
 pub use normalize::normalize;
 pub use readiness::{prepare_console, readiness};
 pub(crate) use ui::{Window, ui};

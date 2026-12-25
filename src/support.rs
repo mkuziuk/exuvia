@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use crate::{Error, Result, Run};
+use crate::{Error, Result, Run, Status, workflow::Format};
 
 pub fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
@@ -81,6 +81,9 @@ fn package_app(source: &Path, zip: &Path) -> Result<()> {
 pub struct StagedArtifact {
     pub source: PathBuf,
     pub payload: PathBuf,
+    pub format: Format,
+    pub app_name: String,
+    host_architecture: Option<String>,
     _staging: tempfile::TempDir,
     started_at: String,
     digest: String,
@@ -98,11 +101,11 @@ pub struct InstallReceipt {
 }
 
 impl StagedArtifact {
-    pub fn new(run: &Run, source: &Path) -> Result<Self> {
+    pub fn new(run: &Run, source: &Path, app_name: &str) -> Result<Self> {
         // A disconnected SSH client cannot cancel an installer that is
         // already running in the guest. Do not even replace its input file.
-        if run
-            .state()?
+        let state = run.state()?;
+        if state
             .install_pending
             .is_some_and(|attempt| !attempt.installer_exited)
         {
@@ -118,10 +121,9 @@ impl StagedArtifact {
             )));
         }
         let kind = source.symlink_metadata()?.file_type();
-        let bundle = run.platform == crate::Platform::Macos
-            && kind.is_dir()
-            && source.extension().is_some_and(|s| s == "app");
-        if !bundle && !kind.is_file() {
+        let format = Format::from_path(run.platform, source)?;
+        let bundle = format == Format::Bundle;
+        if (bundle && !kind.is_dir()) || (!bundle && !kind.is_file()) {
             return Err(Error::blocked(
                 "expected a regular, non-symlink artifact or macOS app bundle",
             ));
@@ -142,8 +144,16 @@ impl StagedArtifact {
             fs::copy(&source, &copy)?;
             copy
         };
+        let before_boot = state.status == Status::Created;
+        if before_boot || run.linux_x64 {
+            run.state()?.checked_target()?;
+        }
+        let host_architecture = format.inspect(run, &payload, app_name, before_boot)?;
         Ok(Self {
             source,
+            format,
+            host_architecture,
+            app_name: app_name.to_owned(),
             started_at,
             digest: sha256_file(&payload)?,
             payload,
@@ -196,8 +206,17 @@ impl StagedArtifact {
     }
 
     pub fn publish(self, run: &Run, receipt: InstallReceipt) -> Result<InstallReceipt> {
+        if self
+            .host_architecture
+            .as_deref()
+            .is_some_and(|arch| !self.format.agrees(arch, &receipt.architecture))
+        {
+            return Err(Error::blocked(
+                "guest architecture differs from the staged artifact",
+            ));
+        }
         let artifact = checked_path(&self.source)?;
-        let source = if artifact.ends_with(".app") {
+        let source = if self.format == Format::Bundle {
             "artifact.zip"
         } else {
             artifact

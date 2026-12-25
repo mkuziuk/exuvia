@@ -193,6 +193,16 @@ expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Unconfirmed
 jq -e '.status == "deleted" and .outcome == "BLOCKED"' "$(state_path "$id")" >/dev/null
 expect_exit 2 exuvia report --run-id "$id" --status PASS_WITH_RETRY --summary Unconfirmed
 
+# A valid native CPU token is not proof of this package. The staged DEB
+# declares "all". A contradictory installer reply cannot authorize launch.
+id=$(new_run_for linux inconsistent-deb)
+MOCK_LINUX_INSTALL_ARCH=arm64 expect_exit 2 exuvia start --run-id "$id" --artifact "$temp/all.deb"
+jq -e '.install_pending.installer_exited and (.installed_app or .artifact_sha256 or .app_launched | not)' \
+  "$(state_path "$id")" >/dev/null
+[[ ! -e "$(result_for "$id")/install/artifact.sha256" ]]
+expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Unconfirmed
+jq -e '.status == "deleted" and .outcome == "BLOCKED"' "$(state_path "$id")" >/dev/null
+
 # A signal while installing or launching must tear down the acquired guest.
 # Preserve the signal status even when deletion fails and requires recovery.
 for stage signal code in install TERM 143 launch INT 130 launch HUP 129; do

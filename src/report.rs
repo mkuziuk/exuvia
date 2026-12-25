@@ -266,31 +266,27 @@ fn artifact_matches(s: &RunState, target: &crate::Target) -> bool {
     let (Some(file), Some(arch)) = (&s.artifact, s.artifact_architecture.as_deref()) else {
         return false;
     };
-    let path = Path::new(file);
-    match target.platform {
-        Platform::Macos => {
+    use crate::workflow::Format;
+    let Ok(format) = Format::from_path(target.platform, Path::new(file)) else {
+        return false;
+    };
+    match format {
+        Format::Bundle | Format::Zip | Format::Dmg => {
             // Script-based apps need not contain a Mach-O executable.
             matches!(arch, "" | "arm64" | "x86_64" | "universal")
                 && s.artifact_type.is_none()
                 && s.x64_emulated_smoke.is_none()
         }
-        Platform::Linux => {
+        Format::Deb | Format::AppImage => {
             let translated = s.linux_x64.unwrap_or_default();
             s.artifact_type.is_none()
                 && s.x64_emulated_smoke == translated.then_some(true)
-                && crate::workflow::LinuxPackage::from_path(path)
-                    .is_ok_and(|package| package.accepts(target.backend, translated, arch))
+                && format.accepts_linux(target.backend, translated, arch)
         }
-        Platform::Windows => {
-            let extension = path.extension().unwrap_or_default().to_ascii_lowercase();
+        Format::Msi | Format::Exe => {
             let kind = s.artifact_type.as_deref().unwrap_or_default();
-            crate::windows::emulation(
-                target.backend,
-                extension.to_str().unwrap_or_default(),
-                kind,
-                arch,
-            )
-            .is_some_and(|emulated| s.x64_emulated_smoke == Some(emulated))
+            crate::windows::emulation(target.backend, format, kind, arch)
+                .is_some_and(|emulated| s.x64_emulated_smoke == Some(emulated))
         }
     }
 }

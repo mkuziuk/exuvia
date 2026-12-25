@@ -6,9 +6,8 @@ mod checkpoint;
 mod macos;
 mod posix;
 
-pub use artifact::check_start_artifact;
+pub use artifact::Format;
 pub use checkpoint::{checkpoint_name, observe, pull_png};
-pub use posix::LinuxPackage;
 
 use crate::{
     Error, InstallReceipt, Outcome, Platform, Result, Run, StagedArtifact, Status, atomic_write,
@@ -22,25 +21,25 @@ use serde_json::Value;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-pub fn install(run: &Run, artifact: StagedArtifact, app: &str) -> Result<InstallReceipt> {
+pub fn install(run: &Run, artifact: StagedArtifact) -> Result<InstallReceipt> {
     run.check_guest(&run.state()?)?;
-    match run.platform {
-        Platform::Windows => windows::install(run, artifact, app),
-        Platform::Macos | Platform::Linux => posix::install(run, artifact, app),
+    match artifact.format {
+        Format::Msi | Format::Exe => windows::install(run, artifact),
+        Format::Bundle | Format::Zip | Format::Dmg => posix::macos(run, artifact),
+        Format::Deb | Format::AppImage => posix::linux(run, artifact),
     }
 }
 
 pub fn start(run: &Run, state: &RunState, artifact: &Path, app_name: &str) -> Result<()> {
     run.startup_identity(state)?;
-    let artifact = StagedArtifact::new(run, artifact)?;
-    check_start_artifact(run, &artifact.payload, app_name)?;
+    let artifact = StagedArtifact::new(run, artifact, app_name)?;
     check_interrupted()?;
     lifecycle::up(run, &run.state()?, lifecycle::Startup::Application)?;
 
     // A normal installer/driver failure leaves the guest available for
     // inspection. A signal ends this controller's work, so tear down the
     // acquired guest even when a subprocess returned its own error first.
-    let launch = install_and_launch(run, artifact, app_name);
+    let launch = install_and_launch(run, artifact);
     let mut failure = match check_interrupted() {
         Err(interrupted) => interrupted,
         Ok(()) => match confirm_start(run, &launch?) {
@@ -67,13 +66,13 @@ fn confirm_start(run: &Run, app: &str) -> Result<()> {
     check_interrupted()
 }
 
-fn install_and_launch(run: &Run, artifact: StagedArtifact, app_name: &str) -> Result<String> {
+fn install_and_launch(run: &Run, artifact: StagedArtifact) -> Result<String> {
     if run.platform == Platform::Macos {
         macos::setup(run, macos::Stage::Desktop)?;
     }
 
     check_interrupted()?;
-    let installed = install(run, artifact, app_name);
+    let installed = install(run, artifact);
     check_interrupted()?;
     let token = installed
         .map_err(|error| Error::blocked(format!("installation failed: {error}")))?

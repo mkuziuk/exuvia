@@ -520,8 +520,8 @@ impl Command {
             }
             Self::Install(arg) => {
                 let run = guest(&arg.run_id)?;
-                let artifact = crate::StagedArtifact::new(&run, &arg.artifact)?;
-                let receipt = install(&run, artifact, &arg.app_name)?;
+                let artifact = crate::StagedArtifact::new(&run, &arg.artifact, &arg.app_name)?;
+                let receipt = install(&run, artifact)?;
                 io::stdout().write_all(receipt.output.as_bytes())?;
             }
             Self::Exec { run_id, command } => {
