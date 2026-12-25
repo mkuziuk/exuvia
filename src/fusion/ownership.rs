@@ -306,7 +306,7 @@ pub fn down(run: &Run, keep: bool) -> Result<()> {
         fusion.stop(run, &vmx, &log)?;
         verify()?;
         if !keep {
-            fusion.close_console(&vmx);
+            fusion.close_console(&vmx, &log);
         }
         // Repeat the proofs after the optional console operation. No decision
         // to delete is based on the exit status of a stop request.

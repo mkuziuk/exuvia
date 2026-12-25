@@ -13,15 +13,21 @@ platform_test_setup
 {
   cat "$MACLAB_HOME/libexec/close-fusion-window.js"
   cat <<'JS'
-function attribute(window, key) { return window[key] || null }
+function attribute(window, key) {
+    return key === 'AXWindows' ? window.next() : window[key] || null
+}
+function pressClose(window) { window.presses = (window.presses || 0) + 1 }
 function run() {
     const vmx = '/test #1/.staging/Windows.vmwarevm/Windows.vmx'
     const url = 'file:///test%20%231/.staging/Windows.vmwarevm'
     function window(doc, role = 'AXStandardWindow') {
         return {AXTitle: $('Windows'), AXDocument: $(doc), AXSubrole: $(role)}
     }
+    function list(...items) {
+        return {count: items.length, objectAtIndex: i => items[i], containsObject: w => items.includes(w)}
+    }
     function select(path, ...items) {
-        return consoleWindow({count: items.length, objectAtIndex: i => items[i]}, path)
+        return consoleWindow(list(...items), path)
     }
     const live = window(url.replace('/.staging', ''))
     const staged = window(url + '/')
@@ -30,9 +36,40 @@ function run() {
         select('/run/Windows.vmx', staged, clone) !== clone ||
         select(vmx, live, window(url, 'AXDialog'), clone) !== null)
         throw Error('Wrong Fusion window selected')
-    try { select(vmx, staged, window(url)) }
-    catch (error) { if (error.message === 'Ambiguous Fusion console') return }
-    throw Error('Duplicate Fusion windows were not rejected')
+    function fails(action, reason) {
+        try { action() }
+        catch (error) { if (error.message.includes(reason)) return; throw error }
+        throw Error('Expected failure: ' + reason)
+    }
+    fails(() => select(vmx, staged, window(url)), 'Ambiguous')
+    // Fusion can expose the bundle as the console's URL rather than a document.
+    const byURL = {AXIdentifier: $('PLFSMWindow'), AXSubrole: $('AXStandardWindow'),
+        AXURL: $.NSURL.URLWithString(url)}
+    if (select(vmx, {AXSubrole: $('AXStandardWindow')}, byURL) !== byURL ||
+        select(vmx, {...byURL, AXIdentifier: $('Other')}, {...byURL, AXDocument: live.AXDocument}))
+        throw Error('The URL fallback did not respect console identity')
+    const sequence = [list(live), list(live, staged), list(live, staged), list(live)]
+    const result = closeConsole({next: () => sequence.shift()}, vmx)
+    if (result !== 'Closed Fusion console' || sequence.length || staged.presses !== 1 || live.presses)
+        throw Error('An AXPress alone cannot confirm console closure')
+    const original = list(clone)
+    const path = '/run/Windows.vmx'
+    if (closeConsole({next: () => list(live)}, path) !== 'No matching Fusion console')
+        throw Error('Unexpected console result')
+    fails(() => closeConsole({next: () => null}, path), 'inspect')
+    fails(() => closeConsole({next: () => original}, path), 'still open')
+    if (clone.presses !== 1 || live.presses) throw Error('Unexpected repeat press')
+    const lostDocument = window('file:///run/Windows.vmx')
+    const changing = {next() {
+        if (lostDocument.presses) delete lostDocument.AXDocument
+        return list(lostDocument)
+    }}
+    fails(() => closeConsole(changing, path), 'still open')
+    const replacement = window('file:///run/Windows.vmx')
+    const reloaded = [list(clone), list(replacement), list()]
+    if (closeConsole({next: () => reloaded.shift()}, path) !== 'Closed Fusion console' ||
+        reloaded.length || replacement.presses)
+        throw Error('A replacement console must not be clicked or ignored')
 }
 JS
 } | /usr/bin/osascript -l JavaScript -
@@ -46,7 +83,8 @@ cat > "$MACLAB_OSASCRIPT_BIN" <<'SH'
 [[ -f "$4" ]] || exit 1
 grep -Fxq "$4" "$MOCK_MACLAB_ROOT/vmcli-powered" && exit 1
 print -r -- "$4" >> "$MOCK_MACLAB_ROOT/close-requests"
-exit 1
+[[ -e "$MOCK_MACLAB_ROOT/allow-close" ]] || exit 1
+print -r -- 'Closed Fusion console'
 SH
 chmod +x "$MACLAB_OSASCRIPT_BIN"
 
@@ -116,8 +154,10 @@ vmx=$(prepare_windows_clone fusion-delete)
 : > "$mock_root/tart-commands"
 : > "$mock_root/vmrun-commands"
 : > "$mock_root/vmcli-commands"
-exuvia cleanup --run-id fusion-delete >/dev/null
+exuvia cleanup --run-id fusion-delete >/dev/null 2>"$temp/console-warning"
+assert_file_contains "$temp/console-warning" 'could not verify the Fusion console closed'
 [[ $(<"$mock_root/close-requests") == "$vmx" ]]
+assert_file_contains "$(result_for fusion-delete)/cleanup.log" 'Fusion console closure unverified'
 assert_file_contains "$mock_root/vmcli-commands" \
   "$vmx Power Stop --opType requireSoft"
 assert_file_contains "$mock_root/vmcli-commands" "$vmx Power query"
@@ -129,6 +169,12 @@ expect_exit 1 /usr/bin/grep -Fxq "$vmx" "$mock_root/vmcli-powered"
 [[ $(/usr/bin/jq -r .status "$(state_path fusion-delete)") == deleted ]]
 [[ ! -e "$state/active/windows" ]]
 [[ ! -s "$mock_root/tart-commands" ]]
+
+touch "$mock_root/allow-close"
+vmx=$(prepare_windows_clone fusion-closed)
+exuvia cleanup --run-id fusion-closed >/dev/null
+assert_file_contains "$(result_for fusion-closed)/cleanup.log" 'Closed Fusion console'
+[[ ! -e "${vmx:h}" && ! -e "$state/active/windows" ]]
 
 # A hung read must return control with the reservation intact. In particular,
 # vmrun can stall after the VMX is gone but before deletion has been proved.

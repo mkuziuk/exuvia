@@ -3,6 +3,7 @@
 
 use super::Fusion;
 use crate::{Error, Result, checked_path, env_or, transport};
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -153,8 +154,8 @@ impl Fusion<'_> {
 
     // The guest is already off. A permission prompt or a stuck UI must
     // never delay cleanup indefinitely or close another VM's console.
-    pub(super) fn close_console(&self, vmx: &Path) {
-        let _ = transport::exchange(
+    pub(super) fn close_console(&self, vmx: &Path, log: &Path) {
+        let result = transport::exchange(
             Command::new(env_or("MACLAB_OSASCRIPT_BIN", "/usr/bin/osascript"))
                 .args(["-l", "JavaScript"])
                 .arg(self.config.home.join("libexec/close-fusion-window.js"))
@@ -162,6 +163,16 @@ impl Fusion<'_> {
             None,
             Some(Duration::from_secs(3)),
         );
+        match result {
+            Ok(output) if output.status.success() => crate::append_log(log, &output.stdout),
+            _ => {
+                crate::append_log(log, b"Fusion console closure unverified\n");
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "Warning: could not verify the Fusion console closed. Continuing VM cleanup."
+                );
+            }
+        }
     }
 }
 

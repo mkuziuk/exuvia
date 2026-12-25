@@ -121,7 +121,8 @@ cleanup_probe() {
       fi
       probe_confirmed_stopped || return 1
       windows_fusion_clear_stopped_process "$probe_vmx" 10 >/dev/null 2>&1 || return 1
-      windows_fusion_close_window "$probe_vmx" >> "$logs_dir/probe-lifecycle.log" 2>&1 || true
+      windows_fusion_close_window "$probe_vmx" >> "$logs_dir/probe-lifecycle.log" 2>&1 ||
+        print -u2 'Warning: could not verify the stopped Fusion probe window closed.'
     fi
     process_output=$(windows_fusion_vmx_processes "$probe_vmx") || return 1
     [[ -z "$process_output" ]] || return 1
@@ -436,7 +437,8 @@ activate_staging() {
   # Close the console opened by start_and_prove_running before the staging
   # path disappears. The existing live template can have the same title.
   if [[ $(windows_fusion_power_state "$template_vmx") == off ]]; then
-    windows_fusion_close_window "$template_vmx" >> "$logs_dir/build.log" 2>&1 || true
+    windows_fusion_close_window "$template_vmx" >> "$logs_dir/build.log" 2>&1 ||
+      print -u2 'Warning: could not verify the stopped Fusion staging window closed.'
   fi
   if [[ -e "$final_root" ]]; then
     retired="$state_dir/template-retired/windows/$(date -u +%Y%m%dT%H%M%SZ)-$$"

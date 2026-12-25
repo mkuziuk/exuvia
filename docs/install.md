@@ -149,7 +149,7 @@ bin/exuvia doctor
 
 Install VMware Fusion 26.0.0 or newer in `/Applications` and keep it open. Setup downloads the pinned Windows evaluation ISO and WinApp archive. Allow space for the rebuilt ISO and full clones. Review [Windows preparation](template-setup.md#windows-11-arm) before starting.
 
-With [macOS Accessibility access](https://support.apple.com/guide/mac-help/allow-accessibility-apps-to-access-your-mac-mh43185/mac) for the app running Exuvia, the harness can close the stopped VM's console window automatically. This permission is optional. If the window stays open, check the run's cleanup status before closing it manually. Leave Fusion running.
+With [macOS Accessibility access](https://support.apple.com/guide/mac-help/allow-accessibility-apps-to-access-your-mac-mh43185/mac) for the app running Exuvia, the harness can close the stopped VM's console window automatically. This permission is optional. Exuvia matches the exact VMX or bundle URL, then checks that the window disappeared. The run's `cleanup.log` records the result separately from guest deletion. For a template build, see `template-windows/logs/build.log` in the state directory. If a console remains, verify the VM has stopped before closing that window manually. Leave Fusion running.
 
 ```zsh
 bin/exuvia template prepare --platform windows
