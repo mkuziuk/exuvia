@@ -341,6 +341,8 @@ class LauncherTests(unittest.TestCase):
                 self.assertIn('new-run --platform ' + target + ' --run-id ' + plan['run_id'], plan['prompt'])
                 self.assertEqual(plan['prompt'].count('--record-video'), 1)
                 self.assertEqual('before the first app observation' in plan['prompt'], platform == 'macos')
+                self.assertIn('CLEANUP=deleted', plan['prompt'])
+                self.assertIn('status --run-id ' + plan['run_id'], plan['prompt'])
                 self.assertNotIn('--record-video', plan['argv'])
                 if plan['generated_protocol']:
                     self.assertIn('guest-only video', plan['generated_protocol'])
