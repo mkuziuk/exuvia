@@ -48,7 +48,7 @@ When the user requests video, add `--record-video` to the launcher. The executor
 
 Verify `video.status` is `saved` and link `evidence/recording.mp4` from the run's result directory. Credential entry discards the entire recording. In that case verify `secret_bearing` is true, `video.status` is `omitted` and no published video, partial video or temporary frame remains. Never restart recording. A requested recording that fails is `BLOCKED`.
 
-The launcher verifies the saved video's size and SHA-256. For Linux x64 it also checks the guest transfer checksum and the reported artifact checksum against the supplied file. Keep the original artifact available until the executor finishes.
+The launcher verifies the saved video's size and SHA-256. For Windows, KVM and translated Linux runs, it checks the transferred and reported digests against the supplied file and verifies that the reported architecture matches the installed artifact. Keep the original artifact available until the executor finishes.
 
 The launcher starts one background Codex executor. `--dry-run` previews the request. `--model` and `--reasoning` override its defaults. Run platforms sequentially. Status reads local files. The launcher checks passing verdicts against the run ID, platform, recorded outcome, deletion, report and timeline. For a busy platform, report the lock owner and leave the other run alone.
 

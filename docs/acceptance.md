@@ -30,6 +30,23 @@ One Mac ran the five protocols on December 24–25, 2026. Each pair used the sam
 
 These are single observations. Timing starts at run creation and includes guest boot, review of each checkpoint, diagnostics and teardown. Executor reasoning time and host activity vary. The four fixture protocols checked the initial status, typed `accepted` and verified the change after pressing the button. The translated Linux protocol installed the pinned package, verified its guest SHA-256, typed `exuvia x64 input` and cleared the document.
 
+Later runs on the same templates measured the Windows installer and evidence changes. Times are cumulative seconds from run creation. All six clones were deleted and their platform locks released.
+
+| Guest and application | Revision | Desktop ready | App launched | Guest deleted | Result |
+| --- | --- | ---: | ---: | ---: | --- |
+| Windows 11, ARM64 EXE | `8e6460c` | 45 | 60 | 135 | PASS |
+| Windows 11, x64 EXE | `8e6460c` | 41 | 56 | 129 | PASS |
+| Windows 11, ARM64 EXE | `5dbcc9b` | 43 | 56 | 129 | PASS |
+| Windows 11, x64 EXE | `5dbcc9b` | 39 | 53 | 135 | PASS |
+| Ubuntu, amd64 L3afpad | `5dbcc9b` | 16 | 19 | 62 | PASS |
+| Ubuntu, architecture-independent DEB | `5dbcc9b` | 17 | 19 | 52 | FAIL |
+
+Each Windows run verified the uploaded executable against its source SHA-256 inside the guest. The initial, typed and changed states shared one window handle. The latest native Windows run took 23% less time than the first Rust run. The latest x64 run took 27% less. No complete guest workflow demonstrated a twofold speedup.
+
+On the last native Ubuntu run, click and type returned success but the field stayed empty. The two PNGs were byte-identical. GNOME logged desktop search activity during input. The executor stopped at that assertion without retrying. Later changes require keyboard focus on the exact X11 window and AT-SPI field. The independent template editor check exercises this path without repeating the failed product assertion.
+
+After installing the focus fixes on both Ubuntu profiles, the template checks opened GNOME Text Editor and L3afpad, selected the text field, entered a marker and verified the text and screenshot. On `1c72906`, a fresh translated clone then ran the L3afpad protocol in 57 seconds. The desktop was ready at 16 seconds and the editor launched at 19 seconds. All three screenshots showed the expected document state. Exuvia deleted the clone and released the reservation.
+
 The [Rillo 1.12.0 protocol](../tests/exuvia/rillo-macos.md) also exercised an ARM64 DMG on Tahoe 26.5. Both attempts installed and launched it. The baseline stopped at Settings when navigation could not be established. On `c96fa14`, the first library capture showed only an empty window, so the first visual assertion failed. The evidence cannot distinguish an early capture from an application fault. Both clones were deleted. No timing comparison uses those incomplete scenarios.
 
 ### Earlier shell controller
@@ -188,6 +205,28 @@ Add `--json` to the timing command for the individual times and quartiles. Each 
 
 Use these measurements to compare controller overhead. They exclude real VM boot, networking, display rendering and application execution. Measuring those costs requires fresh live runs on the same host.
 
+### Repeat measurements against the first Rust version
+
+The same Apple M4 Max ran locked release builds of `7219900` and `1c72906` with the [paired driver](https://github.com/mkuziuk/exuvia/blob/e5fc715eab5428ba9b474efea8cab5e8f38c3ccc/tests/compare_workflows.py). Each cell gives the two medians in milliseconds and their ratio. The three scenarios use the same five simulated guest profiles. The revised controller finished first in all 185 [individual pairs](controller-repeat.csv).
+
+| Profile | Small inputs, 20 pairs | First SSH probe fails, 5 pairs | Supplied files, 12 pairs |
+| --- | ---: | ---: | ---: |
+| macOS | 238.75 → 168.80 (1.41×) | 2304.90 → 508.00 (4.54×) | 549.00 → 242.40 (2.26×) |
+| Ubuntu | 234.20 → 159.90 (1.46×) | 2281.50 → 456.70 (5.00×) | 234.95 → 162.15 (1.45×) |
+| Windows | 617.65 → 463.00 (1.33×) | 2647.90 → 761.40 (3.48×) | 939.05 → 637.85 (1.47×) |
+| Ubuntu, amd64 app | 249.95 → 172.50 (1.45×) | 2300.80 → 469.60 (4.90×) | 257.35 → 174.65 (1.47×) |
+| Windows, x64 app | 617.90 → 463.00 (1.33×) | 2701.00 → 754.30 (3.58×) | 920.00 → 625.75 (1.47×) |
+
+With small inputs, `new-run` alone improved by 2.73–2.83×. Ubuntu and Windows each used two fewer SSH calls. Windows also saved two SCP transfers and macOS saved one. A missed probe benefits from the shorter initial retry delay. A guest that still needs to boot may miss several probes.
+
+To measure the cost of processing actual artifacts, supply a directory of trusted regular files. Run the following inside the comparison subshell after building both versions.
+
+```sh
+python3 -B tests/compare_workflows.py "$baseline/rust" --artifacts "$artifacts" --samples 12 --json
+```
+
+This batch used copies of the [Rillo 1.12.0 DMG](../tests/exuvia/rillo-macos.md) as `macos.dmg`, the [native Linux fixture](../tests/exuvia/linux-local.md) as `linux.deb`, [L3afpad](../tests/exuvia/linux-x64.md) as `linux-x64.deb`, and the [ARM64](../tests/exuvia/windows.md) and [x64](../tests/exuvia/windows-x64.md) fixtures as `windows.exe` and `windows-x64.exe`. The driver computes each source SHA-256 before timing and checks the recorded hash after every start. Guest installation, rendering and input remain simulated. These measurements do not establish an application verdict.
+
 ### Windows accessibility trees
 
 The [Windows observation benchmark](../tests/compare_windows_ui.py) times `observe` on a simulated guest with a fixed PNG. It checks every node in the original window tree, each control's own fields, the displayed summary and the remaining count. The flat index no longer repeats subtrees under every parent. Descendants remain in `data.windows`.
@@ -201,7 +240,7 @@ On the same Apple M4 Max, the medians below exclude one warm-up per controller a
 | 12 | 1,600 | 97.9 ms | 40.8 ms | 2.40× | 4,764,828 | 1,009,841 |
 | 40 | 1,200 | 166.2 ms | 40.2 ms | 4.13× | 10,147,202 | 764,547 |
 
-### Measured controller performance
+### Earlier shell-to-Rust measurements
 
 The table compares the [shell controller](https://github.com/mkuziuk/exuvia/commit/cc9a6ff788a86c97a94d7f6a02789ac702675e01) (`cc9a6ff`) with the [Rust release build](https://github.com/mkuziuk/exuvia/commit/f9adbb733e830e9644aa96e8285739a6316f59a2) (`f9adbb7`) on an Apple M4 Max running macOS 27.3 (26C62), Rust 1.97.1 and Apple jq 1.7.1. Both batches used the same controller binary and clean source archives. Each batch ran 20 alternating pairs per profile.
 
