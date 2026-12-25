@@ -6,13 +6,15 @@ import os
 from pathlib import Path
 import time
 
+from run import read_record
+
 
 def status(directory, count):
-    launch = json.loads((directory / 'launch.json').read_text())
+    launch, _ = read_record(directory / 'launch.json')
     process_file = directory / 'process.json'
-    process = json.loads(process_file.read_text()) if process_file.exists() else {}
+    process = read_record(process_file)[0] if process_file.exists() else {}
     launcher_file = directory / 'launcher.json'
-    launcher = json.loads(launcher_file.read_text()) if launcher_file.exists() else {}
+    launcher = read_record(launcher_file)[0] if launcher_file.exists() else {}
     worker_pid = process.get('worker_pid', launcher.get('worker_pid'))
     state = 'starting'
     if process.get('finished_at'):
@@ -35,8 +37,8 @@ def status(directory, count):
         value.update(run_id=launch['run_id'], mode=launch.get('mode'))
         run = Path(launch['state_dir']) / 'runs' / launch['run_id'] / 'state.json'
         try:
-            record = json.loads(run.read_text())
-        except (FileNotFoundError, ValueError):
+            record, _ = read_record(run)
+        except (OSError, ValueError):
             # The executor may still be reserving and writing the initial run.
             record = None
         if isinstance(record, dict):
@@ -55,14 +57,16 @@ def status(directory, count):
                     details.update(path=video['path'], bytes=video['bytes'])
                 value['run']['video'] = details
     result = directory / 'result.json'
-    if state == 'completed' and result.is_file() and result.stat().st_size:
+    if state == 'completed':
         try:
-            data = json.loads(result.read_text())
-            if not isinstance(data, dict):
-                raise ValueError('Result must be an object')
+            data, digest = read_record(result)
+            # Older process receipts only recorded the verdict.
+            if (data.get('status') != process.get('verdict')
+                    or digest != process.get('result_sha256', digest)):
+                raise ValueError('Result changed after verification')
             value['result'] = {k: data.get(k) for k in ('status', 'summary', 'run_id', 'report_path', 'timeline_path')}
-        except ValueError:
-            value['result'] = 'not yet readable'
+        except (OSError, ValueError) as error:
+            value['result_error'] = str(error)
     recent = []
     events = directory / 'codex.jsonl'
     if events.exists() and count:

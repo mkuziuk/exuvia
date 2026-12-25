@@ -117,6 +117,8 @@ Repeat **only the `python3 …/status.py` line** while the executor is starting 
 - Open `result.timeline_path`. The document should start empty, show `exuvia x64 input`, then be empty again.
 - Open `result.report_path`. Check the ARM64 guest and amd64 application details and, if requested, play the recording.
 
+The launcher verifies the original result directory, report and timeline before accepting a pass. It records the SHA-256 of `result.json` in `process.json`. If status shows `result_error`, the result is missing, unreadable or has changed since verification. Treat the verdict as unverified.
+
 ## Other guests
 
 Read the [runbook](runner.md), then create and verify one template at a time. Preparation runs the matching host bootstrap. Skip any guest you do not need.

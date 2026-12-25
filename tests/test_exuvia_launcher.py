@@ -13,7 +13,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / 'skills/exuvia/scripts'
-verify_video = runpy.run_path(str(SCRIPTS / 'run.py'))['verify_video']
+launcher = runpy.run_path(str(SCRIPTS / 'run.py'))
+verify_video = launcher['verify_video']
 FIXTURE_SHA256 = hashlib.sha256(b'fixture').hexdigest()
 SAVED = {'status': 'saved', 'path': 'evidence/recording.mp4', 'bytes': 5,
          'sha256': hashlib.sha256(b'video').hexdigest()}
@@ -49,7 +50,8 @@ class LauncherTests(unittest.TestCase):
                 'run = pathlib.Path(launch["state_dir"]) / "runs" / launch["run_id"]\n'
                 'run.mkdir(parents=True)\n'
                 'identity = {k: launch[k] for k in ("platform", "run_id")}\n'
-                f'state = dict(identity, status={cleanup!r}, outcome="PASS", result_dir=str(run))\n'
+                f'state = dict(identity, status={cleanup!r}, outcome="PASS", result_dir=str(run), state_schema=1, recovery_only=False)\n'
+                'state["result_directory"] = dict(dev=str(run.stat().st_dev), ino=str(run.stat().st_ino))\n'
                 f'state["artifact_sha256"] = {FIXTURE_SHA256!r}\n'
                 'if launch["platform"] == "windows":\n'
                 '    state.update(artifact_architecture="arm64", artifact_transferred_sha256=state["artifact_sha256"])\n'
@@ -597,7 +599,7 @@ class LauncherTests(unittest.TestCase):
         self.assertNotIn('result', state)
 
     def test_zero_exit_with_invalid_result_is_failure(self):
-        for result in ('not JSON', '[]', '{"status":"UNKNOWN"}'):
+        for result in ('not JSON', '[]', '{"status":"UNKNOWN"}', '{"status":"FAIL","status":"SKIPPED"}'):
             with self.subTest(result=result):
                 self.output = self.root / ('invalid-' + str(len(result)))
                 self.fake(result=result)
@@ -620,6 +622,48 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(state['state'], 'executor_failed')
                 self.assertNotIn('result', state)
                 self.assertNotIn('verdict', state['process'])
+
+    def test_verify_pass_requires_current_state_and_original_evidence(self):
+        self.assertEqual(self.launch('--foreground').returncode, 0)
+        request = json.loads((self.output / 'launch.json').read_text())
+        result = json.loads((self.output / 'result.json').read_text())
+        run = Path(result['report_path']).parent
+        path = run / 'state.json'
+        original = path.read_text()
+        state = json.loads(original)
+        for bad in [
+                '{"status":"running",' + original[1:],
+                json.dumps(dict(state, recovery_only=True)),
+                json.dumps(dict(state, state_schema=True)),
+                json.dumps(dict(state, state_schema=2)),
+                json.dumps(dict(state, result_directory={'dev': '0', 'ino': '0'})),
+                json.dumps({k: v for k, v in state.items() if k != 'state_schema'})]:
+            with self.subTest(state=bad), self.assertRaises((ValueError, OSError)):
+                path.write_text(bad)
+                launcher['verify_pass'](request, result)
+        path.write_text(original)
+        for name in ('report.md', 'timeline.md', 'state.json'):
+            doc = run / name
+            other = doc.rename(run / (name + '.other'))
+            doc.symlink_to(other)
+            with self.subTest(link=name), self.assertRaises((ValueError, OSError)):
+                launcher['verify_pass'](request, result)
+            doc.unlink()
+            other.rename(doc)
+        launcher['verify_pass'](request, result)
+
+    def test_status_cannot_promote_a_failed_result_after_completion(self):
+        self.fake(result='{"status":"FAIL","summary":"Visible assertion failed"}')
+        self.assertEqual(self.launch('--foreground').returncode, 0)
+        path = self.output / 'result.json'
+        original = path.read_bytes()
+        for status in ('FAIL', 'PASS'):
+            path.write_text(json.dumps({'status': status, 'summary': 'Replaced'}))
+            current = self.status()
+            self.assertNotIn('result', current)
+            self.assertIn('changed', current['result_error'])
+        path.write_bytes(original)
+        self.assertEqual(self.status()['result']['status'], 'FAIL')
 
     def test_refuses_existing_output(self):
         self.output.mkdir()

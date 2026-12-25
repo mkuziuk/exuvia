@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Launch one Exuvia desktop test with Codex and retain local evidence."""
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -35,11 +36,33 @@ def write_json(path, value):
     temporary.replace(path)
 
 
-def file_sha256(path):
-    digest = hashlib.sha256()
+@contextmanager
+def regular_file(path):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise ValueError('Expected a regular file for checksum verification')
+            raise ValueError('Expected a regular file')
+        yield stream
+
+
+def read_record(path):
+    """Keep the worker and status reader on the same unambiguous JSON bytes."""
+    def unique(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError('Duplicate field in JSON record')
+        return fields
+
+    with regular_file(path) as stream:
+        raw = stream.read()
+    value = json.loads(raw, object_pairs_hook=unique)
+    if not isinstance(value, dict):
+        raise ValueError('Expected a JSON record')
+    return value, hashlib.sha256(raw).hexdigest()
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with regular_file(path) as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b''):
             digest.update(chunk)
     return digest.hexdigest()
@@ -105,9 +128,12 @@ def verify_pass(request, result):
         if result.get(key) != request[key]:
             raise ValueError(f'Pass belongs to a different {key}')
     path = Path(request['state_dir']) / 'runs' / request['run_id'] / 'state.json'
-    state = json.loads(path.read_text())
-    if not isinstance(state, dict) or any(state.get(k) != request[k] for k in ('run_id', 'platform')):
+    state, _ = read_record(path)
+    if any(state.get(k) != request[k] for k in ('run_id', 'platform')):
         raise ValueError('Run record does not match the launch')
+    if (type(state.get('state_schema')) is not int or state['state_schema'] != 1
+            or state.get('recovery_only') is not False):
+        raise ValueError('Only a current functional run can produce a new pass')
     if state.get('status') != 'deleted' or state.get('outcome') != result['status']:
         raise ValueError('The recorded outcome and verified deletion do not support this pass')
     if request.get('record_video'):
@@ -135,9 +161,17 @@ def verify_pass(request, result):
         if (state.get('artifact_transferred_sha256') != digest or state.get('artifact_sha256') != digest
                 or artifact.get('sha256') != digest):
             raise ValueError(f'{platform} transfer or reported checksum differs from the supplied artifact')
+    directory = Path(state['result_dir'])
+    if directory.name != request['run_id'] or directory.resolve(strict=True) != directory:
+        raise ValueError('Invalid result directory')
+    info = directory.lstat()
+    if state.get('result_directory') != dict(dev=str(info.st_dev), ino=str(info.st_ino)):
+        raise ValueError('The original result directory was replaced')
     for name in ('report', 'timeline'):
-        evidence = Path(state['result_dir']) / (name + '.md')
-        if result.get(name + '_path') != str(evidence) or not evidence.is_file() or not evidence.stat().st_size:
+        evidence = directory / (name + '.md')
+        info = evidence.lstat()
+        if (result.get(name + '_path') != str(evidence) or not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1 or not info.st_size):
             raise ValueError(f'Missing or inconsistent {name} for this run')
 
 
@@ -145,7 +179,7 @@ def worker(directory):
     record = {'started_at': now(), 'worker_pid': os.getpid()}
     write_json(directory / 'process.json', record)
     try:
-        request = json.loads((directory / 'launch.json').read_text())
+        request, _ = read_record(directory / 'launch.json')
         with (directory / 'prompt.txt').open('rb') as prompt, \
                 (directory / 'codex.jsonl').open('wb') as events, \
                 (directory / 'codex.err').open('wb') as errors:
@@ -159,13 +193,14 @@ def worker(directory):
             write_json(directory / 'process.json', record)
             record['exit_code'] = child.wait()
         if record['exit_code'] == 0:
-            result = json.loads((directory / 'result.json').read_text())
-            if not isinstance(result, dict) or result.get('status') not in ('PASS', 'PASS_WITH_RETRY', 'FAIL', 'BLOCKED', 'SKIPPED'):
+            result, digest = read_record(directory / 'result.json')
+            if result.get('status') not in ('PASS', 'PASS_WITH_RETRY', 'FAIL', 'BLOCKED', 'SKIPPED'):
                 raise ValueError('Codex returned no recognized test verdict')
             if result['status'] in ('PASS', 'PASS_WITH_RETRY'):
                 verify_pass(request, result)
             record['verdict'] = result['status']
-    except (OSError, ValueError, KeyError, TypeError) as error:
+            record['result_sha256'] = digest
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
         record['error'] = str(error)
         if record.get('exit_code', 0) == 0:
             record['exit_code'] = 2
