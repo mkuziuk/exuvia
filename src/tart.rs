@@ -379,7 +379,6 @@ fn macos_ready(run: &Run, output: Output, peekaboo: String) -> Result<Guest> {
     }
 
     Ok(Guest {
-        ready_at: crate::now(),
         architecture: architecture.into(),
         guest_version: version.into(),
         guest_session: None,

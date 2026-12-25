@@ -103,7 +103,6 @@ pub(super) fn system(run: &Run) -> Result<crate::lifecycle::Guest> {
         raw.as_bytes(),
     )?;
     Ok(crate::lifecycle::Guest {
-        ready_at: crate::now(),
         architecture: system.architecture,
         guest_version: format!("{} {}", system.caption, system.version),
         guest_session: Some("interactive-console".into()),

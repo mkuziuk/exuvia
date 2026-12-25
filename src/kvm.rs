@@ -394,7 +394,6 @@ if ($items.Count -ne 1) { throw "Ambiguous Windows license" }
     windows::prepare_console(run, None)?;
     windows::readiness(run)?;
     Ok(Guest {
-        ready_at: crate::now(),
         architecture: "x86_64".into(),
         guest_version: system.caption,
         guest_session: Some("interactive-console".into()),

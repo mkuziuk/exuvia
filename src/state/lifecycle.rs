@@ -30,7 +30,18 @@ pub(super) enum Lifecycle {
 pub(super) struct Ready {
     #[serde(deserialize_with = "timestamp")]
     vm_start_at: String,
-    guest: Guest,
+    guest: GuestReceipt,
+}
+
+// A successful inventory can arrive before the console or input checks.
+// Only the shared transition can certify the time the desktop became usable.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestReceipt {
+    #[serde(deserialize_with = "timestamp")]
+    ready_at: String,
+    #[serde(flatten)]
+    details: Guest,
 }
 
 // A readiness receipt always has a boot time. Interrupted starts may have
@@ -74,6 +85,14 @@ impl RunState {
     }
 
     pub fn guest(&self) -> Option<&Guest> {
+        self.receipt().map(|r| &r.details)
+    }
+
+    pub fn ready_at(&self) -> Option<&str> {
+        self.receipt().map(|r| r.ready_at.as_str())
+    }
+
+    fn receipt(&self) -> Option<&GuestReceipt> {
         match &self.lifecycle {
             Running(ready) => Some(&ready.guest),
             Blocked(h)
@@ -114,7 +133,10 @@ impl RunState {
         };
         self.lifecycle = Running(Ready {
             vm_start_at: std::mem::take(vm_start_at),
-            guest,
+            guest: GuestReceipt {
+                ready_at: now(),
+                details: guest,
+            },
         });
         Ok(())
     }
@@ -213,16 +235,39 @@ mod tests {
     }
 
     #[test]
+    fn readiness_is_stamped_by_the_transition_after_all_probes() {
+        let mut s = RunState::for_test();
+        s.begin(now()).unwrap();
+        let probe = Guest::for_test();
+        assert!(json!(probe).get("ready_at").is_none());
+        assert_eq!(s.ready_at(), None);
+        s.ready(probe).unwrap();
+        let receipt = json!(s);
+        assert_eq!(
+            receipt["session"]["guest"]["ready_at"],
+            s.ready_at().unwrap()
+        );
+        for malformed in ["ready_at", "architecture"] {
+            let mut record = receipt.clone();
+            record["session"]["guest"]
+                .as_object_mut()
+                .unwrap()
+                .remove(malformed);
+            assert!(RunState::decode(record, "fixture", Access::Normal).is_err());
+        }
+    }
+
+    #[test]
     fn cleanup_preserves_readiness_without_reopening_guest_access() {
         let mut s = running();
-        let receipt = json!(s.guest());
+        let receipt = json!(s.receipt());
         for result in [Status::CleanupFailed, Status::Kept, Status::Deleted] {
             s.stop().unwrap();
             s.stop().unwrap();
             assert!(s.ready(Guest::for_test()).is_err());
             roundtrip(&s);
             s.finish(result).unwrap();
-            assert_eq!(receipt, json!(s.guest()));
+            assert_eq!(receipt, json!(s.receipt()));
             assert!(s.finished_at().is_some());
             assert!(s.begin(now()).is_err());
             roundtrip(&s);

@@ -514,8 +514,11 @@ ready_result=$(result_for "$ready_id")
 expect_exit 1 /usr/bin/grep -Fq 'prove-image.ps1' "$mock_root/scp-commands" "$mock_root/windows-argv-lines"
 assert_file_contains "$mock_root/scp-commands" "C:/ProgramData/exuvia/runs/$ready_id/readiness.png"
 [[ -f "$ready_result/windows-pixel-variance.stderr.log" ]]
-/usr/bin/jq -e '
+# The OS probe runs in parallel. Readiness must include the final UI proof.
+last_gate=$(/usr/bin/stat -f %m "$ready_result/windows-capture-ready.json")
+/usr/bin/jq -e --argjson last_gate "$last_gate" '
   .status == "running" and .clone_type == "full" and .session.vm_start_at
+  and (.session.guest.ready_at | fromdateiso8601) >= $last_gate
   and (.session.guest | .ready_at and .architecture == "arm64"
     and .guest_session == "interactive-console" and .ui_driver_version == "0.5.0"
     and .fusion.guest_tools_version == "13.0.0"

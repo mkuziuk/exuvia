@@ -175,7 +175,7 @@ fn timings(s: &RunState) -> Vec<String> {
         });
         elapsed
     };
-    add("VM ready", s.guest().map(|g| g.ready_at.as_str()), "");
+    add("VM ready", s.ready_at(), "");
     add(
         "Artifact installed",
         s.installation().map(|r| r.installed_at.as_str()),

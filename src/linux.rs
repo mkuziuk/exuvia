@@ -350,7 +350,6 @@ pub fn readiness(run: &Run, machine: &[u8]) -> Result<crate::lifecycle::Guest> {
         }));
     }
     Ok(crate::lifecycle::Guest {
-        ready_at: crate::now(),
         architecture: expected.into(),
         guest_version: os_version(&String::from_utf8_lossy(&output.stdout)),
         guest_session: Some("x11".into()),

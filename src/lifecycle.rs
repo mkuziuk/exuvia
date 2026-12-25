@@ -102,8 +102,6 @@ pub enum Startup {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Guest {
-    #[serde(deserialize_with = "crate::state::timestamp")]
-    pub ready_at: String,
     pub architecture: String,
     pub guest_version: String,
     #[serde(
@@ -130,7 +128,6 @@ pub struct Guest {
 impl Guest {
     pub fn for_test() -> Self {
         Self {
-            ready_at: now(),
             architecture: "arm64".into(),
             guest_version: "test".into(),
             guest_session: None,
