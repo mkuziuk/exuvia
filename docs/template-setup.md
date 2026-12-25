@@ -81,6 +81,8 @@ bin/exuvia template prepare --platform linux
 
 Preparation configures a dedicated key-only SSH account, GDM autologin, an X11 session, fixed resolution, disabled idle locking and suspend, AT-SPI, screenshot and X11 input tools, and the one-shot `maclab-linux-ui` helper. It must not install a shared-folder agent or enable guest clipboard integration. Passwordless sudo is restricted to the installer and diagnostic commands the harness uses.
 
+Both local Ubuntu profiles refresh signed package indexes and upgrade packages within Ubuntu 24.04, including kernel dependencies. After reboot, verification checks the provisioning timestamp, an empty `dpkg --audit`, the running kernel against the newest installed kernel, and the absence of a pending reboot. Apply future updates by repeating preparation and verification with `--replace` for each installed profile.
+
 The Linux helper resolves same-title X11 matches against the window manager's EWMH `_NET_CLIENT_LIST`, excluding Mutter's separate server-side-decoration client. It exposes the selected AT-SPI hierarchy path as `window_id`; callers may pass it back with `--window-id` when multiple genuine windows share a title. The helper also supplies the post-launch blocked window inventory. All of these are guest-side behaviors and require this provisioning step.
 
 Then verify with:
@@ -140,8 +142,9 @@ Preparation downloads and verifies the pinned host-side dependencies, then build
 2. It builds a small tools ISO carrying `autounattend.xml`, the provisioning driver, the dedicated SSH public key, the pinned WinApp archive, and the guest helper substrate. Windows Setup finds the answer file by scanning every attached volume's root.
 3. It writes a VM with **no vTPM and no encryption keys**. Windows 11 enforces TPM only during setup, and the answer file's LabConfig bypass clears that check. Fusion requires encryption for a virtual TPM, so dropping the vTPM is what removes the Keychain password from the whole Windows path.
 4. Boot order is `hdd,cdrom`. EFI skips the empty disk and boots the installer; once the disk is bootable every later boot lands on it with no host orchestration. The reverse order makes Setup re-enter after the file-copy phase and stall on "you started an upgrade and booted from installation media".
-5. The guest then drives itself: Setup runs unattended, the provisioning driver installs VMware Tools, reboots, runs `prepare-guest.ps1`, and powers the machine off. That shutdown is the completion signal. VMware Tools must be installed before anything else can reach the network, because a fresh Windows 11 ARM guest has no in-box vmxnet3 driver.
-6. `prepare` detaches the build media, snapshots the clean image, and only then moves it to the pinned path.
+5. Setup installs VMware Tools before the guest needs network access. The guest reboots, runs `prepare-guest.ps1`, and uses Windows Update to install assigned software updates for the pinned LTSC release. It excludes optional updates, drivers and feature upgrades. Updates that require a new license or user input block unattended setup.
+6. The guest resumes after restarts and rescans until no applicable updates or reboot requests remain. Preparation allows up to six servicing restarts and sixteen scans. The default build timeout is 9,000 seconds. The host checks a receipt for this build over the dedicated SSH connection before acknowledging shutdown. A power-off alone cannot certify the build.
+7. `prepare` detaches the build media, snapshots the clean image and moves it to the pinned path. `verify` compares the saved receipt with a full clone’s live build, update revision and reboot status before publishing the manifest. `--refresh` rechecks an existing snapshot without installing any updates.
 
 Preparation builds **beside** the live template, in a staging directory, and activates it with a directory rename at the very end. Until that rename the existing template is untouched, so a failed build cannot damage it and no full-clone backup is needed. Replacing an existing template still requires explicit intent:
 

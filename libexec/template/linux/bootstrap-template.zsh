@@ -401,7 +401,7 @@ platform_template_verify() {
   trap 'linux_template_release_command' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  local binary ip uid health see_json os_release kernel architecture packages session_type resolution
+  local binary ip uid health see_json os_release kernel architecture packages session_type resolution updated_at
   local fixture=/usr/bin/gnome-text-editor app=gnome-text-editor fixture_sha="" proof
   local manifest="$LINUX_TEMPLATE_MANIFEST"
   binary=$(tart_bin)
@@ -428,6 +428,18 @@ platform_template_verify() {
     (( SECONDS < deadline )) || fail "BLOCKED: Linux staging SSH did not become ready" 2
     /bin/sleep 2
   done
+  # A partially upgraded staging guest must never replace a usable image.
+  updated_at=$(linux_template_ssh "$ip" /bin/bash -s -- /usr/local/libexec/maclab/updated-at <<'UPDATES'
+set -euo pipefail
+audit=$(/usr/bin/dpkg --audit)
+[[ -z $audit ]] || { echo 'Unconfigured packages remain' >&2; exit 1; }
+[[ ! -e /run/reboot-required ]] || { echo 'The guest still requires a reboot' >&2; exit 1; }
+newest=$(printf '%s\n' /boot/vmlinuz-* | /usr/bin/sort -V | /usr/bin/tail -1)
+[[ "$newest" == "/boot/vmlinuz-$(/usr/bin/uname -r)" ]] || { echo 'The latest installed kernel is not running' >&2; exit 1; }
+/usr/bin/cat "$1"
+UPDATES
+  ) && [[ $updated_at =~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' ]] \
+    || fail "BLOCKED: Linux package update or booted kernel could not be verified" 2
   uid=$(linux_template_ssh "$ip" /usr/bin/id -u admin)
   local -a env_prefix
   env_prefix=("${(@f)$(linux_env_prefix "$uid")}")
@@ -515,10 +527,10 @@ platform_template_verify() {
     --arg template "$LINUX_TEMPLATE_NAME" --arg source "$MACLAB_UBUNTU_SOURCE" \
     --arg tart_version "$MACLAB_TART_VERSION" --arg os_release "$os_release" --arg kernel "$kernel" \
     --arg architecture aarch64 --arg session_type "$session_type" --arg display "$MACLAB_LINUX_DISPLAY" \
-    --arg packages "$packages" --arg verified_at "$(date -u +%FT%TZ)" --arg fixture "$fixture_sha" \
+    --arg packages "$packages" --arg updated_at "$updated_at" --arg verified_at "$(date -u +%FT%TZ)" --arg fixture "$fixture_sha" \
     '{template:$template,source:$source,tart_version:$tart_version,os_release:$os_release,kernel:$kernel,
       architecture:$architecture,session_type:$session_type,display:$display,packages:$packages,
-      verified_at:$verified_at,ui_proof:"passed"}
+      updated_at:$updated_at,verified_at:$verified_at,ui_proof:"passed"}
       | if $fixture != "" then . + {translation:"rosetta",x64_proof:"passed",fixture_sha256:$fixture} else . end' > "$manifest_partial" \
     || fail "BLOCKED: replacement Linux template manifest could not be staged" 2
   [[ -s "$manifest_partial" ]] || fail "BLOCKED: replacement Linux template manifest is empty" 2

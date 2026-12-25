@@ -116,6 +116,8 @@ manifest="$state/template-manifest-linux-x64.json"
 cp "$native" "$temp/native.json"
 print -r -- "$MACLAB_LINUX_X64_TEMPLATE_STAGING_NAME" >> "$mock_root/vms"
 verify=(exuvia template verify --platform linux --linux-x64)
+MOCK_LINUX_UPDATED_AT=invalid expect_exit 2 "${verify[@]}"
+[[ ! -e "$manifest" ]]
 MOCK_X64_FAIL_RUNTIME=1 expect_exit 2 "${verify[@]}"
 [[ ! -e "$manifest" && -e "$state/active/linux/owner" && ! -d "$state/template-linux/command-lock" ]]
 [[ $(<"$state/active/linux/owner") == template:linux && $(<"$state/active/linux/profile") == linux-x64 ]]
@@ -134,6 +136,7 @@ MOCK_X64_WRONG_TEXT=1 expect_exit 2 "${verify[@]}"
 cmp "$native" "$temp/native.json"
 jq -e --arg name "$MACLAB_LINUX_X64_TEMPLATE_NAME" '
   .template == $name and .architecture == "aarch64" and .translation == "rosetta" and
+  .updated_at == "2026-01-01T00:00:00Z" and
   .x64_proof == "passed" and .ui_proof == "passed" and (.fixture_sha256 | length == 64)' "$manifest" >/dev/null
 exuvia doctor --linux-x64 > "$temp/doctor"
 assert_file_contains "$temp/doctor" "TEMPLATE=$MACLAB_LINUX_X64_TEMPLATE_NAME"

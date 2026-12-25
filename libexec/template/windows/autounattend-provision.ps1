@@ -5,15 +5,14 @@
     a fresh Windows 11 ARM guest has no network at all until Tools supplies the
     vmxnet3 driver — there is no in-box driver for it.
 
-    So this runs in two stages across a reboot:
+    So this runs in two stages across one or more reboots:
 
       Stage 1 (first logon)  install VMware Tools silently, arm stage 2 through
                              a scheduled task, restart.
-      Stage 2 (next logon)   run prepare-guest.ps1, record a completion marker,
-                             shut down so the host can snapshot a clean image.
+      Stage 2 (next logons)  provision once, install Windows updates, and resume
+                             on reboot until no required updates remain.
 
-    The host watches for the guest to power itself off and reads the marker over
-    SSH; it never needs the console.
+    The host checks a fresh receipt over SSH before the guest powers itself off.
 
     Stage 2 is armed with a scheduled task rather than HKLM RunOnce. RunOnce
     would run, but under UAC admin-approval mode it runs with the account's
@@ -54,6 +53,7 @@ $ProgressPreference = 'SilentlyContinue'
 # modify, so both the elevated writer and the filtered reader can use it.
 $markerRoot = 'C:\Users\Public'
 $statusPath = Join-Path $markerRoot 'maclab-provision-status.json'
+$buildId = ''
 $logPath = Join-Path $markerRoot 'maclab-provision.log'
 $stage2TaskPath = '\Maclab\'
 $stage2TaskName = 'ProvisionStage2'
@@ -64,17 +64,17 @@ $stage2TaskName = 'ProvisionStage2'
 # rather than reported by it.
 $verdictPath = 'C:\Users\Public\maclab-verdict.txt'
 
-# Pretty-printed rather than compressed: this file is the one the console viewer
-# opens, and Notepad on the guest neither wraps nor scrolls, so one long line is
-# unreadable while one field per line is not.
 function Write-Status {
-    param([string] $State, [string] $Detail = '')
+    param([string] $State, [string] $Detail = '', $Servicing = $null)
     ([ordered] @{
+        build_id = $buildId
+        servicing = $Servicing
         stage = $Stage
         state = $State
         detail = $Detail
         at = (Get-Date).ToUniversalTime().ToString('o')
-    } | ConvertTo-Json) | Set-Content -LiteralPath $statusPath -Encoding utf8
+    } | ConvertTo-Json -Compress -Depth 4) | Set-Content -LiteralPath "$statusPath.partial" -Encoding utf8
+    Move-Item -LiteralPath "$statusPath.partial" -Destination $statusPath -Force
 }
 
 # Writes to the output stream, deliberately not to the log file directly.
@@ -291,15 +291,17 @@ if ($Stage -eq '1') {
     return
 }
 
-Write-Log 'stage 2: running guest provisioning'
+$toolsDrive = Resolve-ToolsDrive
+$bundle = Get-Content -LiteralPath "$toolsDrive\bundle-manifest.json" -Raw | ConvertFrom-Json
+$buildId = [string] $bundle.build_id
+# The public console log is only a diagnostic. Keep servicing progress and
+# the receipt in the elevated provisioner's directory.
+$root = 'C:\ProgramData\maclab'
+New-Item -ItemType Directory -Path $root -Force | Out-Null
+$statusPath = Join-Path $root 'windows-update.json'
+$checkpoint = Join-Path $root 'windows-update-checkpoint.json'
+Write-Log "stage 2: running guest provisioning for $buildId"
 Write-Status -State 'provisioning'
-
-# Deliberately not unregistered yet. This task triggers at logon and must not
-# survive into the image, but unregistering before the Tools check means a run
-# that fires too early — before Tools is installed — burns the single attempt
-# and leaves nothing armed for the logon that actually follows the reboot. That
-# is exactly how the guest ended up idle with provisioning never run. The
-# unregister happens once this stage is committed to doing the work.
 
 # prepare-guest.ps1 opens with #Requires -RunAsAdministrator, which fails with a
 # message about the requirement rather than about the token. State the actual
@@ -312,7 +314,6 @@ if (-not $elevated) {
     throw "Stage 2 is not elevated (running as $($identity.Name)). prepare-guest.ps1 requires a full administrator token."
 }
 
-$toolsDrive = Resolve-ToolsDrive
 Write-Log "tools volume resolved to $toolsDrive"
 
 # What the image needs from VMware Tools is its drivers — vmxnet3 for the
@@ -348,109 +349,104 @@ if ($null -eq $toolsKey -and -not (Test-Path -LiteralPath $toolsBinary)) {
     throw 'VMware Tools is not installed after the restart.'
 }
 
-# Tools is present, so this run is the real one: retire the trigger now, before
-# doing any work. Left armed it would re-enter provisioning on every boot of the
-# golden image and of every clone made from it.
-if (Get-ScheduledTask -TaskPath $stage2TaskPath -TaskName $stage2TaskName -ErrorAction SilentlyContinue) {
-    Unregister-ScheduledTask -TaskPath $stage2TaskPath -TaskName $stage2TaskName -Confirm:$false
-    Write-Log 'stage 2 task unregistered'
-}
-
-$publicKey = "$toolsDrive\id_ed25519.pub"
-if (-not (Test-Path -LiteralPath $publicKey -PathType Leaf)) {
-    throw "Dedicated SSH public key is missing from the tools ISO at $publicKey."
-}
-$winAppArchive = "$toolsDrive\winappcli-arm64.zip"
-if (-not (Test-Path -LiteralPath $winAppArchive -PathType Leaf)) {
-    throw "Pinned WinApp archive is missing from the tools ISO at $winAppArchive."
-}
-
-& "$toolsDrive\prepare-guest.ps1" -PublicKeyPath $publicKey -WinAppArchivePath $winAppArchive *>> $logPath
-
-# Deliberately not $LASTEXITCODE. That variable holds the exit code of the last
-# *native* command run anywhere in the session — including every native command
-# inside prepare-guest.ps1 — and it is not that script's status at all. The
-# script ends with a best-effort VMwareResolutionSet.exe call that is measured to
-# exit non-zero on this guest, so reading $LASTEXITCODE declared a provisioning
-# run that had just printed its success proof a failure, and the build then sat
-# waiting for a shutdown that was never coming.
-#
-# A .ps1 invoked with & shares this runspace and reports failure by throwing,
-# which the trap above already catches. So what is left is not to re-derive
-# failure, but to require the positive proof the script prints as its last act.
-# Absence of that proof is failure; a stray exit code is not.
-$proof = $null
-try {
-    $logText = Get-Content -LiteralPath $logPath -Raw -ErrorAction Stop
-    $proofStart = $logText.LastIndexOf('{')
-    if ($proofStart -ge 0) {
-        $proof = $logText.Substring($proofStart) | ConvertFrom-Json
+# Keep the elevated task armed across servicing restarts. A checkpoint is
+# written only after prepare-guest.ps1 has produced its success proof.
+if (-not (Test-Path -LiteralPath $checkpoint -PathType Leaf)) {
+    $publicKey = "$toolsDrive\id_ed25519.pub"
+    if (-not (Test-Path -LiteralPath $publicKey -PathType Leaf)) {
+        throw "Dedicated SSH public key is missing from the tools ISO at $publicKey."
     }
-} catch { $proof = $null }
-$prepareSucceeded = $false
-if ($null -ne $proof -and $null -ne $proof.PSObject.Properties['success']) {
-    $prepareSucceeded = [bool] $proof.success
-}
-if (-not $prepareSucceeded) {
-    # prepare-guest.ps1 says why it failed on its own streams, and those are
-    # redirected into the provisioning log — so an exit code on its own discards
-    # the only copy of the reason. At this point the host has no way to read that
-    # log back: SSH is not up yet, the account is passwordless so Tools guest
-    # operations are refused, and the console keyboard carries text but neither
-    # Enter nor chords, so no shell can be driven to display it. A log nothing
-    # can read is not a diagnostic. Carry its tail into the verdict, which the
-    # console viewer does put on screen.
+    $winAppArchive = "$toolsDrive\winappcli-arm64.zip"
+    if (-not (Test-Path -LiteralPath $winAppArchive -PathType Leaf)) {
+        throw "Pinned WinApp archive is missing from the tools ISO at $winAppArchive."
+    }
+
+    & "$toolsDrive\prepare-guest.ps1" -PublicKeyPath $publicKey -WinAppArchivePath $winAppArchive *>> $logPath
+
+    # Deliberately not $LASTEXITCODE. That variable holds the exit code of the last
+    # *native* command run anywhere in the session — including every native command
+    # inside prepare-guest.ps1 — and it is not that script's status at all. The
+    # script ends with a best-effort VMwareResolutionSet.exe call that is measured to
+    # exit non-zero on this guest, so reading $LASTEXITCODE declared a provisioning
+    # run that had just printed its success proof a failure, and the build then sat
+    # waiting for a shutdown that was never coming.
     #
-    # The tail, not the whole log: the verdict is read by screenshotting Notepad,
-    # which neither scrolls nor wraps, so anything past roughly twenty wrapped
-    # lines is invisible and crowds out the part that matters.
-    $tail = ''
+    # A .ps1 invoked with & shares this runspace and reports failure by throwing,
+    # which the trap above already catches. So what is left is not to re-derive
+    # failure, but to require the positive proof the script prints as its last act.
+    # Absence of that proof is failure; a stray exit code is not.
+    $proof = $null
     try {
-        $reason = @(Get-Content -LiteralPath $logPath -Tail 10 -ErrorAction Stop |
-            Where-Object { $_ -match '\S' } |
-            ForEach-Object { $_.Trim() })
-        if ($reason.Count -gt 0) {
-            $tail = ' ' + (($reason -join ' | ') -replace '\s+', ' ')
-            if ($tail.Length -gt 900) { $tail = $tail.Substring(0, 900) }
+        $logText = Get-Content -LiteralPath $logPath -Raw -ErrorAction Stop
+        $proofStart = $logText.LastIndexOf('{')
+        if ($proofStart -ge 0) {
+            $proof = $logText.Substring($proofStart) | ConvertFrom-Json
         }
-    } catch { }
-    throw "prepare-guest.ps1 did not report success.$tail"
+    } catch { $proof = $null }
+    $prepareSucceeded = $false
+    if ($null -ne $proof -and $null -ne $proof.PSObject.Properties['success']) {
+        $prepareSucceeded = [bool] $proof.success
+    }
+    if (-not $prepareSucceeded) {
+        # prepare-guest.ps1 says why it failed on its own streams, and those are
+        # redirected into the provisioning log — so an exit code on its own discards
+        # the only copy of the reason. At this point the host has no way to read that
+        # log back: SSH is not up yet, the account is passwordless so Tools guest
+        # operations are refused, and the console keyboard carries text but neither
+        # Enter nor chords, so no shell can be driven to display it. A log nothing
+        # can read is not a diagnostic. Carry its tail into the verdict, which the
+        # console viewer does put on screen.
+        #
+        # The tail, not the whole log: the verdict is read by screenshotting Notepad,
+        # which neither scrolls nor wraps, so anything past roughly twenty wrapped
+        # lines is invisible and crowds out the part that matters.
+        $tail = ''
+        try {
+            $reason = @(Get-Content -LiteralPath $logPath -Tail 10 -ErrorAction Stop |
+                Where-Object { $_ -match '\S' } |
+                ForEach-Object { $_.Trim() })
+            if ($reason.Count -gt 0) {
+                $tail = ' ' + (($reason -join ' | ') -replace '\s+', ' ')
+                if ($tail.Length -gt 900) { $tail = $tail.Substring(0, 900) }
+            }
+        } catch { }
+        throw "prepare-guest.ps1 did not report success.$tail"
+    }
+
+    # prepare-guest.ps1 copies helpers off this ISO, and Copy-Item preserves the
+    # read-only attribute every ISO9660 file carries. Left set, it blocks the
+    # harness from replacing a run-time helper later — which is exactly the failure
+    # that made a helper edit look like a permissions problem.
+    foreach ($helper in (Get-ChildItem -LiteralPath 'C:\ProgramData\maclab' -Filter '*.ps1' -File -ErrorAction SilentlyContinue)) {
+        if ($helper.IsReadOnly) { $helper.IsReadOnly = $false }
+    }
+
+    # The answer file arranges for the provisioning log to open at every logon, so
+    # that a build which dies before it has a network still has somewhere to say
+    # why. Provisioning succeeded, so remove it: left in place every clone would
+    # open Notepad on the console the harness is about to drive.
+    Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' `
+        -Name 'MaclabProvisionLog' -ErrorAction SilentlyContinue
+    Write-Log 'removed the logon-time provisioning log viewer'
+
+    [ordered] @{
+        build_id = $buildId
+        edition = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').EditionID
+        scans = 0
+        restarts = 0
+        installed = 0
+    } | ConvertTo-Json | Set-Content -LiteralPath $checkpoint -Encoding utf8
 }
 
-# prepare-guest.ps1 copies helpers off this ISO, and Copy-Item preserves the
-# read-only attribute every ISO9660 file carries. Left set, it blocks the
-# harness from replacing a run-time helper later — which is exactly the failure
-# that made a helper edit look like a permissions problem.
-foreach ($helper in (Get-ChildItem -LiteralPath 'C:\ProgramData\maclab' -Filter '*.ps1' -File -ErrorAction SilentlyContinue)) {
-    if ($helper.IsReadOnly) { $helper.IsReadOnly = $false }
+$servicing = & "$toolsDrive\service-windows.ps1" -Checkpoint $checkpoint -BuildId $buildId -IsoBuild $bundle.iso_build
+if ($servicing.rebootRequired) {
+    Restart-Computer -Force
+    return
 }
 
-# The answer file arranges for the provisioning log to open at every logon, so
-# that a build which dies before it has a network still has somewhere to say
-# why. Provisioning succeeded, so remove it: left in place every clone would
-# open Notepad on the console the harness is about to drive.
-Remove-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' `
-    -Name 'MaclabProvisionLog' -ErrorAction SilentlyContinue
-Write-Log 'removed the logon-time provisioning log viewer'
-
-# Wait for the host to pin the display before powering off.
-#
-# The pinned mode can only be set from the host, through `vmcli MKS
-# SetGuestResolution`, and only once this script has registered and started
-# vmtoolsd — so the earliest the host can succeed is a moment ago. Windows
-# persists the mode into the snapshot, which is the whole point: every clone
-# comes up at 1440x900 without anyone asking again.
-#
-# So this is a handshake, and it has to be waited on from this side. Powering off
-# the instant provisioning finishes means racing the host's next poll: it finds
-# the guest already off, the mode was never set, and the build fails at the
-# completion gate having done all the work correctly. Poll the same counter
-# verify-template.ps1 reads, so "pinned" means here exactly what it means there.
-#
-# Bounded, and it powers off either way. A guest that refuses to shut down is the
-# worst outcome available — it strands the build until its timeout with no
-# diagnosis — and the host's completion gate already fails loudly and specifically
-# when the mode was never pinned.
+# The host can set the resolution only after the Tools plugin starts. Require
+# the actual console mode again after the last servicing reboot.
+Write-Status -State 'waiting-for-display'
 $displayDeadline = (Get-Date).AddSeconds(300)
 $displayPinned = $false
 while ((Get-Date) -lt $displayDeadline) {
@@ -465,12 +461,23 @@ while ((Get-Date) -lt $displayDeadline) {
     }
     Start-Sleep -Seconds 5
 }
-if ($displayPinned) {
-    Write-Log 'host pinned the display to 1440x900'
-} else {
-    Write-Log 'WARNING: the display was never pinned to 1440x900; powering off anyway'
+if (-not $displayPinned) { throw 'The host did not pin the display to 1440x900.' }
+if ((New-Object -ComObject Microsoft.Update.SystemInfo).RebootRequired) {
+    throw 'Windows marked a new update reboot pending while waiting for the display.'
 }
 
-Write-Log 'provisioning complete; shutting down for snapshot'
-Write-Status -State 'provisioned'
+# No template or clone may re-enter provisioning on a later logon.
+Unregister-ScheduledTask -TaskPath $stage2TaskPath -TaskName $stage2TaskName -Confirm:$false
+Remove-Item -LiteralPath $checkpoint -Force
+Write-Status -State 'provisioned' -Servicing $servicing
+$ack = "C:\Windows\Temp\maclab-serviced-$buildId"
+$deadline = (Get-Date).AddSeconds(300)
+while (-not (Test-Path -LiteralPath $ack -PathType Leaf)) {
+    if ((Get-Date) -ge $deadline) { throw 'Host did not acknowledge the Windows Update receipt.' }
+    Start-Sleep -Seconds 5
+}
+# Let the command that wrote the acknowledgement finish closing its SSH channel.
+Start-Sleep -Seconds 2
+Remove-Item -LiteralPath $ack -Force
+Write-Log 'provisioning and servicing verified; shutting down for snapshot'
 Stop-Computer -Force

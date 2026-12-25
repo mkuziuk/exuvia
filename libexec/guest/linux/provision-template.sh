@@ -30,7 +30,8 @@ if [[ ${ID:-} != ubuntu || ${VERSION_ID:-} != 24.04 ]]; then
   exit 65
 fi
 
-case "$(/usr/bin/dpkg --print-architecture)" in
+architecture=$(/usr/bin/dpkg --print-architecture)
+case "$architecture" in
   arm64|amd64) ;;
   *)
     printf '%s\n' 'this provisioner supports only Ubuntu arm64 or amd64' >&2
@@ -103,7 +104,17 @@ fi
 
 printf '%s\n' 'gdm3 shared/default-x-display-manager select gdm3' \
   | as_root /usr/bin/debconf-set-selections
-as_root /usr/bin/apt-get update
+if [[ $architecture == arm64 ]]; then
+  # Both Tart profiles reboot after provisioning. Allow kernel dependencies
+  # without removing packages or restarting the SSH transport mid-upgrade.
+  as_root /usr/bin/rm -f /usr/local/libexec/maclab/updated-at
+  as_root /usr/bin/apt-get --error-on=any update
+  as_root /usr/bin/env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 \
+    /usr/bin/apt-get --yes --with-new-pkgs --no-remove --no-install-recommends \
+      -o Dpkg::Options::=--force-confold upgrade
+else
+  as_root /usr/bin/apt-get update
+fi
 as_root /usr/bin/env DEBIAN_FRONTEND=noninteractive \
   /usr/bin/apt-get install --yes --no-install-recommends \
     ubuntu-desktop-minimal \
@@ -272,5 +283,10 @@ for unit in sleep.target suspend.target hibernate.target hybrid-sleep.target; do
 done
 
 as_root /usr/bin/systemctl enable ssh.service gdm3.service
+if [[ $architecture == arm64 ]]; then
+  as_root /usr/bin/apt-get check
+  /usr/bin/date -u +%FT%TZ > "$work/updated-at"
+  as_root /usr/bin/install -m 0644 "$work/updated-at" /usr/local/libexec/maclab/updated-at
+fi
 as_root /usr/bin/sync
 printf '%s\n' 'PASS: Linux guest provisioning complete'

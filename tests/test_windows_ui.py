@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -960,6 +961,159 @@ class WindowsGuestContractTests(unittest.TestCase):
             source.index("detach_build_media\n"),
             source.index("Snapshot Take"),
         )
+
+    def test_windows_servicing_must_finish_before_snapshot(self) -> None:
+        source = WINDOWS_TEMPLATE_BOOTSTRAP.read_text(encoding="utf-8")
+        # Exercise the actual supervisor through shutdown, with only the exact
+        # VM, device and SSH operations replaced. No bootstrap top-level code.
+        def function(name: str) -> str:
+            return source.split(f"{name}() {{", 1)[1].split("\n}", 1)[0]
+
+        script = """
+            set -euo pipefail
+            template_root=$1 logs_dir=$1 template_vmx=fixture vmcli_bin=/usr/bin/true
+            MACLAB_WINDOWS_ISO_BUILD=26100.1742 MACLAB_WINDOWS_DISPLAY=1440x900
+            build_id=current previous_ubr=2000
+            windows_fusion_vmx_processes() { if (( poll < 3 )); then print running; fi }
+            windows_fusion_vmx_identity() { print mock-mac; }
+            windows_fusion_lease_ip() { print 192.0.2.1; }
+            windows_fusion_app_running() { true; }
+            windows_fusion_power_state() { print off; }
+            build_ssh() {
+              [[ $1 == 192.0.2.1 ]] || return 1
+              case "$2" in
+                Get-Content*) print -r -- "$report" ;;
+                Set-Content*maclab-serviced-current*) [[ "$ack" == yes ]] ;;
+                *) return 1 ;;
+              esac
+            }
+        """
+        script += "windows_update_receipt() {" + function("windows_update_receipt") + "\n}\n"
+        script += "await_guest_shutdown() {" + function("await_guest_shutdown").replace(
+            "/bin/sleep 20", "true"
+        ) + "\n}\nawait_guest_shutdown 1"
+        proof = dict(
+            source="Windows Update", currentBuild="26100", ubr=2010, edition="IoTEnterpriseSEval",
+            checkedAt="2026-01-01T00:00:00Z", pending=0, rebootRequired=False,
+            installed=2, restarts=1, scans=2,
+        )
+        receipt = dict(stage="2", build_id="current", state="provisioned", servicing=proof)
+        cases = [
+            ("success", receipt), ("unacknowledged", receipt),
+            ("no proof", {}), ("stale", dict(receipt, build_id="old")),
+            ("failed", dict(receipt, state="failed")), ("ambiguous", [receipt, receipt]),
+        ]
+        for field, value in (
+            ("pending", 1), ("rebootRequired", True), ("scans", 0), ("source", "unknown"),
+            ("currentBuild", "26200"), ("ubr", 1742), ("ubr", 1900), ("ubr", "2010"),
+        ):
+            cases.append((f"{field}={value}", dict(receipt, servicing={**proof, field: value})))
+        for name, response in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as root:
+                report = json.dumps(response)
+                if isinstance(response, list):
+                    report = "\n".join(map(json.dumps, response))
+                result = subprocess.run(
+                    ["/bin/zsh", "-f", "-c", script, "supervisor", root],
+                    env=dict(PATH="/usr/bin:/bin", report=report,
+                             ack="no" if name == "unacknowledged" else "yes"),
+                    text=True, capture_output=True, timeout=5,
+                )
+                saved = Path(root) / "windows-update.json"
+                if name == "success":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(saved.read_text()), dict(proof, build_id="current"))
+                else:
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertFalse(saved.exists())
+
+    @unittest.skipUnless(shutil.which("pwsh"), "optional PowerShell verification")
+    def test_clone_receipt_requires_readable_reboot_checks(self) -> None:
+        source = WINDOWS_TEMPLATE_BOOTSTRAP.read_text(encoding="utf-8")
+        function = source[source.index("clone_update_check() {"):source.index("\nverify() {")]
+        check = subprocess.check_output(
+            ["/bin/zsh", "-efuc", function + "\nclone_update_check"], text=True,
+        )
+        # A failed check followed by a successful Get-Content used to leave
+        # an apparently valid receipt and a zero exit status over OpenSSH.
+        registry = """
+            function Get-Item($LiteralPath) {
+                if ($case -eq 'denied') { Write-Error 'no access' }
+                if ($case -eq 'missing') { return $null }
+                $key = [PSCustomObject]@{ name = $LiteralPath }
+                Add-Member -InputObject $key -MemberType ScriptMethod -Name GetSubKeyNames -Value {
+                    if ($case -eq 'wu' -and $this.name.EndsWith('Auto Update')) { return 'RebootRequired' }
+                    if ($case -eq 'cbs' -and $this.name.EndsWith('Component Based Servicing')) { return 'RebootPending' }
+                    return 'other'
+                }
+                $key
+            }
+            function Get-Content($LiteralPath, [switch] $Raw) {
+                if ($case -eq 'unreadable') { Write-Error 'no content' }
+                'receipt'
+            }
+        """
+        for case in ("clean", "denied", "missing", "wu", "cbs", "unreadable"):
+            with self.subTest(case=case):
+                result = subprocess.run(
+                    ["pwsh", "-NoProfile", "-NonInteractive", "-Command", f"$case='{case}'\n{registry}{check}"],
+                    text=True, capture_output=True, timeout=15,
+                )
+                self.assertEqual(result.returncode == 0, case == "clean", result.stderr)
+                self.assertEqual(result.stdout.strip(), "receipt" if case == "clean" else "")
+
+    def test_windows_servicing_keeps_the_elevated_task_only_across_updates(self) -> None:
+        folder = WINDOWS_TEMPLATE_BOOTSTRAP.parent
+        driver = (folder / "autounattend-provision.ps1").read_text(encoding="utf-8")
+        updates = (folder / "service-windows.ps1").read_text(encoding="utf-8")
+        steps = [
+            "if (-not $prepareSucceeded)", "service-windows.ps1", "if ($servicing.rebootRequired)",
+            "Unregister-ScheduledTask", "Write-Status -State 'provisioned'", "Stop-Computer -Force",
+        ]
+        positions = [driver.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("IsAssigned=1 and BrowseOnly=0", updates)
+        self.assertIn("-not $update.EulaAccepted", updates)
+        self.assertNotIn(".AcceptEula(", updates)
+        self.assertIn("$update.InstallationBehavior.CanRequestUserInput", updates)
+        self.assertIn("$Result.GetUpdateResult($i)", updates)
+
+    def test_interrupted_staging_only_releases_a_proven_idle_reservation(self) -> None:
+        source = WINDOWS_TEMPLATE_BOOTSTRAP.read_text(encoding="utf-8")
+        cleanup = source[source.index("staging_confirmed_stopped() {"):source.index("trap cleanup_process EXIT")]
+        script = cleanup + """
+            set -euo pipefail
+            state_dir=$1 staging_parent=$1/templates/windows/.staging-fixture
+            MACLAB_WINDOWS_TEMPLATE_NAME=fixture
+            reservation_claimed=true reservation_must_persist=false
+            expected=$staging_parent/fixture.vmwarevm/fixture.vmx
+            mkdir -p "${expected:h}"
+            touch "$expected"
+            cleanup_probe() { true; }
+            windows_fusion_vmx_processes() {
+              [[ $1 == "$expected" && $mode != bad-inventory ]] || return 1
+              if [[ $mode == running ]]; then print 123; fi
+            }
+            windows_fusion_app_running() { [[ $mode != unavailable ]]; }
+            windows_fusion_power_state() {
+              [[ $1 == "$expected" ]] || return 1
+              if [[ $mode == on ]]; then print on; else print off; fi
+            }
+            release_template_reservation() { print released; }
+            release_command_lock() { print unlocked; }
+            cleanup_process
+        """
+        for mode in ("off", "running", "on", "bad-inventory", "unavailable"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as root:
+                result = subprocess.run(
+                    ["/bin/zsh", "-f", "-c", script, "cleanup", root],
+                    env=dict(PATH="/usr/bin:/bin", mode=mode),
+                    text=True, capture_output=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual("released" in result.stdout, mode == "off")
+                self.assertIn("unlocked", result.stdout)
+                self.assertEqual("reservation retained" in result.stderr, mode != "off")
 
     def test_windows_path_carries_no_fusion_credential(self) -> None:
         """No vTPM means no Fusion encryption, which means no password at all."""

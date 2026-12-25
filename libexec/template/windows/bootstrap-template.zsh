@@ -87,10 +87,12 @@ need() {
 need /usr/bin/jq
 need /usr/bin/shasum
 need /usr/bin/stat
+need /usr/bin/ssh
 if [[ "$action" == prepare ]]; then
   need /usr/bin/hdiutil
+  need /usr/bin/uuidgen
+  need /usr/bin/perl
 else
-  need /usr/bin/ssh
   need /usr/bin/scp
 fi
 
@@ -157,21 +159,44 @@ probe_confirmed_stopped() {
   [[ "$state" == off ]]
 }
 
+# A failed build stays in place. Never release its platform reservation while
+# the exact staging VM is still running, or if liveness cannot be proved.
+staging_confirmed_stopped() {
+  local stage=$1 vmx="$1/$MACLAB_WINDOWS_TEMPLATE_NAME.vmwarevm/$MACLAB_WINDOWS_TEMPLATE_NAME.vmx"
+  local processes power
+  [[ ! -L "$state_dir/templates" && ! -L "$state_dir/templates/windows" &&
+     ! -L "$stage" && ! -L "${vmx:h}" && ! -L "$vmx" ]] || return 1
+  processes=$(windows_fusion_vmx_processes "$vmx") || return 1
+  [[ -z "$processes" ]] || return 1
+  [[ -e "$vmx" ]] || return 0 # failure before VM creation
+  windows_fusion_app_running || return 1
+  power=$(windows_fusion_power_state "$vmx") || return 1
+  [[ "$power" == off ]]
+}
+
 cleanup_process() {
   local cleanup_ok=true
   cleanup_probe || {
     cleanup_ok=false
     print -u2 "BLOCKED: Windows full-clone probe cleanup was not proven; reservation retained"
   }
+  if [[ "$reservation_claimed" == true && -n "$staging_parent" ]] &&
+      ! staging_confirmed_stopped "$staging_parent"; then
+    reservation_must_persist=true
+    print -u2 "BLOCKED: Windows staging shutdown was not proven; reservation retained"
+  fi
   if [[ "$reservation_claimed" == true && "$reservation_must_persist" != true && "$cleanup_ok" == true ]]; then
     release_template_reservation
   fi
   release_command_lock
 }
-trap cleanup_process EXIT INT TERM
+trap cleanup_process EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 claim_template_lock() {
-  local owner=""
+  local owner="" stage
   if ! /bin/mkdir "$command_lock" 2>/dev/null; then
     [[ -f "$command_lock/owner" ]] && owner=$(<"$command_lock/owner") || owner=unknown
     print -u2 -r -- "BLOCKED: Windows template maintenance is already owned by $owner"
@@ -191,6 +216,13 @@ claim_template_lock() {
     }
     reservation_claimed=true
   fi
+  for stage in "$state_dir/templates/windows"/.staging-*(N); do
+    staging_confirmed_stopped "$stage" || {
+      reservation_must_persist=true
+      print -u2 -r -- "BLOCKED: cannot prove the previous Windows stage is off at $stage; reservation retained"
+      exit 2
+    }
+  done
 }
 
 release_template_reservation() {
@@ -311,6 +343,7 @@ build_tools_iso() {
   # the answer file rides the same ISO as the payload it invokes.
   /bin/cp "$MACLAB_HOME/libexec/template/windows/autounattend.xml" "$staging/"
   /bin/cp "$MACLAB_HOME/libexec/template/windows/autounattend-provision.ps1" "$staging/"
+  /bin/cp "$MACLAB_HOME/libexec/template/windows/service-windows.ps1" "$staging/"
   /bin/cp "$winapp_archive" "$staging/$MACLAB_WINAPP_ARM64_FILENAME"
   /bin/cp "$MACLAB_HOME/libexec/template/windows/prepare-guest.ps1" "$staging/"
   /bin/cp "$MACLAB_HOME/libexec/template/windows/verify-template.ps1" "$staging/"
@@ -320,11 +353,12 @@ build_tools_iso() {
   /bin/cp "$MACLAB_HOME/libexec/guest/windows/provision-template.ps1" "$staging/guest-provision-template.ps1"
   /usr/bin/jq -n \
     --arg schema "$MACLAB_WINDOWS_PROVISION_SCHEMA" \
+    --arg build_id "$build_id" --arg iso_build "$MACLAB_WINDOWS_ISO_BUILD" \
     --arg winapp_version "$MACLAB_WINAPP_VERSION" \
     --arg winapp_sha256 "$MACLAB_WINAPP_ARM64_SHA256" \
     --arg public_key_sha256 "$(sha256 "$key.pub")" \
     --arg provision_sha256 "$(windows_provision_payload_sha256)" \
-    '{schema:$schema,winapp_version:$winapp_version,winapp_sha256:$winapp_sha256,public_key_sha256:$public_key_sha256,provision_sha256:$provision_sha256}' \
+    '{schema:$schema,build_id:$build_id,iso_build:$iso_build,winapp_version:$winapp_version,winapp_sha256:$winapp_sha256,public_key_sha256:$public_key_sha256,provision_sha256:$provision_sha256}' \
     > "$staging/bundle-manifest.json"
   /bin/rm -f "$partial"
   /usr/bin/hdiutil makehybrid -quiet -iso -joliet -default-volume-name MACLAB_WIN_TOOLS \
@@ -361,7 +395,7 @@ prepare_staging() {
   # new build must not start beside it and guess which is which.
   existing=("$parent"/.staging-*(N))
   (( ${#existing} == 0 )) || {
-    print -u2 -r -- "BLOCKED: an unfinished Windows template build is staged at ${existing[1]}; remove it before starting another"
+    print -u2 -r -- "BLOCKED: an unfinished Windows template build is staged at ${existing[1]}; preserve it and the logs for diagnosis"
     exit 2
   }
   staging_parent="$parent/.staging-$(date -u +%Y%m%dT%H%M%SZ)-$$"
@@ -432,9 +466,13 @@ activate_staging() {
 }
 
 prepare() {
+  local build_id previous_ubr=0
   claim_template_lock
   if [[ "$replace" == true ]]; then
     [[ -f "$manifest" ]] || { print -u2 "BLOCKED: --replace requires the existing Windows template manifest"; exit 2; }
+    previous_ubr=$(/usr/bin/jq -er --arg build "${MACLAB_WINDOWS_ISO_BUILD%.*}" '
+      .guest.windows | select(.currentBuild == $build) | .ubr | select(type == "number" and . >= 0 and . == floor)
+    ' "$manifest") || { print -u2 "BLOCKED: cannot establish the previous Windows update level"; exit 2; }
   else
     [[ ! -f "$manifest" ]] || { print -u2 "BLOCKED: finalized Windows template manifest already exists; use --replace to rebuild it"; exit 2; }
   fi
@@ -447,7 +485,7 @@ prepare() {
   }
   verify_input "$windows_iso" "$MACLAB_WINDOWS_ISO_SHA256" "$MACLAB_WINDOWS_ISO_SIZE"
   verify_input "$winapp_archive" "$MACLAB_WINAPP_ARM64_SHA256" "$MACLAB_WINAPP_ARM64_SIZE"
-  [[ -f "$key.pub" ]] || { print -u2 "BLOCKED: dedicated SSH public key is missing"; exit 2; }
+  [[ -f "$key" && -f "$key.pub" ]] || { print -u2 "BLOCKED: dedicated SSH key pair is missing"; exit 2; }
   if [[ -e "$template_vmx" ]]; then
     [[ "$replace" == true ]] || {
       print -u2 -r -- "BLOCKED: a Windows template VM already exists at $template_vmx; use --replace to rebuild it"
@@ -461,6 +499,7 @@ prepare() {
       (( running_status == 1 )) || { print -u2 "BLOCKED: Fusion VM inventory could not be read"; exit 2; }
     fi
   fi
+  build_id=$(/usr/bin/uuidgen)
   prepare_staging
   tools_iso=$(build_tools_iso)
 
@@ -473,10 +512,7 @@ prepare() {
   build_start_epoch=$(date +%s)
   start_and_prove_running || exit 2
 
-  # The guest drives itself: Setup runs unattended, VMware Tools installs, the
-  # provisioning driver runs across a reboot and then powers the machine off.
-  # Its own shutdown is the completion signal, so the host waits for that rather
-  # than for anything on the console.
+  # Require both a fresh provisioning and servicing receipt and a clean stop.
   await_guest_shutdown "$build_start_epoch" || {
     print -u2 "BLOCKED: the unattended Windows build did not complete and power itself off"
     exit 2
@@ -502,18 +538,6 @@ prepare() {
   print -r -- "SNAPSHOT=$MACLAB_WINDOWS_TEMPLATE_SNAPSHOT"
   print -r -- "SNAPSHOT_UID=$snapshot_uid"
   print -r -- "Then run: $MACLAB_HOME/bin/exuvia template verify --platform windows"
-}
-
-# The build path talks to vmcli directly rather than through
-# windows_fusion_vmcli. The VM it builds has no encryption, so there is no
-# password to stream, and routing through the encrypted-VM helper would make a
-# locked Keychain able to fail a build that does not depend on it.
-build_power_state() {
-  local output count
-  output=$("$vmcli_bin" "$template_vmx" Power query 2>/dev/null) || return 2
-  count=$(print -r -- "$output" | /usr/bin/grep -Ec '^PowerState: (on|off)$' || true)
-  [[ "$count" == 1 ]] || return 2
-  print -r -- "$output" | /usr/bin/sed -nE 's/^PowerState: (on|off)$/\1/p'
 }
 
 # Starts the template VM through the Fusion application and proves it registered.
@@ -550,7 +574,7 @@ start_and_prove_running() {
   # sampling once.
   deadline=$(( SECONDS + 120 ))
   while (( SECONDS < deadline )); do
-    if [[ $(build_power_state) == on ]]; then
+    if [[ $(windows_fusion_power_state "$template_vmx") == on ]]; then
       print -r -- "STARTED=running and registered with Fusion"
       return 0
     fi
@@ -567,6 +591,33 @@ await_vmx_process_started() {
     /bin/sleep 5
   done
   return 1
+}
+
+# Accept exactly one completed servicing pass for this tools ISO. Keep the LTSC
+# release, advance beyond the pinned media and never downgrade a replacement.
+windows_update_receipt() {
+  /usr/bin/jq -ces --arg id "$1" --arg iso "$MACLAB_WINDOWS_ISO_BUILD" --argjson previous "$2" '
+    def count: type == "number" and . >= 0 and . == floor;
+    select(length == 1) | .[0] |
+    select(.stage == "2" and .state == "provisioned" and .build_id == $id and ($id | length > 0)) |
+    .servicing |
+    select(.source == "Windows Update" and .pending == 0 and .rebootRequired == false
+      and .currentBuild == ($iso | split(".")[0])
+      and (.ubr | count) and .ubr > ($iso | split(".")[1] | tonumber) and .ubr >= $previous
+      and (.edition | type == "string" and length > 0)
+      and (.checkedAt | type == "string" and length > 0)
+      and (.installed | count) and (.restarts | count and . <= 6)
+      and (.scans | count and . > 0 and . <= 16)) |
+    {source,edition,currentBuild,ubr,installed,restarts,scans,pending,rebootRequired,checkedAt,build_id:$id}'
+}
+
+# Bound each command independently. A guest may restart between lease discovery
+# and SSH. Retain the host key under the unique build ID across address changes.
+build_ssh() {
+  /usr/bin/perl -e 'alarm 15; exec @ARGV or exit 127' /usr/bin/ssh -F /dev/null -n -i "$key" \
+    -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o PreferredAuthentications=publickey \
+    -o ConnectTimeout=5 -o HostKeyAlias="maclab-build-$build_id" -o UserKnownHostsFile="$known_hosts" \
+    -o StrictHostKeyChecking=accept-new "admin@$1" "$2" 2>> "$logs_dir/build-ssh.log"
 }
 
 # Waits for the guest to power itself off. The build reboots at least twice on
@@ -587,13 +638,15 @@ await_vmx_process_started() {
 # only evidence is a timeout, which says nothing about the cause.
 await_guest_shutdown() {
   local started_at=$1
-  local deadline=$(( SECONDS + ${MACLAB_WINDOWS_BUILD_TIMEOUT_SECONDS:-5400} ))
+  local deadline=$(( SECONDS + ${MACLAB_WINDOWS_BUILD_TIMEOUT_SECONDS:-9000} ))
   local shots="$logs_dir/build-console"
   local running stable=0 poll=0 observed_lease=false display_pinned=false mac="" identity shot_count=0
+  local processes ip progress phase receipt="" candidate
   mkdir -p "$shots"
   while (( SECONDS < deadline )); do
     poll=$(( poll + 1 ))
-    if [[ -n $(windows_fusion_vmx_processes "$template_vmx") ]]; then
+    processes=$(windows_fusion_vmx_processes "$template_vmx") || return 1
+    if [[ -n "$processes" ]]; then
       running=yes
     else
       running=no
@@ -611,10 +664,31 @@ await_guest_shutdown() {
     if [[ -z "$mac" ]] && identity=$(windows_fusion_vmx_identity "$template_vmx" 2>/dev/null); then
       IFS=$'\t' read -r mac _ <<< "$identity"
     fi
-    if [[ "$observed_lease" != true && -n "$mac" ]] \
-      && windows_fusion_lease_ip "$mac" "$started_at" >/dev/null 2>&1; then
-      observed_lease=true
-      print -r -- "BUILD_NETWORK_UP=guest took a DHCP lease; VMware Tools is installed"
+    if [[ "$running" == yes && -n "$mac" && -z "$receipt" ]] \
+      && ip=$(windows_fusion_lease_ip "$mac" "$started_at" 2>/dev/null); then
+      if [[ "$observed_lease" != true ]]; then
+        observed_lease=true
+        print -r -- "BUILD_NETWORK_UP=guest took a DHCP lease; VMware Tools is installed"
+      fi
+      if progress=$(build_ssh "$ip" "Get-Content -LiteralPath 'C:/ProgramData/maclab/windows-update.json' -Raw -ErrorAction Stop") \
+        && phase=$(/usr/bin/jq -er --arg id "$build_id" 'select(.build_id == $id) | .state' <<< "$progress" 2>/dev/null); then
+        print -r -- "BUILD_SERVICING=$(/usr/bin/jq -ac '{state,detail}' <<< "$progress")"
+        case "$phase" in
+          failed) print -u2 "BLOCKED: Windows provisioning or servicing failed in staging"; return 1 ;;
+          waiting-for-display) display_pinned=false ;;
+          provisioned)
+            candidate=$(windows_update_receipt "$build_id" "$previous_ubr" <<< "$progress") || {
+              print -u2 "BLOCKED: incomplete Windows Update receipt or Windows version regression"
+              return 1
+            }
+            if [[ "$display_pinned" == true ]] && build_ssh "$ip" \
+                "Set-Content -LiteralPath 'C:/Windows/Temp/maclab-serviced-$build_id' -Value 'ok' -ErrorAction Stop"; then
+              receipt=$candidate
+              print -r -- "BUILD_WINDOWS_UPDATE=$receipt"
+            fi
+            ;;
+        esac
+      fi
     fi
     # The pinned display can only be set from the host: the Tools resolution
     # plugin answers `vmcli MKS SetGuestResolution` but ignores the in-guest
@@ -651,6 +725,15 @@ await_guest_shutdown() {
           print -u2 -r -- "BUILD_CONSOLE_FRAMES=$shots ($shot_count captured)"
           return 1
         }
+        [[ -n "$receipt" ]] || {
+          print -u2 "BLOCKED: Windows powered off without a verified Windows Update receipt"
+          return 1
+        }
+        windows_fusion_app_running && [[ $(windows_fusion_power_state "$template_vmx") == off ]] || {
+          print -u2 "BLOCKED: Fusion could not confirm the serviced Windows VM is powered off"
+          return 1
+        }
+        ( setopt noclobber; print -r -- "$receipt" > "$template_root/windows-update.json" ) || return 1
         print -r -- "BUILD_CONSOLE_FRAMES=$shots ($shot_count captured)"
         return 0
       fi
@@ -776,7 +859,26 @@ VMXEOF
   [[ -f "$template_vmx" ]] || { print -u2 "BLOCKED: the Windows template VMX was not written"; exit 2; }
 }
 
+# The elevated local provisioning task checks WUA. An OpenSSH logon can be
+# denied access to that COM class. Read both servicing keys on the clone and
+# return no receipt if a key cannot be inspected or a restart is pending.
+clone_update_check() {
+  /usr/bin/tr '\n' ' ' <<'CHECK'
+try {
+  $ErrorActionPreference = 'Stop';
+  $wu = Get-Item -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update';
+  $cbs = Get-Item -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing';
+  if (($wu.GetSubKeyNames() -contains 'RebootRequired') -or ($cbs.GetSubKeyNames() -contains 'RebootPending')) {
+    throw 'Windows servicing still requires a reboot';
+  };
+  Get-Content -LiteralPath 'C:/ProgramData/maclab/windows-update.json' -Raw;
+} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
+CHECK
+}
+
 verify() {
+  local receipt_file="$template_root/windows-update.json" servicing=null build_id=""
+  local -a ssh_options
   claim_template_lock
   if [[ "$replace" == true ]]; then
     [[ -f "$manifest" ]] \
@@ -818,6 +920,25 @@ verify() {
     (( template_running_status == 1 )) || { print -u2 "BLOCKED: Fusion VM inventory could not be read"; exit 2; }
   fi
 
+  # A full clone retains the staged SSH host key even when DHCP assigns a
+  # different address. Only legacy snapshots predate the build alias.
+  ssh_options=(-i "$key" -o BatchMode=yes -o ConnectTimeout=8 -o UserKnownHostsFile="$known_hosts")
+  if [[ "$refresh" == true && ! -e "$receipt_file" && ! -L "$receipt_file" ]] \
+      && /usr/bin/jq -e '.guest.windows.servicing == null' "$manifest" >/dev/null; then
+    ssh_options+=(-o StrictHostKeyChecking=accept-new)
+  else
+    [[ -f "$receipt_file" && ! -L "$receipt_file" ]] || {
+      print -u2 "BLOCKED: Windows template servicing receipt is missing or unsafe"
+      exit 2
+    }
+    build_id=$(/usr/bin/jq -ers '
+      select(length == 1) | .[0].build_id |
+      select(type == "string" and length == 36 and test("^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$"))
+    ' "$receipt_file") || { print -u2 "BLOCKED: Windows template build identity is invalid"; exit 2; }
+    ssh_options+=(-F /dev/null -o IdentitiesOnly=yes -o IdentityAgent=none -o PreferredAuthentications=publickey \
+      -o HostKeyAlias="maclab-build-$build_id" -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes)
+  fi
+
   mkdir -p "$template_state_dir/probes"
   [[ ! -L "$template_state_dir/probes" ]] || {
     print -u2 "BLOCKED: Windows template probe directory must not be a symlink"
@@ -851,8 +972,6 @@ verify() {
     /bin/sleep 2
   done
 
-  ssh_options=(-i "$key" -o BatchMode=yes -o ConnectTimeout=8 \
-    -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$known_hosts")
   deadline=$(( SECONDS + 300 ))
   until /usr/bin/ssh "${ssh_options[@]}" "admin@$ip" cmd.exe /d /c exit 0 >/dev/null 2>&1; do
     (( SECONDS < deadline )) || { print -u2 "BLOCKED: key-only Windows SSH did not become ready"; exit 2; }
@@ -908,6 +1027,20 @@ verify() {
     }
   [[ -s "$logs_dir/notepad.png" ]] || { print -u2 "BLOCKED: Windows WinApp proof screenshot is empty"; exit 2; }
 
+  # Older snapshots can still be re-proved without claiming they were serviced.
+  # For a new build, compare the pre-snapshot receipt with the exact full clone
+  # and its live Windows version before publishing any servicing provenance.
+  if [[ -n "$build_id" ]]; then
+    servicing=$(/usr/bin/ssh "${ssh_options[@]}" "admin@$ip" "$(clone_update_check)" \
+      | windows_update_receipt "$build_id" 0) \
+      && /usr/bin/jq -e --argjson proof "$servicing" --slurpfile saved "$receipt_file" '
+        $saved == [$proof] and .windows.currentBuild == $proof.currentBuild and .windows.ubr == $proof.ubr
+      ' "$guest_json" >/dev/null || {
+        print -u2 "BLOCKED: Windows full clone did not confirm the serviced template build"
+        exit 2
+      }
+  fi
+
   /usr/bin/ssh "${ssh_options[@]}" "admin@$ip" powershell.exe -NoLogo -NoProfile -NonInteractive \
     -Command 'Stop-Computer -Force' >/dev/null 2>&1 || {
       print -u2 "BLOCKED: Windows full-clone probe could not shut down cleanly"
@@ -946,7 +1079,7 @@ verify() {
     --arg provision_schema "$MACLAB_WINDOWS_PROVISION_SCHEMA" \
     --arg provision_sha256 "$provision_hash" \
     --arg verified_at "$(date -u +%FT%TZ)" \
-    --slurpfile guest "$guest_json" '
+    --argjson servicing "$servicing" --slurpfile guest "$guest_json" '
       {
         platform:"windows", hypervisor:"fusion", template:$template,
         vmx:$vmx, vmx_configuration_sha256:$vmx_configuration_sha256,
@@ -959,7 +1092,7 @@ verify() {
         winapp:{version:$winapp_version,sha256:$winapp_sha256},
         provision:{schema:$provision_schema,sha256:$provision_sha256},
         guest:$guest[0], verified_at:$verified_at, vision_proof:"passed"
-      }
+      } | if $servicing == null then . else .guest.windows.servicing = $servicing end
   ' > "$manifest_partial"
   [[ -s "$manifest_partial" ]] || { print -u2 "BLOCKED: Windows template manifest was not created"; exit 2; }
   [[ "$refresh" != true ]] || previous_verified_at=$(/usr/bin/jq -r '.verified_at // ""' "$manifest")

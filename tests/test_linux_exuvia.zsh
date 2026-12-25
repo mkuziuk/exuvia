@@ -180,7 +180,14 @@ exuvia down --run-id linux-delayed >/dev/null
 # final asset, clones the old final and manifest to a recoverable timestamped
 # backup, and only then swaps in the verified staging template.
 print -r -- "$MACLAB_LINUX_TEMPLATE_STAGING_NAME" >> "$mock_root/vms"
+cp "$state/template-manifest-linux.json" "$temp/old-manifest"
+cp "$mock_root/vms" "$temp/old-inventory"
+MOCK_LINUX_UPDATE_FAILED=1 expect_exit 2 exuvia template verify --platform linux --replace
+cmp "$temp/old-manifest" "$state/template-manifest-linux.json"
+cmp "$temp/old-inventory" "$mock_root/vms"
 replacement_output=$(exuvia template verify --platform linux --replace)
+jq -e '.updated_at == "2026-01-01T00:00:00Z" and .kernel == "6.8.0-maclab"' \
+  "$state/template-manifest-linux.json" >/dev/null
 backup_template=$(print -r -- "$replacement_output" | /usr/bin/sed -n 's/^BACKUP_TEMPLATE=//p')
 backup_manifest=$(print -r -- "$replacement_output" | /usr/bin/sed -n 's/^BACKUP_MANIFEST=//p')
 [[ "$backup_template" == "$MACLAB_LINUX_TEMPLATE_NAME-backup-"* ]]

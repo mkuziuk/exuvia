@@ -13,6 +13,9 @@ if [[ "$joined" == *'type-secret.sh type'* ]]; then
 elif [[ "$joined" == *'type-secret.sh clear'* ]]; then
   print -r -- "$joined" >> "$root/secret-clear-argv"
   [[ ${MOCK_SECRET_CLEAR_FAIL:-0} != 1 ]] || exit 71
+elif [[ "$joined" == *'/bin/bash -s -- /usr/local/libexec/maclab/updated-at'* ]]; then
+  print -r -- "${MOCK_LINUX_UPDATED_AT-2026-01-01T00:00:00Z}"
+  [[ ${MOCK_LINUX_UPDATE_FAILED:-0} == 0 ]] || exit 1
 elif [[ "$joined" == *'/usr/local/libexec/maclab/check-linux-x64'* ]]; then
   [[ ${MOCK_X64_FAIL_RUNTIME:-0} != 1 ]] || exit 1
   print -r -- "${MOCK_X64_RUNTIME_RESULT:-maclab-rosetta-x86_64}"
