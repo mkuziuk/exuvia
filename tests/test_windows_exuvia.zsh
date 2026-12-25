@@ -466,7 +466,7 @@ new_run_for windows "$ready_id" >/dev/null
 : > "$mock_root/windows-bridge-requests"
 : > "$mock_root/windows-argv-lines"
 : > "$mock_root/ssh-windows-commands"
-exuvia up --run-id "$ready_id" >/dev/null
+MOCK_WINDOWS_CONCURRENT_SYSTEM=1 exuvia up --run-id "$ready_id" >/dev/null
 assert_file_contains "$mock_root/ssh-windows-commands" 'cmd.exe /d /c exit 0'
 
 # Every run-time helper is proven by guest hash readback before the bridge —
@@ -509,6 +509,7 @@ assert_file_contains "$mock_root/scp-commands" "C:/ProgramData/maclab/runs/$read
   .status == "running" and .clone_type == "full" and .architecture == "arm64"
   and .guest_session == "interactive-console" and .ui_driver_version == "0.5.0"
   and .guest_tools_version == "13.0.0"
+  and .guest_build == "26100" and .guest_update_level == "1742"
   and .windows_hwnd == null and .windows_window_title == null and .windows_app == null
 ' "$ready_file" >/dev/null
 /usr/bin/jq -e '

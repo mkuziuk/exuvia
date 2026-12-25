@@ -30,16 +30,18 @@ $scripts = foreach ($file in @($args[0], "C:\ProgramData\maclab\interactive-runn
 
 const SYSTEM: &str = r#"
 $ProgressPreference = "SilentlyContinue"
-$os = Get-CimInstance Win32_OperatingSystem
-$cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+$ErrorActionPreference = 'Stop'
+$os = Get-CimInstance Win32_OperatingSystem -Property Caption,Version,BuildNumber
+$cpu = Get-CimInstance Win32_Processor -Property Architecture | Select-Object -First 1
+$ubr = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name UBR
 $tools = Get-Service VMTools -ErrorAction Stop
 $toolsBinary = Get-Item "$env:ProgramFiles\VMware\VMware Tools\vmtoolsd.exe" -ErrorAction SilentlyContinue
-$video = Get-CimInstance Win32_VideoController | Where-Object {
+$video = Get-CimInstance Win32_VideoController -Property CurrentHorizontalResolution,CurrentVerticalResolution | Where-Object {
   $null -ne $_.CurrentHorizontalResolution -and $null -ne $_.CurrentVerticalResolution
 } | Select-Object -First 1
 if ((Get-Service sshd).Status -ne "Running" -or $null -eq $video) { exit 21 }
 [ordered]@{
-  caption=$os.Caption; version=$os.Version; build=$os.BuildNumber; updateLevel=$os.CSDVersion
+  caption=$os.Caption; version=$os.Version; build=$os.BuildNumber; updateLevel=[string]$ubr
   architecture=if ($cpu.Architecture -eq 12) { "arm64" } else { "unsupported" }
   toolsStatus=[string]$tools.Status; toolsVersion=[string]$toolsBinary.VersionInfo.FileVersion
   displayWidth=[int]$video.CurrentHorizontalResolution; displayHeight=[int]$video.CurrentVerticalResolution

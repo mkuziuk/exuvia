@@ -198,6 +198,10 @@ if [[ "$semantic" == *'Get-ScheduledTaskInfo'* && "$semantic" == *'ParseFile('* 
   [[ ${MOCK_WINDOWS_EXPIRED_LOGON:-0} != 1 ]] || expired=true
   printf '{"taskState":"Ready","lastTaskResult":1,"explorerSessions":[],"logonUI":true,"passwordExpired":%s,"scripts":[]}\n' "$expired"
 elif [[ "$semantic" == *'Get-FileHash'* && "$semantic" == *'New-Item -ItemType Directory'* ]]; then
+  if [[ ${MOCK_WINDOWS_CONCURRENT_SYSTEM:-0} == 1 ]]; then
+    for i in {1..100}; do [[ ! -e "$root/probed-system" ]] || break; /bin/sleep .02; done
+    [[ -e "$root/probed-system" ]] || exit 1
+  fi
   print -r -- prepare >> "$root/guest-helper-checks"
   : > "$root/guest-helper-uploads"
   [[ "$semantic" == *'Test-Path -LiteralPath $dir -PathType Container'* ]]
@@ -246,13 +250,17 @@ elif [[ "$semantic" == *'SoftwareLicensingProduct'* ]]; then
 elif [[ "$semantic" == *'Get-CimInstance Win32_OperatingSystem).Caption'* ]]; then
   print -r -- 'Microsoft Windows 11 Pro'
 elif [[ "$semantic" == *'Win32_OperatingSystem'* && "$semantic" == *'Win32_Processor'* ]]; then
+  if [[ ${MOCK_WINDOWS_CONCURRENT_SYSTEM:-0} == 1 ]]; then
+    [[ "$semantic" == *'Get-ItemPropertyValue'*'-Name UBR'* ]] || exit 1
+    : > "$root/probed-system"
+  fi
   [[ ${MOCK_WINDOWS_FAIL_SYSTEM:-0} != 1 && "$semantic" == *vmtoolsd.exe*'VersionInfo.FileVersion'* ]] || exit 1
   architecture=arm64
   [[ ${MOCK_WINDOWS_UNSUPPORTED_GUEST_ARCH:-0} != 1 ]] || architecture=unsupported
   tools=Running
   [[ ${MOCK_VMRUN_FAIL_TOOLS:-0} != 1 ]] || tools=Stopped
   /usr/bin/jq -cn --arg architecture "$architecture" --arg tools "$tools" \
-    '{caption:"Microsoft Windows 11 Pro",version:"10.0.26100",build:"26100.1742",updateLevel:"",architecture:$architecture,toolsStatus:$tools,toolsVersion:"13.0.0",displayWidth:1440,displayHeight:900}'
+    '{caption:"Microsoft Windows 11 Pro",version:"10.0.26100",build:"26100",updateLevel:"1742",architecture:$architecture,toolsStatus:$tools,toolsVersion:"13.0.0",displayWidth:1440,displayHeight:900}'
 elif [[ "$semantic" == *'prove-image.ps1'* ]]; then
   # Earlier controllers still run the standalone variance probe in comparisons.
   if [[ ${MOCK_WINDOWS_FAIL_VARIANCE:-0} == 1 ]]; then

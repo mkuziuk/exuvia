@@ -245,8 +245,19 @@ pub fn up(run: &Run, startup: Startup, identity: &Identity) -> Result<()> {
         .map_err(|_| Error::blocked("Fusion could not start the Windows clone"))?;
     let ip = fusion.address(&vmx, &template.vmx, started, cfg.vm_timeout()?)?;
     lifecycle::verify_guest(run, ip.into(), || {
-        windows::prepare_console(run, Some(&|| readiness::diagnostics(run, &fusion, &vmx)))?;
-        let guest = readiness::system(run)?;
+        // The system inventory uses only built-in OS tools. It can run while
+        // the helpers are shipped. Join both gates before any UI input.
+        let guest = std::thread::scope(|scope| {
+            let system =
+                std::thread::Builder::new().spawn_scoped(scope, || readiness::system(run))?;
+            let console =
+                windows::prepare_console(run, Some(&|| readiness::diagnostics(run, &fusion, &vmx)));
+            let guest = system
+                .join()
+                .map_err(|_| Error::blocked("Windows system probe failed"))?;
+            console?;
+            guest
+        })?;
         windows::readiness(run).map_err(|_| {
             Error::blocked(
                 "per-clone WinApp inspect, real input, and nonblank screenshot proof failed",
