@@ -10,9 +10,12 @@ use std::time::Duration;
 
 pub(super) const DEFAULT_APP: &str = "/Applications/VMware Fusion.app";
 const VMX_EXECUTABLE: &str = "Contents/Library/vmware-vmx";
+const PS_LOCALE: &str = "en_US.UTF-8";
 
 fn ps(column: &str, selection: &[&str]) -> Result<Vec<u8>> {
     let output = Command::new("/bin/ps")
+        // Darwin ps escapes even printable UTF-8 bytes under the C locale.
+        .env("LC_ALL", PS_LOCALE)
         .args(selection)
         .args(["-ww", "-o", column])
         .output()?;
@@ -65,10 +68,43 @@ fn service_running(listing: &[u8]) -> bool {
     })
 }
 
+// ps renders control characters as printable escapes. Such a path could
+// otherwise make a running guest look absent even with an unlimited width.
+pub(super) fn check_paths(app: &Path, vmx: &Path) -> Result<()> {
+    let app = checked_path(app)?;
+    let vmx = checked_path(vmx)?;
+    let invalid = || Error::blocked("cannot verify exact Fusion paths in the process inventory");
+    if app.chars().chain(vmx.chars()).any(char::is_control) {
+        return Err(invalid());
+    }
+    if cfg!(target_os = "macos") && !(app.is_ascii() && vmx.is_ascii()) {
+        // Darwin can also escape invisible Unicode format characters. Have
+        // ps render both paths on its own PID, using only a literal argument.
+        let marker = format!("/bin/ps {app} {vmx} ");
+        let probe = Command::new("/bin/zsh")
+            .env("LC_ALL", PS_LOCALE)
+            .args([
+                "-fc",
+                r#"exec -a "$1" /bin/ps -p $$ -ww -o command="#,
+                "ps",
+                &marker,
+            ])
+            .output()?;
+        if !probe.status.success()
+            || !probe.stderr.is_empty()
+            || !probe.stdout.starts_with(marker.as_bytes())
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
 // ps uses spaces both between arguments and inside paths. Only a complete
 // executable prefix and the exact final VMX path are acceptable. Other
 // processes on the host may have non-UTF-8 command lines.
 pub(super) fn vmx_pids(listing: &[u8], app: &Path, vmx: &Path) -> Result<Vec<u32>> {
+    check_paths(app, vmx)?;
     let invalid = || Error::blocked("incomplete Fusion process inventory");
     let rows = listing.strip_suffix(b"\n").ok_or_else(invalid)?;
     let executables = [app, Path::new(DEFAULT_APP)].map(|p| p.join(VMX_EXECUTABLE));
@@ -161,8 +197,8 @@ mod tests {
     fn candidate_search_includes_renamed_apps_and_untruncated_argv() {
         use std::{os::unix::process::CommandExt, process::Stdio};
 
-        let app = Path::new("/Volumes/External SSD/Renamed [App].app");
-        let vmx = Path::new("/path with spaces/guest (+).vmx");
+        let app = Path::new("/Volumes/External SSD/Renamed [試].app");
+        let vmx = Path::new("/path with spaces/гость (+).vmx");
         let mut child = Command::new("/bin/sh")
             .env_clear()
             .arg0(app.join(VMX_EXECUTABLE))
@@ -201,6 +237,11 @@ mod tests {
         let cmd = format!("{} -s option {}", exe.display(), vmx.display());
         let rows = format!(" 1 /bin/sh -c {cmd}\n 2 {cmd}.other\n 3 {cmd}\n");
         assert_eq!(vmx_pids(rows.as_bytes(), app, vmx).unwrap(), [3]);
+        let escaped = Path::new("/path\twith tab/guest.vmx");
+        assert!(vmx_pids(rows.as_bytes(), app, escaped).is_err());
+        assert!(vmx_pids(rows.as_bytes(), escaped, vmx).is_err());
+        #[cfg(target_os = "macos")]
+        assert!(check_paths(app, Path::new("/path\u{200d}/guest.vmx")).is_err());
         for invalid in [
             "",
             "\n",

@@ -170,7 +170,7 @@ windows_fusion_vmx_processes() {
   # A failed or truncated process listing cannot prove the VM stopped.
   setopt localoptions pipefail
   local vmx=$1 app=${MACLAB_FUSION_APP:-/Applications/VMware Fusion.app}
-  /bin/ps -axww -o pid=,command= | windows_fusion_probe vmx-processes "${app:A}" "$vmx"
+  LC_ALL=en_US.UTF-8 /bin/ps -axww -o pid=,command= | windows_fusion_probe vmx-processes "${app:A}" "$vmx"
 }
 
 windows_fusion_clear_stopped_process() {

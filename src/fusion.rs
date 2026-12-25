@@ -211,6 +211,7 @@ pub fn up(run: &Run, startup: Startup, identity: &Identity) -> Result<()> {
         ));
     }
     let fusion = host(cfg)?.for_run(run);
+    process::check_paths(&fusion.app, &vmx)?;
     let template = template::verify(cfg, &fusion, source, snapshot)?;
     check_interrupted()?;
     let _reservation = ownership::reserve(run, &vmx, startup)?;
@@ -256,7 +257,9 @@ pub fn up(run: &Run, startup: Startup, identity: &Identity) -> Result<()> {
                 .join()
                 .map_err(|_| Error::blocked("Windows system probe failed"))?;
             console?;
-            guest
+            // sshd can answer while VMware Tools and the display are still
+            // starting. Repeat a failed inventory once on the ready desktop.
+            guest.or_else(|_| readiness::system(run))
         })?;
         windows::readiness(run).map_err(|_| {
             Error::blocked(

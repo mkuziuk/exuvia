@@ -55,6 +55,8 @@ chmod +x "$MACLAB_OSASCRIPT_BIN"
 {
   sed '$d' "$MACLAB_HOME/libexec/template/windows/bootstrap-template.zsh"
   cat <<'SH'
+function /bin/ps { print -r -- '  1 /sbin/launchd'; }
+claim_template_lock
 prepare_staging
 touch "$template_vmx"
 staged=$template_vmx
@@ -63,6 +65,9 @@ activate_staging
 [[ $(<"$MOCK_MACLAB_ROOT/close-requests") == "$staged" ]]
 SH
 } > "$temp/activate.zsh"
+unprintable="${temp:A}/template"$'\t'state
+expect_exit 2 env MACLAB_STATE_DIR="$unprintable" zsh "$temp/activate.zsh" prepare
+[[ ! -e "$unprintable/active/windows" && ! -e "$unprintable/templates" ]]
 MACLAB_STATE_DIR="${temp:A}/template state" zsh "$temp/activate.zsh" prepare >/dev/null
 : > "$mock_root/close-requests"
 

@@ -25,7 +25,9 @@ pub fn prepare_console(run: &Run, local: Option<&dyn Fn() -> Result<Value>>) -> 
     let mut expiry_probe = local;
     while deadline.next_attempt()? {
         let remaining = deadline.remaining();
-        let timeout = remaining.as_secs().clamp(1, 15);
+        // Give the bridge the last fractional second. The outer deadline
+        // still bounds the full request, including SSH and lease renewal.
+        let timeout = (remaining.as_secs() + 1).min(15);
         match transport::with_timeout(remaining, || windows::health(run, timeout)) {
             Ok(health) if !deadline.remaining().is_zero() => {
                 return write_json(&run.results()?.join("windows-bridge-ready.json"), &health);

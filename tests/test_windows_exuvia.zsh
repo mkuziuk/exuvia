@@ -29,16 +29,17 @@ update_state() {
 (
   source "$MACLAB_HOME/libexec/windows-fusion.zsh"
   MACLAB_FUSION_APP='/Volumes/External SSD/VMware Fusion.app'
-  vmx='/test #1/clone.vmx'
+  vmx='/test #1/гость.vmx'
   executable="$MACLAB_FUSION_APP/Contents/Library/vmware-vmx"
   function /bin/ps {
+    [[ "$LC_ALL" == en_US.UTF-8 ]] || return 1
     print -r -- "  101 $executable -s option $vmx"
     print -r -- "  102 /Applications/VMware Fusion.app/Contents/Library/vmware-vmx $vmx"
     print -r -- "  103 /bin/zsh -c $executable $vmx"
     print -r -- "  104 $executable $vmx.old"
     print -r -- "  105 $executable /other/clone.vmx"
   }
-  [[ $(windows_fusion_vmx_processes "$vmx") == $'101\n102' ]]
+  [[ $(LC_ALL=C windows_fusion_vmx_processes "$vmx") == $'101\n102' ]]
   function /bin/ps {
     [[ "$*" == '-axww -o comm=' ]] || return 1
     print -r -- "$MACLAB_FUSION_APP/Contents/MacOS/VMware Fusion"
@@ -346,6 +347,7 @@ faults=(
   MOCK_WINDOWS_HELPER_STALL helpers
   MOCK_WINDOWS_HELPER_WRONG_PATH helpers
   MOCK_WINDOWS_FAIL_SYSTEM readiness
+  MOCK_VMRUN_FAIL_TOOLS 'VMware Tools'
   MOCK_WINDOWS_UNSUPPORTED_GUEST_ARCH ARM64
   MOCK_WINDOWS_DROP_TYPED_TEXT per-clone
   MOCK_WINDOWS_FAIL_VARIANCE per-clone
@@ -467,6 +469,10 @@ new_run_for windows "$ready_id" >/dev/null
 : > "$mock_root/windows-argv-lines"
 : > "$mock_root/ssh-windows-commands"
 MOCK_WINDOWS_CONCURRENT_SYSTEM=1 exuvia up --run-id "$ready_id" >/dev/null
+# The early inventory must overlap shipping, then retry after console health.
+[[ $(<"$mock_root/probed-system") == $'StartPending\nRunning' ]]
+# A five-second budget must not become four before the first SSH request.
+[[ $(grep -A1 -m1 -x -- '-TimeoutMs' "$mock_root/windows-argv-lines") == $'-TimeoutMs\n5000' ]]
 assert_file_contains "$mock_root/ssh-windows-commands" 'cmd.exe /d /c exit 0'
 
 # Every run-time helper is proven by guest hash readback before the bridge —

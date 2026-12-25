@@ -197,6 +197,9 @@ trap 'exit 129' HUP
 
 claim_template_lock() {
   local owner="" stage
+  # A fresh stage uses this same state root. Prove ps can represent the
+  # configured paths before starting a VM whose exit we could not verify.
+  windows_fusion_vmx_processes "$template_vmx" >/dev/null || exit 2
   if ! /bin/mkdir "$command_lock" 2>/dev/null; then
     [[ -f "$command_lock/owner" ]] && owner=$(<"$command_lock/owner") || owner=unknown
     print -u2 -r -- "BLOCKED: Windows template maintenance is already owned by $owner"
