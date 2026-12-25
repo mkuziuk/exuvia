@@ -16,7 +16,9 @@ Up to three suites run at a time. Each gets a private home, temporary state, sim
 
 The hosted job has an eight-minute execution limit. Runner assignment can add queue time. A new push cancels obsolete checks on the same pull request. Pushes to `main` and ordinary manual runs keep the Apple silicon job described below.
 
-Pull requests use a separate Intel macOS 26 runner pool. CI checks the default controller for `aarch64-apple-darwin` and runs the full VM-free suite on Intel with pinned [FFmpeg and ffprobe archives](tests/ci-intel-media.zsh). Use `--ci-fixtures` only in a disposable CI checkout. It writes a fixture build to `target/release` whose local host checks require the suite's sandbox and mock tools. Rebuild with the default features before using Exuvia on a real host.
+Pull requests use Intel macOS 26 runners with pinned [FFmpeg and ffprobe archives](tests/ci-intel-media.zsh). The full VM-free suite runs alongside the default controller check for `aarch64-apple-darwin`. Both must pass. CI reuses Cargo dependencies within a pull request when the compiler and dependency files match. It removes Exuvia build outputs before saving that cache.
+
+Use `--ci-fixtures` only in a disposable checkout with the Apple silicon Rust target installed. It writes a fixture build to `target/release` whose local host checks require the suite's sandbox and mock tools. Rebuild with the default features before using Exuvia on a real host.
 
 - For controller changes, start with [the command definitions](src/cli.rs), [run state](src/run.rs) and [lifecycle](src/lifecycle.rs). The controller reads the target map at creation. Later commands use the persisted target. Preserve unknown fields when updating old records.
 - Keep template pins in [one place](config/pins.zsh). The build imports literal assignments from that file. Rebuild after a pin change. Use [the paired benchmark](docs/acceptance.md#timing-checks) to compare a release build with the previous controller.

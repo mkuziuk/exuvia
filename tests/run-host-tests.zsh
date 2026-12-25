@@ -28,6 +28,14 @@ if [[ ${1:-} != --prebuilt ]]; then
   zsh tests/build-controller.zsh "$@"
 fi
 
+# The target check uses its own build directory. Limit it to one worker
+# while the Intel fixtures run against the two finished release binaries.
+check_pid=
+if [[ ${1:-} == --ci-fixtures ]]; then
+  cargo check --locked --all-targets --target aarch64-apple-darwin --jobs 1 &
+  check_pid=$!
+fi
+
 # Keep user credentials, Git preferences and harness overrides out of tests.
 # Only the version stub belongs on PATH. The suites select other mocks explicitly.
 mkdir "$scratch/home" "$scratch/bin"
@@ -67,4 +75,7 @@ suites=(
 print -r -- "Replaying public screenshots"
 /usr/bin/env -i HOME="$scratch/home" PATH="$scratch/bin:$PATH" LANG=en_US.UTF-8 \
   PYTHONDONTWRITEBYTECODE=1 python3 docs/example/replay.py
+if [[ -n $check_pid ]]; then
+  wait "$check_pid"
+fi
 print -r -- "Passed all ${#suites} host suites and the screenshot replay."
