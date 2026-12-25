@@ -15,7 +15,7 @@ const RENEWAL: &str = "“Peekaboo” is requesting to bypass the system private
 
 pub(super) fn ui(run: &Run, timeout: u64, args: &[&str]) -> Result<Vec<u8>> {
     let mut verify_click = None;
-    if matches!(args[0], "click" | "type" | "scroll")
+    if matches!(args[0], "click" | "type" | "scroll" | "hotkey" | "press")
         && args.contains(&"--foreground")
         && args.contains(&"--no-auto-focus")
     {

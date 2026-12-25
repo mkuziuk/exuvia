@@ -72,6 +72,9 @@ elif [[ "$joined" == *'peekaboo click '* ]]; then
 elif [[ "$joined" == *'peekaboo type '* ]]; then
   touch "$MOCK_MACLAB_ROOT/mac-typed"
   print -r -- '{"success":true}'
+elif [[ "$joined" == *'peekaboo hotkey '* || "$joined" == *'peekaboo press '* ]]; then
+  touch "$MOCK_MACLAB_ROOT/mac-key"
+  print -r -- '{"success":true,"data":{"success":true,"deliveryMode":"foreground"}}'
 elif [[ "$joined" == *'peekaboo window focus --app '*'--window-id 49 --verify --json'* ]]; then
   [[ ${MOCK_FINDER_RETRY:-0} != 0 && -e "$MOCK_MACLAB_ROOT/activation-finder" ]] || exit 1
   touch "$MOCK_MACLAB_ROOT/activation-retry"

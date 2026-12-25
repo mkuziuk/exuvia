@@ -489,7 +489,11 @@ flags=(--app 'Maclab Fixture' --window-title 'Maclab Fixture' --window-id 49 --f
 MOCK_MACOS_CLICK_TARGET=UserNotificationCenter expect_exit 2 exuvia ui --run-id "$id" -- click --on elem_2 "${flags[@]}"
 exuvia ui --run-id "$id" -- click --on elem_2 "${flags[@]}" >/dev/null
 MOCK_MACOS_BACKGROUND=1 expect_exit 2 exuvia ui --run-id "$id" -- type accepted "${flags[@]}"
-[[ ! -e "$mock_root/mac-typed" ]]
+MOCK_MACOS_BACKGROUND=1 expect_exit 2 exuvia ui --run-id "$id" -- hotkey cmd+comma "${flags[@]}"
+MOCK_MACOS_BACKGROUND=1 expect_exit 2 exuvia ui --run-id "$id" -- press return "${flags[@]}"
+[[ ! -e "$mock_root/mac-typed" && ! -e "$mock_root/mac-key" ]]
+exuvia ui --run-id "$id" -- hotkey cmd+comma "${flags[@]}" >/dev/null
+[[ -e "$mock_root/mac-key" ]]
 exuvia ui --run-id "$id" -- type accepted "${flags[@]}" >/dev/null
 [[ -e "$mock_root/mac-typed" ]]
 exuvia finish --run-id "$id" --status PASS --summary Done >/dev/null
