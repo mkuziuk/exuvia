@@ -19,6 +19,16 @@ fi
 print -r -- "$*" >> "$root/scp-commands"
 
 destination=${@[-1]}
+upload_helper() {
+  local source=$1 target=$2
+  [[ -f "$source" && ! -L "$source" && "${source:t}" == "${target:t}" ]]
+  /bin/cp "$source" "$root/guest-${target:t}"
+  if [[ ${MOCK_WINDOWS_CORRUPT_HELPER:-0} == 1 && "$target" == */bridge-client.ps1 ]]; then
+    print -r -- corrupt >> "$root/guest-${target:t}"
+  fi
+  print -r -- "$target" >> "$root/guest-helper-uploads"
+}
+
 # A multi-source command names only the destination directory. Record the
 # individual files separately so the guest hash check can detect partial SCPs.
 if [[ "$destination" == *:C:/ProgramData/maclab/* ]]; then
@@ -26,18 +36,17 @@ if [[ "$destination" == *:C:/ProgramData/maclab/* ]]; then
   if [[ "$guest" == */runs/*/helpers ]]; then
     [[ "${@[-4]}" == -- && "${@[-3]}" == */bridge-client.ps1 && "${@[-2]}" == */install-artifact.ps1 ]]
     for source in "${@[-3]}" "${@[-2]}"; do
-      [[ -f "$source" && ! -L "$source" ]]
       if [[ ${MOCK_WINDOWS_HELPER_PARTIAL:-0} == 1 && "$source" == */install-artifact.ps1 ]]; then
         continue
       fi
-      print -r -- "$guest/${source:t}" >> "$root/guest-helper-uploads"
+      upload_helper "$source" "$guest/${source:t}"
     done
   elif [[ "$guest" == */runs/*/staging/*.(exe|msi) ]]; then
     print -r -- "$guest" >> "$root/guest-artifact-uploads"
     /bin/cp "${@[-2]}" "$root/windows-upload"
     [[ ${MOCK_WINDOWS_CORRUPT_ARTIFACT:-0} != 1 ]] || print -r -- corrupt >> "$root/windows-upload"
   elif [[ "$guest" == */helpers/*.ps1 || "$guest" == */interactive-runner.ps1 ]]; then
-    print -r -- "$guest" >> "$root/guest-helper-uploads"
+    upload_helper "${@[-2]}" "$guest"
   fi
 fi
 

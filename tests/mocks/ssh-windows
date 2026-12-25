@@ -5,16 +5,22 @@ root=${MOCK_MACLAB_ROOT:?}
 joined="$*"
 print -r -- "$joined" >> "$root/ssh-windows-commands"
 [[ ${MOCK_WINDOWS_SSH_FAIL:-0} != 1 ]] || exit 255
-if [[ ${MOCK_SSH_MISS_ONCE:-0} == 1 && ${argv[-1]:-} == 'cmd.exe /d /c exit 0' ]]; then
-  [[ -s "$root/ssh-probes" ]] || { print -r -- miss > "$root/ssh-probes"; exit 255; }
-  print -r -- ready >> "$root/ssh-probes"
+if [[ ${argv[-1]:-} == 'cmd.exe /d /c exit 0' ]]; then
+  if [[ ${MOCK_SSH_MISS_ONCE:-0} == 1 ]]; then
+    [[ -s "$root/ssh-probes" ]] || { print -r -- miss > "$root/ssh-probes"; exit 255; }
+    print -r -- ready >> "$root/ssh-probes"
+  fi
+  exit 0
 fi
 
 # Decode the shell/early Rust array and the current packed argv in the same
 # process. A final NUL protects trailing newlines from command substitution.
-packet=$(/usr/bin/perl -MMIME::Base64=decode_base64 -MEncode=decode -e '
+packet=$(/usr/bin/perl -MMIME::Base64=decode_base64 -e '
   my ($encoded) = $ARGV[0] =~ /(?:-EncodedCommand|-enc)(?:=|\s+)([A-Za-z0-9+\/=]+)/i;
-  my $script = decode("UTF-16LE", decode_base64($encoded // ""));
+  my $script = decode_base64($encoded // "");
+  # The wrapper is ASCII in UTF-16LE. Its base64 arguments contain UTF-8.
+  die "invalid PowerShell wrapper" unless $script =~ /\A(?:[\x01-\x7f]\0)*\z/;
+  $script =~ tr/\0//d;
   print $script, "\0";
   if ($script =~ /FromBase64String\(\x27([A-Za-z0-9+\/=]+)\x27\)/) {
     print decode_base64($1), "\0";
@@ -210,7 +216,8 @@ elif [[ "$semantic" == *'Get-FileHash'* && "$semantic" == *'New-Item -ItemType D
   : > "$root/guest-helper-uploads"
   [[ "$semantic" == *'Test-Path -LiteralPath $dir -PathType Container'* ]]
   [[ ${remote_argv[-3]} == *'\helpers' && ${remote_argv[-2]} == 'C:\ProgramData\maclab\interactive-runner.ps1' ]]
-  hash=$(/usr/bin/shasum -a 256 -- "$MACLAB_HOME/libexec/guest/windows/interactive-runner.ps1" | /usr/bin/awk '{print $1}')
+  hash=$(/usr/bin/openssl dgst -sha256 -r "$MACLAB_HOME/libexec/guest/windows/interactive-runner.ps1")
+  hash=${hash%% *}
   [[ ${MOCK_WINDOWS_RUNNER_STALE:-0} != 1 ]] || hash=$(printf '%064d' 0)
   if [[ "$hash" != "${remote_argv[-1]}" && "$semantic" == *'IsReadOnly = $false'* ]]; then
     print -r -- "${remote_argv[-2]}" >> "$root/guest-readonly-cleared"
@@ -221,10 +228,13 @@ elif [[ "$semantic" == *'Get-FileHash'* && "$semantic" == *'ConvertTo-Json'* ]];
   [[ ${MOCK_WINDOWS_HELPER_UPLOAD_FAIL:-0} != 1 ]] || exit 1
   for guest_path in "${remote_argv[@]:6}"; do
     helper=${guest_path##*\\}
+    file="$MACLAB_HOME/libexec/guest/windows/interactive-runner.ps1"
     if [[ "$helper" != interactive-runner.ps1 || ${MOCK_WINDOWS_RUNNER_STALE:-0} == 1 ]]; then
       /usr/bin/grep -Fxq -- "${guest_path//\\//}" "$root/guest-helper-uploads" || exit 1
+      file="$root/guest-$helper"
     fi
-    hash=$(/usr/bin/shasum -a 256 -- "$MACLAB_HOME/libexec/guest/windows/$helper" | /usr/bin/awk '{print $1}')
+    hash=$(/usr/bin/openssl dgst -sha256 -r "$file")
+    hash=${hash%% *}
     [[ ${MOCK_WINDOWS_HELPER_STALE:-} != "$helper" ]] || hash=$(printf '%064d' 0)
     [[ ${MOCK_WINDOWS_HELPER_WRONG_PATH:-0} != 1 ]] || guest_path="C:\\wrong\\$helper"
     /usr/bin/jq -cn --arg guest_path "$guest_path" --arg sha256 "$hash" '
