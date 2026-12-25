@@ -57,6 +57,22 @@ After installing the focus fixes on both Ubuntu profiles, the template checks op
 
 The [Rillo 1.12.0 protocol](../tests/exuvia/rillo-macos.md) also exercised an ARM64 DMG on Tahoe 26.5. Both attempts installed and launched it. The baseline stopped at Settings when navigation could not be established. On `c96fa14`, the first library capture showed only an empty window, so the first visual assertion failed. The evidence cannot distinguish an early capture from an application fault. Both clones were deleted. No timing comparison uses those incomplete scenarios.
 
+### Tahoe 26.6.2 verification
+
+On December 25, 2026, the replacement template passed verification on macOS 26.6.2 (25G83) with Peekaboo 3.10.0. Verification checked Accessibility, Screen Recording and Event Synthesizing, then confirmed the typed marker in TextEdit and captured its window. The previous template and manifest were backed up.
+
+Two ZIP runs on `56478e7` stopped before installation with `WINDOW_NOT_FOUND`. A separate diagnostic clone showed that AccessibilityUIServer held focus without a window. Opening the existing Finder process restored a usable desktop.
+
+Three fresh clones on `3af0643` exercised the same ARM64 fixture. The ZIP and DMG guests started with Terminal in front. The app bundle guest reproduced the windowless login. Exuvia opened Finder, confirmed its process ID and captured its window before installing the app. Each run verified the initial screen, typed `accepted` and confirmed the changed status in the same window after pressing **Change state**.
+
+| Input | VM ready | App launched | Guest deleted | Result |
+| --- | ---: | ---: | ---: | --- |
+| ZIP | 18 | 25 | 83 | PASS |
+| DMG | 17 | 39 | 109 | PASS |
+| App bundle | 17 | 24 | 95 | PASS |
+
+Times are cumulative seconds from run creation. All six clones were deleted and the platform lock was released. None used credentials or recording.
+
 ### Earlier shell controller
 
 On December 24, 2026, separate executors ran the following checks one at a time on one Apple silicon Mac. Each used a fresh guest and verified deletion. Ready, launched and deleted times start at run creation. The recording column gives the length of the silent guest video.

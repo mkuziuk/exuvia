@@ -7,8 +7,9 @@ trap '/bin/rm -rf "$temp"' EXIT INT TERM
 source "$MACLAB_HOME/tests/platform_test_helpers.zsh"
 platform_test_setup
 
-# Require two actual in-flight SSH calls, without a wall-time assertion. Each
-# platform's first probe waits for a peer to arrive before it can return.
+# The mock can spend two seconds waiting for a peer. Give it time to
+# report overlap under load. The stalled-probe case sets its own deadline.
+export MACLAB_SSH_TIMEOUT_SECONDS=5
 export MACLAB_SSH_BIN="$temp/ssh"
 cat > "$MACLAB_SSH_BIN" <<'MOCK'
 #!/bin/zsh
