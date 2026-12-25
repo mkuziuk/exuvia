@@ -166,7 +166,7 @@ public static class MaclabInteractiveNative {
 '@ -ReferencedAssemblies @('System.Core.dll', 'System.dll')
 
 function Read-Exact([System.IO.Stream] $Stream, [int] $Count) {
-    $buffer = New-Object byte[] $Count
+    $buffer = [byte[]]::new($Count)
     $offset = 0
     while ($offset -lt $Count) {
         $async = $Stream.BeginRead($buffer, $offset, $Count - $offset, $null, $null)
@@ -175,7 +175,8 @@ function Read-Exact([System.IO.Stream] $Stream, [int] $Count) {
         if ($read -le 0) { throw 'pipe closed before the request was complete' }
         $offset += $read
     }
-    return $buffer
+    # Return the original buffer so the caller can clear it after decoding.
+    return ,$buffer
 }
 
 function Read-Frame([System.IO.Stream] $Stream, [int] $Limit) {
@@ -467,7 +468,7 @@ if ($VideoPipeName -ne '') {
         $jpeg = [System.IO.MemoryStream]::new()
         $deadline = [DateTime]::UtcNow.AddHours(2)
         while ([DateTime]::UtcNow -lt $deadline) {
-            $op = Read-Exact $stream 1
+            $op = (Read-Exact $stream 1)[0]
             if ($op -eq 0) {
                 if ($null -ne $worker -and -not $worker.HasExited) { exit 74 }
                 $control.Dispose()
@@ -479,7 +480,7 @@ if ($VideoPipeName -ne '') {
             if ($op -ne 1 -or [MaclabInteractiveNative]::WTSGetActiveConsoleSessionId() -ne $sessionId) { exit 70 }
             if ($pending.IsCompleted) {
                 $control.EndWaitForConnection($pending)
-                if ((Read-Exact $control 1) -ne 1) { exit 74 }
+                if ((Read-Exact $control 1)[0] -ne 1) { exit 74 }
                 if ($null -ne $worker) {
                     if (-not $worker.HasExited) { exit 74 }
                     $worker.Dispose()
@@ -487,7 +488,7 @@ if ($VideoPipeName -ne '') {
                 $worker = [MaclabInteractiveNative]::StartUiWorker("$VideoPipeName-worker", $sessionId)
                 $control.Write([BitConverter]::GetBytes([uint32] $worker.Id), 0, 4)
                 $control.Flush()
-                if ((Read-Exact $control 1) -ne 0) { exit 74 }
+                if ((Read-Exact $control 1)[0] -ne 0) { exit 74 }
                 $control.Disconnect()
                 $pending = $control.BeginWaitForConnection($null, $null)
             }

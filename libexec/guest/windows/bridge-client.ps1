@@ -75,7 +75,7 @@ function Write-All([System.IO.Stream] $Stream, [byte[]] $Bytes) {
 }
 
 function Read-Exact([System.IO.Stream] $Stream, [int] $Count) {
-    $buffer = New-Object byte[] $Count
+    $buffer = [byte[]]::new($Count)
     $offset = 0
     while ($offset -lt $Count) {
         $async = $Stream.BeginRead($buffer, $offset, $Count - $offset, $null, $null)
@@ -86,7 +86,8 @@ function Read-Exact([System.IO.Stream] $Stream, [int] $Count) {
         if ($read -le 0) { throw 'interactive bridge closed before a complete response' }
         $offset += $read
     }
-    return $buffer
+    # Keep one byte array. A pipeline item per byte also loses empty frames.
+    return ,$buffer
 }
 
 function Read-Frame([System.IO.Stream] $Stream) {

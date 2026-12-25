@@ -604,6 +604,50 @@ exit "$MOCK_BRIDGE_STATUS"
 
 
 class WindowsGuestContractTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("pwsh"), "optional PowerShell verification")
+    def test_pipe_readers_keep_exact_binary_frames_and_reject_truncation(self) -> None:
+        for path in (WINDOWS_BRIDGE_CLIENT, WINDOWS_INTERACTIVE_RUNNER):
+            source = path.read_text(encoding="utf-8")
+            start = source.index("function Read-Exact(")
+            end = source.index("\n}", source.index("function Read-Frame(")) + 2
+            script = r"""
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$TimeoutMs = 1000
+$MaximumFrameBytes = 4096
+""" + source[start:end] + r"""
+function Read-TestFrame([byte[]] $Bytes) {
+    $stream = [IO.MemoryStream]::new($Bytes)
+    try { return Read-Frame $stream $MaximumFrameBytes } finally { $stream.Dispose() }
+}
+foreach ($size in 0, 1, 4, 4096) {
+    $data = [byte[]]::new($size)
+    [Random]::new(123).NextBytes($data)
+    $frame = Read-TestFrame ([BitConverter]::GetBytes([uint32] $size) + $data)
+    if ($frame -isnot [byte[]] -or [Convert]::ToBase64String($frame) -cne [Convert]::ToBase64String($data)) {
+        throw "frame mismatch at $size bytes"
+    }
+}
+foreach ($bad in @([byte[]](3,0), [byte[]](2,0,0,0,1), [byte[]](1,16,0,0))) {
+    try { $null = Read-TestFrame $bad } catch {
+        if ($_.Exception.Message -match 'closed before|size limit') { continue }
+        throw
+    }
+    throw 'accepted invalid frame'
+}
+foreach ($op in 0, 1, 255) {
+    $stream = [IO.MemoryStream]::new([byte[]] @($op))
+    if ((Read-Exact $stream 1)[0] -ne $op) { throw 'wrong control byte' }
+    $stream.Dispose()
+}
+"""
+            with self.subTest(helper=path.name):
+                result = subprocess.run(
+                    ["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
+                    text=True, capture_output=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_readiness_owns_the_fixed_fixture_and_checks_it_before_input(self) -> None:
         runner = WINDOWS_INTERACTIVE_RUNNER.read_text(encoding="utf-8")
         proof = runner.split("        'readiness' {", 1)[1].split("        'see' {", 1)[0]
