@@ -16,7 +16,7 @@ Up to three suites run at a time. Each gets a private home, temporary state, sim
 
 The hosted job has an eight-minute execution limit. Runner assignment can add queue time. A new push cancels obsolete checks on the same pull request. Pushes to `main` and ordinary manual runs keep the Apple silicon job described below.
 
-Pull requests use Intel macOS 26 runners with pinned [FFmpeg and ffprobe archives](tests/ci-intel-media.zsh). The full VM-free suite runs alongside the default controller check for `aarch64-apple-darwin`. Both must pass. CI reuses Cargo dependencies within a pull request when the compiler and dependency files match. It removes Exuvia build outputs before saving that cache.
+Pull requests use Intel macOS 26 runners with pinned [FFmpeg and ffprobe archives](tests/ci-intel-media.zsh). The full VM-free suite runs alongside the default controller check for `aarch64-apple-darwin`. Both must pass. CI reuses Cargo dependencies and the two video archives within a pull request when the compiler and pins match. It removes Exuvia build outputs before saving that cache and verifies both archives on every run.
 
 Use `--ci-fixtures` only in a disposable checkout with the Apple silicon Rust target installed. It writes a fixture build to `target/release` whose local host checks require the suite's sandbox and mock tools. Rebuild with the default features before using Exuvia on a real host.
 

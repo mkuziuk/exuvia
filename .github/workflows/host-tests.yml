@@ -33,25 +33,28 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Prepare the Apple silicon target and Intel video tools
+      - name: Identify the Rust toolchain
         id: tools
+        if: github.event_name == 'pull_request'
+        run: echo "rust=$(rustc -Vv | shasum -a 256 | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Reuse dependencies and video archives within this pull request
+        if: github.event_name == 'pull_request'
+        id: deps
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: exuvia-${{ runner.arch }}-${{ github.event.number }}-${{ steps.tools.outputs.rust }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'tests/ci-intel-media.zsh') }}
+          path: |
+            target
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ${{ runner.temp }}/exuvia-archives
+      - name: Prepare the Apple silicon target and verify Intel video tools
         if: github.event_name == 'pull_request'
         run: |
           zsh tests/ci-intel-media.zsh &
           media_pid=$!
           rustup target add aarch64-apple-darwin
-          echo "rust=$(rustc -Vv | shasum -a 256 | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           wait "$media_pid"
-      - name: Reuse Rust dependencies within this pull request
-        if: github.event_name == 'pull_request'
-        id: deps
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: exuvia-${{ runner.arch }}-${{ github.event.number }}-${{ steps.tools.outputs.rust }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
-          path: |
-            target
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/index
       - name: Install Apple silicon video test tools
         if: ${{ !inputs.local_job && github.event_name != 'pull_request' }}
         env:
