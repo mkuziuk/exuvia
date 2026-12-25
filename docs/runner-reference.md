@@ -90,6 +90,8 @@ The Windows interactive runner launches only the exact installed executable bene
 
 ## Windows ARM expectations
 
+For `inspect` and `see`, `data.windows` preserves the full WinApp window tree with its original child lists. The flat `data.ui_elements` index includes each control’s own driver fields in `raw`. Read descendants from `data.windows` so nested panels need only one copy of each subtree in the evidence.
+
 Before app installation, one interactive request launches the fixed Notepad fixture, waits for its window, enters a run-specific marker with real input, reads it back and captures the window. It closes the exact process it started, including on failure. The host checks the process ID, window handle, text, dimensions and nonblank pixels. Typing can add an asterisk to the Notepad title. The fixture identity stays in the readiness evidence. It never becomes the default target for later UI input.
 
 For the usual 60-second app launch, one new console task starts the installed executable once and queries its window by process ID. Only a read-only query can repeat. The bridge caps each request at 60 seconds, so longer explicit launch budgets use separate window queries after a single launch. Ambiguous results block selection. A subsequent `see` request selects, inspects and captures the app window in one task. The title and handle must agree throughout.

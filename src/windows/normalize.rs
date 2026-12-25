@@ -74,7 +74,18 @@ fn flatten(nodes: &Value, window: &Value, controls: &mut Vec<Value>) {
             "role_description":role,"is_actionable":actionable,
             "bounds":rect,"window_hwnd":window["hwnd"],"window_title":window["title"]
         });
-        control["raw"] = element.clone();
+        // The complete tree lives in data.windows. Copying all descendants
+        // into each ancestor's flat entry can make one deep window quadratic.
+        control["raw"] = match element {
+            Value::Object(props) if element["children"].is_array() => Value::Object(
+                props
+                    .iter()
+                    .filter(|(k, _)| *k != "children")
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            ),
+            _ => element.clone(),
+        };
         controls.push(control);
         flatten(&element["children"], window, controls);
     }

@@ -257,6 +257,10 @@ exit "$MOCK_BRIDGE_STATUS"
         self.assertEqual(result["data"]["windows"], payload["windows"])
         self.assertEqual(result["data"]["depth"], 4)
         self.assertEqual(result["data"]["interactive"], True)
+        root = payload["windows"][0]["elements"][0]
+        self.assertEqual(result["data"]["ui_elements"][0]["raw"],
+                         {k: v for k, v in root.items() if k != "children"})
+        self.assertEqual(result["data"]["ui_elements"][1]["raw"], root["children"][0])
         self.assertEqual(result["data"]["window_title"], "Maclab Fixture")
         self.assertRegex(result["data"]["snapshot_id"], r"^windows-fixture-run-")
         secure = result["data"]["ui_elements"][1]
@@ -381,6 +385,10 @@ exit "$MOCK_BRIDGE_STATUS"
         self.assertEqual(len(summary["controls"]) + summary["remaining"], 68)
         saved = json.loads(Path(summary["accessibility"]).read_text())
         self.assertEqual(saved["data"]["windows"], tree["windows"])
+        controls = saved["data"]["ui_elements"]
+        self.assertEqual([e["raw"]["selector"] for e in controls],
+                         [f"group-{i}" for i in reversed(range(65))] + ["input", "cancel", "save"])
+        self.assertTrue(all("children" not in e["raw"] for e in controls))
 
     def test_nested_inspection_rejects_duplicate_keys_and_excess_depth(self) -> None:
         path = r"C:\Windows\Temp\fixture.png"
