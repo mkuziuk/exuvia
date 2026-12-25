@@ -114,7 +114,7 @@ Both guests run ARM64 operating systems. Translation lets you check whether your
 - **Ubuntu** — Ask `$exuvia` for Ubuntu x64 or pass `--platform linux --linux-x64` to the launcher. The [Rosetta template](docs/install.md#3-prepare-ubuntu-for-x64-apps) runs amd64 DEBs and x86_64 AppImages.
 - **Windows 11** — Use `--platform windows`. [Windows on Arm](docs/install.md#windows-11-arm) automatically emulates x64 apps. For a portable EXE, supply its executable name with `--app-name`.
 
-In [live tests with the shell controller](docs/acceptance.md#live-results), Exuvia typed and cleared text in an amd64 Ubuntu editor and verified that an x64 Windows app updated its status after a button click. The [Rust controller benchmarks](docs/acceptance.md#measured-controller-performance) use simulated guests for both x64 profiles.
+In [live tests of the Rust controller](docs/acceptance.md#rust-controller), Exuvia typed and cleared text in an amd64 Ubuntu editor and verified that an x64 Windows app updated its status after a button click. The [paired benchmarks](docs/acceptance.md#timing-checks) use simulated guests to isolate controller changes.
 
 Exuvia is experimental. See [what’s been tested](docs/acceptance.md) and [how to contribute](CONTRIBUTING.md).
 

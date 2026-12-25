@@ -16,7 +16,25 @@ The [hosted checks](../CONTRIBUTING.md#check-a-change) report elapsed time and e
 
 ## Live results
 
-These live results were collected with the previous shell controller. On December 24, 2026, separate executors ran the following checks one at a time on a single Apple Silicon Mac. Each used a fresh guest and verified deletion. Ready, launched and deleted times start at run creation. The recording column gives the length of the silent guest video.
+### Rust controller
+
+One Mac ran the five protocols on December 24–25, 2026. Each pair used the same artifact and guest template, with a fresh clone and a separate executor each time. The baseline was `7219900`. The table shows cumulative seconds at three milestones for the baseline and the indicated revision. The ten runs passed without retries, with recording disabled and no credentials. Each executor checked the screenshots and accessibility data, then confirmed deletion and release of the platform lock.
+
+| Guest and application | Revision | Desktop ready | App launched | Guest deleted |
+| --- | --- | ---: | ---: | ---: |
+| Tahoe 26.5, ARM64 ZIP | `0f5552a` | 18 → 16 | 26 → 26 | 84 → 88 |
+| Ubuntu 24.04.5, architecture-independent DEB | `049a625` | 20 → 19 | 22 → 20 | 63 → 53 |
+| Ubuntu 24.04.5, amd64 L3afpad via Rosetta | `049a625` | 19 → 17 | 22 → 19 | 70 → 56 |
+| Windows 11 ARM64, native portable EXE | `0c0acad` | 57 → 44 | 77 → 61 | 168 → 138 |
+| Windows 11 ARM64, emulated x64 portable EXE | `0c0acad` | 61 → 49 | 82 → 68 | 186 → 164 |
+
+These are single observations. Timing starts at run creation and includes guest boot, review of each checkpoint, diagnostics and teardown. Executor reasoning time and host activity vary. The four fixture protocols checked the initial status, typed `accepted` and verified the change after pressing the button. The translated Linux protocol installed the pinned package, verified its guest SHA-256, typed `exuvia x64 input` and cleared the document.
+
+The [Rillo 1.12.0 protocol](../tests/exuvia/rillo-macos.md) also exercised an ARM64 DMG on Tahoe 26.5. Both attempts installed and launched it. The baseline stopped at Settings when navigation could not be established. On `c96fa14`, the first library capture showed only an empty window, so the first visual assertion failed. The evidence cannot distinguish an early capture from an application fault. Both clones were deleted. No timing comparison uses those incomplete scenarios.
+
+### Earlier shell controller
+
+On December 24, 2026, separate executors ran the following checks one at a time on one Apple silicon Mac. Each used a fresh guest and verified deletion. Ready, launched and deleted times start at run creation. The recording column gives the length of the silent guest video.
 
 | Guest | Application | Ready | Launched | Deleted | Recording | Result |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
