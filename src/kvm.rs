@@ -354,35 +354,36 @@ pub fn up(run: &Run, startup: Startup, identity: &Identity) -> Result<()> {
 }
 
 fn windows_ready(run: &Run) -> Result<Guest> {
-    let powershell = |source: &str| {
-        transport::remote(
-            run,
-            &[
-                "powershell.exe",
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                source,
-            ],
-        )
-    };
-    if powershell("[Console]::Write($env:PROCESSOR_ARCHITECTURE)")? != "AMD64" {
-        return Err(Error::blocked("Windows guest architecture is not AMD64"));
-    }
-    windows::prepare_console(run, None)?;
-    windows::readiness(run)?;
-    let version = powershell("[Console]::Write((Get-CimInstance Win32_OperatingSystem).Caption)")?;
-    let response = powershell(
-        r#"
+    // Check the machine and evaluation in one leased request before shipping
+    // any helpers. Persist the original license fields, never a product key.
+    const INVENTORY: &str = r#"
+$ErrorActionPreference = 'Stop'
 $items = @(Get-CimInstance SoftwareLicensingProduct | Where-Object {
   $_.ApplicationID -eq "55c92734-d682-4d71-983e-d6ec3f16059f" -and
   -not $_.LicenseIsAddon -and -not [string]::IsNullOrWhiteSpace($_.PartialProductKey)
 })
 if ($items.Count -ne 1) { throw "Ambiguous Windows license" }
-$items[0] | Select-Object LicenseStatus,GracePeriodRemaining,EvaluationEndDate | ConvertTo-Json -Compress"#,
-    )?;
-    let license = crate::json::parse(response.as_bytes())?;
+[ordered]@{
+  architecture=$env:PROCESSOR_ARCHITECTURE
+  caption=(Get-CimInstance Win32_OperatingSystem -Property Caption).Caption
+  license=$items[0] | Select-Object LicenseStatus,GracePeriodRemaining,EvaluationEndDate
+} | ConvertTo-Json -Compress -Depth 3"#;
+    #[derive(Deserialize)]
+    struct Inventory {
+        architecture: String,
+        caption: String,
+        license: Value,
+    }
+    let raw = transport::remote(run, &transport::windows_script(INVENTORY))?;
+    let system: Inventory = crate::json::parse_object(raw)
+        .ok_or_else(|| Error::blocked("invalid Windows guest inventory"))?;
+    if system.architecture != "AMD64" {
+        return Err(Error::blocked("Windows guest architecture is not AMD64"));
+    }
+    if system.caption.trim().is_empty() || !system.license.is_object() {
+        return Err(Error::blocked("incomplete Windows guest inventory"));
+    }
+    let license = system.license;
     write_json(&run.results()?.join("windows-license.json"), &license)?;
     let active = match license["LicenseStatus"].as_u64() {
         Some(1) => true,
@@ -396,9 +397,11 @@ $items[0] | Select-Object LicenseStatus,GracePeriodRemaining,EvaluationEndDate |
             "Windows evaluation is not activated or has expired",
         ));
     }
+    windows::prepare_console(run, None)?;
+    windows::readiness(run)?;
     Ok(Guest {
         architecture: "x86_64".into(),
-        guest_version: version,
+        guest_version: system.caption,
         guest_session: Some("interactive-console"),
         ui_driver_version: Some(crate::pins::WINAPP_VERSION.into()),
         fusion: None,

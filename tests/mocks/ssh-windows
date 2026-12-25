@@ -263,13 +263,11 @@ elif [[ "$semantic" == *'install-artifact.ps1'* ]]; then
   fi
   MOCK_WINDOWS_PE_ARCH=${MOCK_WINDOWS_PE_ARCH:-arm64} \
     "$MACLAB_HOME/tests/mocks/windows-installer" "$artifact" "$app_name" "$run_id"
-elif [[ "$semantic" == *'PROCESSOR_ARCHITECTURE'* ]]; then
-  print -r -- "${MOCK_WINDOWS_CPU:-ARM64}"
 elif [[ "$semantic" == *'SoftwareLicensingProduct'* ]]; then
-  /usr/bin/jq -cn --argjson license "${MOCK_WINDOWS_LICENSE:-1}" \
-    '{LicenseStatus:$license,GracePeriodRemaining:0}'
-elif [[ "$semantic" == *'Get-CimInstance Win32_OperatingSystem).Caption'* ]]; then
-  print -r -- 'Microsoft Windows 11 Pro'
+  [[ "$semantic" == *'PROCESSOR_ARCHITECTURE'* && "$semantic" == *'Get-CimInstance Win32_OperatingSystem'* ]] || exit 1
+  print -r -- inventory >> "$root/kvm-windows-inventory"
+  /usr/bin/jq -cn --arg architecture "${MOCK_WINDOWS_CPU:-ARM64}" --argjson license "${MOCK_WINDOWS_LICENSE:-1}" \
+    '{architecture:$architecture, caption:"Microsoft Windows 11 Pro", license:{LicenseStatus:$license,GracePeriodRemaining:0}}'
 elif [[ "$semantic" == *'Win32_OperatingSystem'* && "$semantic" == *'Win32_Processor'* ]]; then
   [[ ${MOCK_WINDOWS_FAIL_SYSTEM:-0} != 1 && "$semantic" == *vmtoolsd.exe*'VersionInfo.FileVersion'* ]] || exit 1
   architecture=arm64

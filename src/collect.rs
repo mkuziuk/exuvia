@@ -421,30 +421,21 @@ impl Diagnostics<'_> {
     }
 
     fn windows(&self) -> Result<&'static str> {
-        let powershell = |source| {
-            [
-                "powershell.exe",
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                source,
-            ]
-        };
-        let version = powershell(concat!(
+        use transport::windows_script;
+        let version = windows_script(concat!(
             "Get-CimInstance Win32_OperatingSystem|",
             "Select-Object Caption,Version,BuildNumber,LastBootUpTime|ConvertTo-Json -Compress"
         ));
-        let processes = powershell(
+        let processes = windows_script(
             "ConvertTo-Json -InputObject @(Get-Process | Select-Object Name,Id,SessionId,Path) -Compress",
         );
         let ports = [r"C:\Windows\System32\netstat.exe", "-ano"];
-        let events = powershell(concat!(
+        let events = windows_script(concat!(
             "ConvertTo-Json -InputObject @(Get-WinEvent -FilterHashtable ",
             r#"@{LogName="Application";StartTime=(Get-Date).AddHours(-1)} -MaxEvents 500 | "#,
             "Select-Object TimeCreated,Id,LevelDisplayName,ProviderName,Message) -Compress -Depth 3"
         ));
-        let errors = powershell(concat!(
+        let errors = windows_script(concat!(
             r#"ConvertTo-Json -InputObject @(Get-ChildItem "$env:ProgramData\Microsoft\Windows\WER" "#,
             "-File -Recurse -ErrorAction SilentlyContinue | ",
             "Select-Object FullName,Length,LastWriteTime) -Compress"

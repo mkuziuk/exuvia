@@ -197,14 +197,7 @@ impl Fusion<'_> {
         if run.state()?.ip.is_some_and(|ip| !ip.is_empty()) && self.has_process(vmx)? {
             let _ = transport::output(
                 run,
-                &[
-                    "powershell.exe",
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "Stop-Computer -Force",
-                ],
+                &transport::windows_script("Stop-Computer -Force"),
                 Some(30),
             );
             let started = Instant::now();

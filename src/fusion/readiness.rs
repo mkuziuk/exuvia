@@ -60,19 +60,9 @@ pub(super) fn diagnostics(run: &Run, fusion: &Fusion<'_>, vmx: &Path) -> Result<
         });
     }
     let client = windows::helper(run, "bridge-client.ps1")?;
-    let output = transport::output(
-        run,
-        &[
-            "powershell.exe",
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            CONSOLE,
-            &client,
-        ],
-        Some(15),
-    )?;
+    let mut command = transport::windows_script(CONSOLE).to_vec();
+    command.push(&client);
+    let output = transport::output(run, &command, Some(15))?;
     append_log(&log, &output.stderr);
     atomic_write(&run.results()?.join("windows-console.json"), &output.stdout)?;
     if !output.status.success() {
@@ -97,18 +87,7 @@ struct System {
 
 pub(super) fn system(run: &Run) -> Result<crate::lifecycle::Guest> {
     let invalid = |_| Error::blocked("Windows OS, OpenSSH, or VMware Tools readiness failed");
-    let raw = transport::remote(
-        run,
-        &[
-            "powershell.exe",
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            SYSTEM,
-        ],
-    )
-    .map_err(invalid)?;
+    let raw = transport::remote(run, &transport::windows_script(SYSTEM)).map_err(invalid)?;
     let system: System = crate::json::parse_object(&raw)
         .ok_or_else(|| Error::blocked("invalid Windows system readiness record"))?;
     if system.architecture != "arm64"

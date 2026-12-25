@@ -193,6 +193,7 @@ PY
 # Exercise both remote startup paths and their rollback using only mocks.
 cp "$temp/worker-targets.json" "$MACLAB_TARGETS_FILE"
 exuvia template verify --platform linux >/dev/null
+exuvia new-run --repo "$repo" --platform windows --lease-seconds 120 --run-id kvm-wrong-cpu >/dev/null
 for id in kvm-mismatch kvm-delayed kvm-unconfirmed kvm-previous; do
   exuvia new-run --repo "$repo" --platform linux --lease-seconds 120 --run-id "$id" >/dev/null
 done
@@ -273,6 +274,12 @@ for platform in linux windows; do
   [[ ! -e "$state/active/$platform" ]]
   if [[ "$platform" == windows ]]; then
     jq -e '.LicenseStatus == 2' "$result/windows-license.json" >/dev/null
+    [[ $(<"$mock_root/kvm-windows-inventory") == inventory ]]
+    : > "$mock_root/scp-commands"
+    MOCK_WINDOWS_CPU=ARM64 expect_exit 2 exuvia up --run-id kvm-wrong-cpu
+    jq -e '.status == "deleted" and (.blocked_reason | contains("AMD64"))' "$(state_path kvm-wrong-cpu)" >/dev/null
+    [[ ! -s "$mock_root/scp-commands" && ! -e "$state/active/windows" ]]
+    : > "$mock_root/kvm-windows-inventory"
   fi
 
   id="kvm-up-$platform"
@@ -283,6 +290,11 @@ for platform in linux windows; do
     and .runner_lease_at > 0 and (.guest_version | length > 0)' "$file" >/dev/null
   jq -e '.manifest.verified' "$result/runner-doctor.json" >/dev/null
   jq -e '.status == "starting"' "$result/runner-created.json" >/dev/null
+  if [[ "$platform" == windows ]]; then
+    [[ $(<"$mock_root/kvm-windows-inventory") == inventory ]]
+    jq -e '.LicenseStatus == 1' "$result/windows-license.json" >/dev/null
+    jq -e '.guest_version == "Microsoft Windows 11 Pro"' "$file" >/dev/null
+  fi
   if [[ "$platform" == linux ]]; then
     # exec passes through stdin but must reap SSH if only the controller
     # receives TERM. The same run must be immediately available afterwards.

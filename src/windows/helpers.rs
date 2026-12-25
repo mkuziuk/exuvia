@@ -99,14 +99,7 @@ const READBACK: &str = r#"
 "#;
 
 pub(super) fn powershell(run: &Run, script: &str, args: &[&str]) -> Result<String> {
-    let mut command = vec![
-        "powershell.exe",
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        script,
-    ];
+    let mut command = transport::windows_script(script).to_vec();
     command.extend_from_slice(args);
     transport::remote(run, &command)
 }

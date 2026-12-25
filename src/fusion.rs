@@ -19,7 +19,7 @@ use crate::{
 use std::{
     net::Ipv4Addr,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output},
 };
 
 pub struct GuestDetails {
@@ -80,6 +80,18 @@ impl<'a> Fusion<'a> {
         self
     }
 
+    /// Mutating commands can outlive the controller. Give them the run
+    /// reservation, while read-only probes use a bounded timeout.
+    fn execute(&self, mut command: Command, probe: bool) -> Result<Output> {
+        if probe {
+            return transport::vm_probe(self.config, &mut command);
+        }
+        if let Some(run) = self.run {
+            command.stdin(run.mutation_stdin()?);
+        }
+        Ok(command.output()?)
+    }
+
     /// The template builder shares the host's service and process checks.
     /// Both the script and the list of operations are fixed.
     fn shared(&self, args: &[&str]) -> Result<()> {
@@ -100,17 +112,7 @@ esac"#;
             .args(args)
             .env("MACLAB_VMCLI_BIN", &self.vmcli)
             .env("MACLAB_VMRUN_BIN", &self.vmrun);
-        let output = if args[0] == "capabilities" {
-            transport::vm_probe(self.config, &mut command)?
-        } else {
-            // The helper may still signal the stopped VM's process if the
-            // controller exits. Its read-only power probes have their own
-            // deadlines and do not need to inherit this reservation.
-            if let Some(run) = self.run {
-                command.stdin(run.mutation_stdin()?);
-            }
-            command.output()?
-        };
+        let output = self.execute(command, args[0] == "capabilities")?;
         if !output.status.success() {
             let message = String::from_utf8_lossy(&output.stderr);
             return Err(Error::blocked(if message.trim().is_empty() {
@@ -126,15 +128,9 @@ esac"#;
         self.require_service()?;
         let mut command = Command::new(&self.vmcli);
         command.arg(vmx).args(args);
-        let output =
-            if args.get(1) == Some(&"query") || args.starts_with(&["MKS", "captureScreenshot"]) {
-                transport::vm_probe(self.config, &mut command)?
-            } else {
-                if let Some(run) = self.run {
-                    command.stdin(run.mutation_stdin()?);
-                }
-                command.output()?
-            };
+        let probe =
+            args.get(1) == Some(&"query") || args.starts_with(&["MKS", "captureScreenshot"]);
+        let output = self.execute(command, probe)?;
         if let Some(log) = log {
             append_log(log, &output.stdout);
             if !output.stderr.is_empty() {

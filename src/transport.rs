@@ -205,6 +205,19 @@ exit $code"#,
     STANDARD.encode(bytes)
 }
 
+/// Trusted controller scripts use the existing interpreter. Append any
+/// variable arguments separately so they remain data in the encoded request.
+pub(crate) fn windows_script(source: &str) -> [&str; 6] {
+    [
+        "powershell.exe",
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        source,
+    ]
+}
+
 const COMMAND: &str = r#"if ($exe -in 'powershell.exe','pwsh.exe' -and ($rest -eq '-Command').Count -eq 1) {
     $i = 0
     while ($rest[$i] -ne '-Command') {
