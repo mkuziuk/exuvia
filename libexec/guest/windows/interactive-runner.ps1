@@ -52,6 +52,9 @@ public static class ExuviaInteractiveNative {
     [DllImport("kernel32.dll")]
     public static extern uint WTSGetActiveConsoleSessionId();
 
+    [DllImport("user32.dll")]
+    public static extern bool SetProcessDPIAware();
+
     public static NamedPipeServerStream CreateServer(string pipeName, SecurityIdentifier userSid) {
         var security = new PipeSecurity();
         security.SetAccessRuleProtection(true, false);
@@ -310,6 +313,31 @@ function Get-ObservationWindow(
     $hwnd = [string] $windows[0].hwnd
     if ($hwnd -notmatch '^(0x[0-9A-Fa-f]+|[1-9][0-9]*)$') { throw 'invalid window handle' }
     return $windows[0]
+}
+
+function Save-ObservationDesktop([string] $ImagePath) {
+    if ($ImagePath -cnotmatch '^C:\\Windows\\Temp\\exuvia-[A-Za-z0-9._-]+\.png\z' -or
+        [ExuviaInteractiveNative]::WTSGetActiveConsoleSessionId() -ne $sessionId) {
+        throw 'invalid desktop capture target'
+    }
+    $path = [IO.Path]::ChangeExtension($ImagePath, 'desktop.png')
+    $null = [ExuviaInteractiveNative]::SetProcessDPIAware()
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
+    $bitmap = [System.Drawing.Bitmap]::new($bounds.Width, $bounds.Height)
+    $graphics = $file = $null
+    try {
+        $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+        $graphics.CopyFromScreen($bounds.Left, $bounds.Top, 0, 0, $bitmap.Size)
+        $file = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+        $bitmap.Save($file, [System.Drawing.Imaging.ImageFormat]::Png)
+        return @{ path = $path; width = $bitmap.Width; height = $bitmap.Height }
+    } finally {
+        if ($null -ne $file) { $file.Dispose() }
+        if ($null -ne $graphics) { $graphics.Dispose() }
+        $bitmap.Dispose()
+    }
 }
 
 function Get-ValidatedArgv($Value) {
@@ -654,12 +682,15 @@ try {
             if ($parts.Count -lt 3 -or -not $parts[1].StartsWith('title=')) { throw 'invalid observation request' }
             $wantedTitle = $parts[1].Substring(6)
             $imagePath = $parts[2]
+            $desktop = $false
             $options = @()
             for ($i = 3; $i -lt $parts.Count; $i++) {
                 if ($parts[$i] -eq '--depth') {
                     $i++
                     if ($i -ge $parts.Count -or $parts[$i] -notmatch '^\d+$') { throw 'invalid inspection depth' }
                     $options += @('--depth', $parts[$i])
+                } elseif ($parts[$i] -ceq '--desktop' -and -not $desktop) {
+                    $desktop = $true
                 } elseif ($parts[$i] -in @('--interactive', '--hide-disabled', '--hide-offscreen')) {
                     $options += $parts[$i]
                 } else { throw 'unknown inspection option' }
@@ -671,6 +702,7 @@ try {
             $tree = Invoke-ObservationStep (@('inspect', '-w', $hwnd) + $options + @('--json')) $deadline
             $capture = Invoke-ObservationStep @('screenshot', '-w', $hwnd, '--output', $imagePath, '--json') $deadline
             $output = @{ hwnd = $hwnd; title = $window.title; inspect = $tree; screenshot = $capture }
+            if ($desktop) { $output.desktop = Save-ObservationDesktop $imagePath }
         }
         'winapp' {
             if (-not (Test-Path -LiteralPath $WinAppPath -PathType Leaf)) { throw 'pinned WinApp executable is unavailable' }

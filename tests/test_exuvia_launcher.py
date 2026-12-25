@@ -340,6 +340,8 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(observed['harness'], str(self.harness))
         self.assertIn(json.dumps(str(self.repo / 'App file.exe')), observed['prompt'])
         self.assertIn('platform windows', observed['prompt'])
+        self.assertIn('desktop_screenshot', observed['prompt'])
+        self.assertIn('timeline add --name', observed['prompt'])
         self.assertNotIn('--record-video', observed['prompt'])
         self.assertNotIn('video', state['run'])
         self.assertEqual(observed['session'], info['worker_pid'])

@@ -131,10 +131,14 @@ if [[ -n "$request_base64" ]]; then
       tree=$("$EXUVIA_HOME/tests/mocks/winapp" inspect -w 0x00123456 --json)
       shot=$("$EXUVIA_HOME/tests/mocks/winapp" screenshot -w 0x00123456 --output "$image" --json \
         | jq -c --arg image "$image" --arg hwnd "${MOCK_SHOT_HWND:-0x00123456}" '.filePath = $image | .hwnd = $hwnd')
-      jq -cn --arg shot "$shot" --arg tree "$tree" \
+      jq -cn --arg shot "$shot" --arg tree "$tree" --argjson request "$request" \
+        --arg path "${MOCK_DESKTOP_PATH:-${image%.png}.desktop.png}" \
         --argjson session "$session_id" --argjson active "$active_session" --arg user "$user" \
         '{success:true,exitCode:0,session:{pid:4242,sessionId:$session,activeConsoleSessionId:$active,user:$user},
-          output:{title:"Exuvia Fixture",hwnd:"0x00123456",inspect:$tree,screenshot:$shot}}'
+          output:{title:"Exuvia Fixture",hwnd:"0x00123456",inspect:$tree,screenshot:$shot}}
+         | if ($request.arguments | index("--desktop")) then
+             .output.desktop = {path:$path,width:1440,height:900}
+           else . end'
       ;;
     winapp)
       typeset -a winapp_args

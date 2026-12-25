@@ -41,6 +41,7 @@ fn one_window(windows: &Value) -> Result<&Value> {
 
 fn see(run: &Run, timeout: u64, args: &[&str]) -> Result<UiOutput> {
     let (mut app, mut title, mut path) = (None, None, None);
+    let mut desktop = false;
     let mut options = vec![];
     let mut args = args.iter().copied();
     while let Some(flag) = args.next() {
@@ -52,6 +53,7 @@ fn see(run: &Run, timeout: u64, args: &[&str]) -> Result<UiOutput> {
             "--app" | "-a" if app.is_none() => app = Some(value()?),
             "--window-title" if title.is_none() => title = Some(value()?),
             "--path" | "--output" if path.is_none() => path = Some(value()?),
+            "--desktop" if !desktop => desktop = true,
             "--depth" => options.extend([flag, value()?]),
             "--interactive" | "--hide-disabled" | "--hide-offscreen" => options.push(flag),
             "--json" => (),
@@ -72,6 +74,16 @@ fn see(run: &Run, timeout: u64, args: &[&str]) -> Result<UiOutput> {
     let selector = format!("title={title}");
     let mut request = vec![app, &selector, path];
     request.extend(options);
+    if desktop {
+        if run.secret_bearing()?
+            || !path.starts_with(&format!(r"C:\Windows\Temp\exuvia-{}-", run.id))
+        {
+            return Err(Error::blocked(
+                "desktop capture requires a non-secret run checkpoint",
+            ));
+        }
+        request.push("--desktop");
+    }
     let response = bridge(run, timeout, "see", &request, None)
         .map_err(|_| Error::blocked("WinApp could not observe one exact visible window"))?;
     let output = &response["output"];
@@ -119,6 +131,9 @@ fn see(run: &Run, timeout: u64, args: &[&str]) -> Result<UiOutput> {
     }
     tree["app"] = json!(app);
     tree["screenshot"] = image;
+    if desktop {
+        tree["desktop"] = output["desktop"].clone();
+    }
     let reply = normalize(run, "see", tree, true)?;
     let bytes = line(&reply)?;
     let cached = crate::json::fits_ui(&reply).then_some(reply);

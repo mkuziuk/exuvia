@@ -50,7 +50,7 @@ enum Command {
     },
     /// Boot a clone, install a trusted artifact and launch the app
     Start(Artifact),
-    /// Capture one fresh screenshot and accessibility snapshot
+    /// Capture the guest desktop, target window and its accessibility tree
     Observe {
         #[arg(long)]
         run_id: String,
@@ -203,8 +203,10 @@ enum Timeline {
         description: String,
         #[arg(long)]
         status: Outcome,
+        /// Embed an observed desktop and link its exact window and accessibility tree
         #[arg(long, conflicts_with_all = ["screenshot", "accessibility"])]
         name: Option<String>,
+        /// Embed a manually supplied guest screenshot as-is
         #[arg(long, default_value = "")]
         screenshot: String,
         #[arg(long, default_value = "")]
@@ -588,23 +590,25 @@ impl Command {
                 description,
                 status,
                 name,
-                mut screenshot,
-                mut accessibility,
+                screenshot,
+                accessibility,
             }) => {
                 let (run, _) = Run::open(&cfg, &run_id)?;
-                if let Some(name) = name {
-                    workflow::checkpoint_name(&name)?;
-                    screenshot = format!("evidence/{name}.png");
-                    accessibility = format!("evidence/{name}.json");
-                }
+                let evidence = match name {
+                    Some(name) => timeline::Evidence::checkpoint(&run, &name)?,
+                    None => timeline::Evidence {
+                        screenshot,
+                        accessibility,
+                        ..Default::default()
+                    },
+                };
                 timeline::add(
                     &run.id,
                     run.results()?,
                     &title,
                     &description,
                     status,
-                    &screenshot,
-                    &accessibility,
+                    evidence,
                 )?;
                 writeln!(io::stdout(), "{}/timeline.md", run.results()?.display())?;
             }

@@ -430,10 +430,12 @@ def main():
         f'Confirm state-dir reports {json.dumps(str(state_dir))} before creating the run. Stop on mismatch.',
         f'Create one run with new-run --platform {target} --run-id {token} --repo {json.dumps(str(repo))}.',
         *target_checks,
-        'Prefer start, observe, timeline add --name, and finish. Use the same ID throughout.',
+        'Use start, observe, timeline add --name, and finish for normal checkpoints. Use the same ID throughout.',
         'Group independent preflight reads. When the protocol needs no intervening check, '
         'chain an action and its observation with &&. Stop at every assertion, inspect the '
-        'fresh PNG and accessibility data, and verify targeting before the next action.',
+        'guest desktop PNG (desktop_screenshot) for obstructions, the window PNG (screenshot) '
+        'and accessibility data. Verify targeting before the next action. After credential use '
+        'desktop_screenshot is null. Follow the runbook capture restrictions.',
         'Wait for the command to finish within its budget. Do not add fixed sleeps or '
         'repeat a successful probe unless the protocol requires a new observation.',
         'Finish calls down. After an owned run, check CLEANUP=deleted and confirm deleted with '

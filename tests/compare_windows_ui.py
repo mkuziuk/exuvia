@@ -48,6 +48,8 @@ def observe(case, tree, count, name):
     case.assertEqual(len(summary["controls"]) + summary["remaining"], count)
     for key in ("snapshot_id", "screenshot", "accessibility"):
         del summary[key]
+    summary.pop("desktop_screenshot", None)
+    document["data"].pop("desktop", None)
     del document["data"]["snapshot_id"]
     for control in document["data"]["ui_elements"]:
         case.assertNotIn("children", control["raw"])

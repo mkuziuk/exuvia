@@ -240,8 +240,7 @@ pub fn new_run(cfg: &Config, target: Target, options: NewRun) -> Result<()> {
             "Run created",
             "Created an isolated functional test run and captured the repository state.",
             Outcome::Pass,
-            "",
-            "",
+            Default::default(),
         )?;
         repo.save(stage)
     })?;

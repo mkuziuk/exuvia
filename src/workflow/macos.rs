@@ -82,6 +82,37 @@ pub(super) fn ui(run: &Run, timeout: u64, args: &[&str]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+pub(super) fn capture_desktop(run: &Run, path: &str) -> Result<Option<(u64, u64)>> {
+    // Image mode leaves the exact-window accessibility snapshot intact.
+    let args = [
+        "image",
+        "--mode",
+        "screen",
+        "--screen-index",
+        "0",
+        "--format",
+        "png",
+        "--path",
+        path,
+    ];
+    ui(run, run.config.ui_timeout()?, &args)
+        .map_err(|_| Error::blocked("could not capture the macOS desktop"))?;
+    // Tart chooses the Mac display size. When start captured the login
+    // desktop, require the same dimensions for every app checkpoint.
+    let setup = evidence(run, "setup-desktop.png")?;
+    if !setup.try_exists()? {
+        return Ok(None);
+    }
+    if !setup.is_file() {
+        return Err(Error::blocked("expected a regular desktop screenshot"));
+    }
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(File::open(setup)?));
+    let info = decoder
+        .read_header_info()
+        .map_err(|_| Error::blocked("invalid desktop screenshot"))?;
+    Ok(Some((info.width.into(), info.height.into())))
+}
+
 fn option<'a>(args: &[&'a str], flag: &str) -> Result<&'a str> {
     let mut positions = args.iter().enumerate().filter(|(_, arg)| **arg == flag);
     let Some((pos, _)) = positions.next() else {
@@ -289,8 +320,11 @@ fn attach(run: &Run, title: &str, description: &str, status: Outcome, name: &str
         title,
         description,
         status,
-        &format!("evidence/{name}.png"),
-        &format!("evidence/{name}.json"),
+        timeline::Evidence {
+            screenshot: format!("evidence/{name}.png"),
+            accessibility: format!("evidence/{name}.json"),
+            ..Default::default()
+        },
     )
 }
 
@@ -522,8 +556,10 @@ fn verify_focus(run: &Run, app: &str, renewed: bool, mut original: Option<u64>) 
         "App activation retry",
         "Confirmed that the original application window now has keyboard focus.",
         Outcome::PassWithRetry,
-        "",
-        "evidence/focus-confirmed.json",
+        timeline::Evidence {
+            accessibility: "evidence/focus-confirmed.json".into(),
+            ..Default::default()
+        },
     )
 }
 

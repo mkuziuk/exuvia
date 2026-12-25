@@ -358,6 +358,19 @@ pub fn readiness(run: &Run, machine: &[u8]) -> Result<crate::lifecycle::Guest> {
     })
 }
 
+pub fn capture_desktop(run: &Run, remote: &str) -> Result<()> {
+    let env = desktop_env(run)?;
+    let args = with_env(&env, &["/usr/bin/scrot", "--overwrite", remote]);
+    if !Deadline::new(run.config.ui_timeout()?)
+        .output(run, &args)?
+        .status
+        .success()
+    {
+        return Err(Error::blocked("could not capture the X11 desktop"));
+    }
+    Ok(())
+}
+
 pub fn blocked_evidence(run: &Run, index: u64) -> Result<()> {
     if run.secret_bearing()? {
         return Err(Error::blocked(
@@ -378,7 +391,7 @@ pub fn blocked_evidence(run: &Run, index: u64) -> Result<()> {
             .filter(|o| o.status.success())
     };
     let shot_ok = !png.try_exists()?
-        && inspect(&["/usr/bin/scrot", "--overwrite", &remote]).is_some()
+        && capture_desktop(run, &remote).is_ok()
         && workflow::pull_png(run, &remote, &png, None).is_ok();
     let list_ok = !list.try_exists()?
         && inspect(&[&ui_path(), "windows", "--json"])
@@ -406,8 +419,11 @@ pub fn blocked_evidence(run: &Run, index: u64) -> Result<()> {
         "Post-launch UI blocked",
         description,
         Outcome::Blocked,
-        if shot_ok { &screenshot } else { "" },
-        if list_ok { &windows } else { "" },
+        timeline::Evidence {
+            screenshot: if shot_ok { screenshot } else { String::new() },
+            accessibility: if list_ok { windows } else { String::new() },
+            ..Default::default()
+        },
     )
 }
 

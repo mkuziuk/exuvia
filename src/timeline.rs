@@ -6,7 +6,7 @@ use std::{fs, io::ErrorKind, path::Path};
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Outcome, Result, atomic_write, now, safe_relative};
+use crate::{Error, Outcome, Result, Run, atomic_write, now, safe_relative, workflow};
 
 #[derive(Serialize, Deserialize)]
 struct Entry {
@@ -15,10 +15,48 @@ struct Entry {
     title: String,
     description: String,
     status: Outcome,
+    #[serde(flatten)]
+    evidence: Evidence,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct Evidence {
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    screenshot: String,
+    pub screenshot: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    accessibility: String,
+    pub window_screenshot: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub accessibility: String,
+}
+
+impl Evidence {
+    pub fn checkpoint(run: &Run, name: &str) -> Result<Self> {
+        workflow::checkpoint_name(name)?;
+        let accessibility = format!("evidence/{name}.json");
+        let path = safe_relative(run.results()?, &accessibility)?;
+        if !path.is_file() {
+            return Err(Error::usage("missing observation receipt"));
+        }
+        let accepted = fs::read(path)
+            .ok()
+            .and_then(|b| crate::json::parse_ui(&b).ok())
+            .is_some_and(|doc| doc["success"] == true && doc.get("checkpoint_rejected").is_none());
+        if !accepted {
+            return Err(Error::usage("expected a successful observation"));
+        }
+        // After credential use, the controller retains only the requested
+        // window. Never substitute it for the missing desktop in the timeline.
+        let screenshot = if run.secret_bearing()? {
+            String::new()
+        } else {
+            format!("evidence/{name}.desktop.png")
+        };
+        Ok(Self {
+            screenshot,
+            window_screenshot: format!("evidence/{name}.png"),
+            accessibility,
+        })
+    }
 }
 
 fn validate_text(label: &str, value: &str, limit: usize) -> Result<()> {
@@ -55,8 +93,9 @@ impl Entry {
     fn validate(&self, result: &Path, require_evidence: bool) -> Result<()> {
         validate_text("title", &self.title, 120)?;
         validate_text("description", &self.description, 280)?;
-        validate_evidence(result, &self.screenshot, require_evidence)?;
-        validate_evidence(result, &self.accessibility, require_evidence)
+        validate_evidence(result, &self.evidence.screenshot, require_evidence)?;
+        validate_evidence(result, &self.evidence.window_screenshot, require_evidence)?;
+        validate_evidence(result, &self.evidence.accessibility, require_evidence)
     }
 }
 
@@ -84,14 +123,22 @@ fn markdown(id: &str, entries: &[Entry]) -> String {
         lines.push(format!("## {}. {title}", entry.sequence));
         lines.push(format!("**{} · {}**", entry.timestamp, entry.status));
         lines.push(escape(&entry.description));
-        if !entry.screenshot.is_empty() {
-            lines.push(format!("![{title}](./{})", entry.screenshot));
+        let evidence = &entry.evidence;
+        if !evidence.screenshot.is_empty() {
+            lines.push(format!("![{title}](./{})", evidence.screenshot));
         }
-        if !entry.accessibility.is_empty() {
-            lines.push(format!(
+        let mut links = Vec::new();
+        if !evidence.window_screenshot.is_empty() {
+            links.push(format!("[App window](./{})", evidence.window_screenshot));
+        }
+        if !evidence.accessibility.is_empty() {
+            links.push(format!(
                 "[Accessibility snapshot](./{})",
-                entry.accessibility
+                evidence.accessibility
             ));
+        }
+        if !links.is_empty() {
+            lines.push(links.join(" · "));
         }
     }
     lines.join("\n\n") + "\n"
@@ -152,8 +199,7 @@ pub fn add(
     title: &str,
     description: &str,
     outcome: Outcome,
-    screenshot: &str,
-    accessibility: &str,
+    evidence: Evidence,
 ) -> Result<()> {
     refresh(
         id,
@@ -164,8 +210,7 @@ pub fn add(
             title: title.into(),
             description: description.into(),
             status: outcome,
-            screenshot: screenshot.into(),
-            accessibility: accessibility.into(),
+            evidence,
         }),
     )
 }
@@ -180,7 +225,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let result = dir.path();
         let append = |title: &str, path: &str| {
-            add("test", result, title, "Details", Outcome::Pass, path, "")
+            add(
+                "test",
+                result,
+                title,
+                "Details",
+                Outcome::Pass,
+                Evidence {
+                    screenshot: path.into(),
+                    ..Evidence::default()
+                },
+            )
         };
         append(&"雪".repeat(120), "").unwrap();
         let log = result.join("timeline.jsonl");
@@ -205,7 +260,16 @@ mod tests {
     fn a_bad_ledger_never_replaces_the_last_complete_view() {
         let dir = tempfile::tempdir().unwrap();
         let result = dir.path();
-        let append = || add("test", result, "Test", "Details", Outcome::Fail, "", "");
+        let append = || {
+            add(
+                "test",
+                result,
+                "Test",
+                "Details",
+                Outcome::Fail,
+                Evidence::default(),
+            )
+        };
         append().unwrap();
         let view = result.join("timeline.md");
         let before = fs::read(&view).unwrap();
@@ -214,6 +278,7 @@ mod tests {
         for (field, invalid) in [
             ("sequence", 0.into()),
             ("screenshot", "../outside".into()),
+            ("window_screenshot", "../outside".into()),
             ("accessibility", "dump)[link](url".into()),
             ("timestamp", "now\n# title".into()),
             ("title", serde_json::Value::Null),

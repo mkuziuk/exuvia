@@ -151,7 +151,9 @@ exit "$MOCK_BRIDGE_STATUS"
         window = tree["windows"][0]
         shot = dict(hwnd=window["hwnd"], windowTitle=window["title"],
                     filePath=path, width=1426, height=893, processId=5150)
-        return dict(hwnd=window["hwnd"], title=window["title"],
+        desktop = dict(path=str(PureWindowsPath(path).with_suffix(".desktop.png")),
+                       width=1440, height=900)
+        return dict(hwnd=window["hwnd"], title=window["title"], desktop=desktop,
                     inspect=json.dumps(tree), screenshot=json.dumps(shot))
 
     def normalized(self, command: str, payload: object, success: bool = True) -> dict:

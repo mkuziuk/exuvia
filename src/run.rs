@@ -337,7 +337,14 @@ impl Run {
         } else {
             self.results()?
         };
-        timeline::add(&self.id, dir, title, description, outcome, "", "")
+        timeline::add(
+            &self.id,
+            dir,
+            title,
+            description,
+            outcome,
+            Default::default(),
+        )
     }
 }
 

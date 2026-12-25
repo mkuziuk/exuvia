@@ -67,9 +67,9 @@ if [[ "$destination" != *:* && "$destination" != /dev/null ]]; then
       | /usr/bin/base64 -D > "$destination"
   elif [[ "$destination" == *.png ]]; then
     [[ ${MOCK_FAIL_PULL:-0} != 1 ]] || exit 1
-    if [[ "${@[-2]}" == *':C:/'* && ${MOCK_WRONG_PNG_SIZE:-0} != 1 ]]; then
+    if [[ "${@[-2]}" == *(.desktop|-setup-desktop).png || ( "${@[-2]}" == *':C:/'* && ${MOCK_WRONG_PNG_SIZE:-0} != 1 ) ]]; then
       # Match the WinApp capture and variance proofs with a real grayscale PNG.
-      python3 - "$destination" <<'PY'
+      python3 - "$destination" "${@[-2]}" <<'PY'
 import os, struct, sys, zlib
 from pathlib import Path
 
@@ -77,6 +77,8 @@ def chunk(name, data):
     return struct.pack('>I', len(data)) + name + data + struct.pack('>I', zlib.crc32(name + data))
 
 width, height = 1426, 893
+if sys.argv[2].endswith((".desktop.png", "-setup-desktop.png")) and os.environ.get("MOCK_WRONG_DESKTOP_SIZE") != "1":
+    width, height = 1440, 900
 header = struct.pack('>IIBBBBB', width, height, 8, 0, 0, 0, 0)
 row = b'\0' + bytes(x % 256 for x in range(width))
 pixels = zlib.compress(row * height)

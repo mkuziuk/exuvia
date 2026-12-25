@@ -48,7 +48,7 @@ A launcher-supplied run ID is exact. Otherwise omit `--run-id` on `new-run` and 
 bin/exuvia new-run --platform linux --repo "$app_repo" --run-id "$id"
 bin/exuvia start --run-id "$id" --artifact "$artifact"
 bin/exuvia observe --run-id "$id" --name ready
-# Inspect the returned local PNG with view_image before assigning a verdict.
+# Inspect both returned PNGs with view_image before assigning a verdict.
 bin/exuvia timeline add --run-id "$id" --name ready --title 'Ready' \
   --description 'Inspected the first window and confirmed the expected content.' --status PASS
 # Use bin/exuvia ui for the requested actions and observe each meaningful change.
@@ -58,7 +58,7 @@ bin/exuvia finish --run-id "$id" --status PASS --summary 'The requested checks p
 
 1. Confirm artifact provenance, SHA-256 and CPU compatibility before boot. For a login, run `bin/exuvia secret check --repo "$app_repo" --name <alias>` first. Stop on failure.
 2. `start` runs `up`, installs the supplied artifact with optional `--app-name`, and launches the exact installer token with a 60-second readiness budget. On macOS it also checks the guest desktop, handles the specific renewal below, saves setup evidence and activates the app. Inspect the desktop, any consent renewal and activation evidence before the first app observation. A window can take focus before it paints its contents. A failed start may leave a running VM. Check `status --run-id "$id"` and always finish an owned guest.
-3. `observe` targets the launched app by default. Override with `--app`, `--window-title` or an exact macOS/Linux `--window-id`. Give each observation a fresh short name using letters, digits, `_` or `-`. It captures and pulls the PNG, retains full accessibility JSON, and prints up to 32 controls. Inspect the image and full JSON when needed. Use `timeline add --name` after inspection. A rejected observation can leave diagnostic JSON marked `checkpoint_rejected`. It cannot authorize credential entry or change the Windows target. Never assume a successful capture means a check passed.
+3. `observe` targets the launched app by default. Override with `--app`, `--window-title` or an exact macOS/Linux `--window-id`. Give each observation a fresh short name using letters, digits, `_` or `-`. Inspect the full guest desktop (`desktop_screenshot`), the exact window (`screenshot`) and its accessibility data. The command prints up to 32 controls and retains the full JSON. Use `timeline add --name` after inspection. A rejected observation can leave diagnostic JSON marked `checkpoint_rejected`. It cannot authorize credential entry or change the Windows target. Never assume a successful capture means a check passed.
 4. Smoke covers launch and a usable window plus any explicit checks. Regression follows its saved protocol. Investigation reproduces the reported problem and preserves evidence before any recovery. Respect the request's scope and stop conditions.
 5. `finish` collects diagnostics, calls `down` and writes the report. It also accepts `--app` and `--bundle-id` for collection. A successful teardown prints `CLEANUP=deleted` after the adapter proves absence and releases the platform lock. Confirm `status --run-id "$id"` reports `deleted`. A passing report independently checks that the run no longer owns its reservation. Another run may already own the same platform. For a refused start still in `created`, report the block without touching a pre-existing guest. Discarded Tart clones get five seconds for graceful shutdown. Kept clones get thirty. After interrupted teardown, retry `cleanup --run-id "$id"` only for an owned guest.
 
@@ -84,7 +84,11 @@ If Finder retains focus after the renewal during activation, the harness can ret
 
 ## Vision and actions
 
-For a manual checkpoint, the individual equivalents of `observe` and `timeline add --name` are below. The same targeting, inspection and retry rules apply to both paths.
+Use `observe --name ready` for a checkpoint. It takes two successive views of the guest without moving the window or starting a recording. Check `evidence/ready.desktop.png` for dialogs, other windows and obstructions. Use `evidence/ready.png` and `evidence/ready.json` for detail and exact targeting. If the desktop and window disagree, describe the difference before assigning a verdict. A window capture alone cannot prove that the window was visible to a user.
+
+`timeline add --name ready` embeds the saved desktop and links the app window and accessibility snapshot. It never takes a new screenshot. After credential use, Exuvia skips the wider capture, returns `null` for `desktop_screenshot` and provides links only. Follow the [credential rules](#keychain-backed-authentication) before taking any observation.
+
+For manual window diagnostics, use the lower-level commands below. An explicit `timeline add --screenshot` embeds exactly the file you supply. Prefer named observations for the action timeline.
 
 1. Choose a guest-local screenshot path. Use `/tmp/<step>.png` on macOS/Linux. On Windows use the existing directory `C:\Windows\Temp\exuvia-<run-id>-<step>.png`; do not pass a POSIX `/tmp` path or assume WinApp creates parent directories.
 2. Capture guest evidence with `bin/exuvia ui --run-id <id> -- see --app <name> [--window-title <title>] [--window-id <atspi-id>] --json --path <guest-png>`, redirecting JSON stdout into the run result directory.
@@ -139,7 +143,7 @@ bin/exuvia ui --run-id <id> -- get-value fixture-input -w <hwnd> --json
 
 Substitute the actual app's selectors and expected text. `set-value` has no `--selector` or `--value` option, and `invoke` has no `--selector` option. See the [pinned WinApp command reference](https://github.com/microsoft/winappCli/blob/v0.5.0/docs/ui-automation.md). Failed launch polling records process ID, query budget, bridge status, and window count in `windows-launch-probes.jsonl`; it omits window text.
 
-Local Windows needs an unlocked Fusion console, key-only OpenSSH, the InteractiveToken task and the pinned WinApp CLI. `observe` lists windows, inspects the unique target and captures the same HWND in a single interactive task. The harness verifies the selection, screenshot path and size. For an ambiguous application or title, stop and inspect the window list. Never select by ordering.
+Local Windows needs an unlocked Fusion console, key-only OpenSSH, the InteractiveToken task and the pinned WinApp CLI. In one interactive task, `observe` lists windows, inspects the unique target, captures that HWND and takes the desktop screenshot when permitted. The harness verifies the selection and checks each PNG against its expected path and dimensions. For an ambiguous application or title, stop and inspect the window list. Never select by ordering.
 
 Windows ARM runs native ARM64 and emulated x64 user-mode apps. Record both guest and artifact architecture. Drivers, shell extensions, architecture-specific libraries, GPU behavior and performance need separate coverage. Report an evaluation watermark as a guest property. See [platform diagnostics](runner-reference.md) for MSI resolution, Windows guest preparation, licensing and identity rules.
 

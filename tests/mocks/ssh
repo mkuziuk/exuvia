@@ -47,6 +47,8 @@ elif [[ "$joined" == *'peekaboo app launch com.apple.finder --wait-until-ready -
   pid=396
   [[ $MOCK_MAC_LOGIN != wrong-pid ]] || pid=397
   printf '{"success":true,"data":{"bundle_id":"com.apple.finder","app_name":"Finder","action":"launch","pid":%s,"is_ready":true}}\n' "$pid"
+elif [[ "$joined" == *'peekaboo image --mode screen --screen-index 0 --format png --path '* ]]; then
+  [[ ${MOCK_MAC_DESKTOP_FAIL:-0} != 1 ]] || exit 1
 elif [[ "$joined" == *'peekaboo see '* ]]; then
   image=${joined##*--path }
   image=${image%% *}

@@ -132,6 +132,16 @@ jq -e '.credentials.status == "pending" and (.credentials.uses |
 clear_field ControlB
 jq -e '.credentials.status == "cleared" and (.credentials.uses | length) == 3 and
        all(.credentials.uses[]; .cleared_at)' "$record" >/dev/null
+# Once a credential has been used, even an explicitly requested inspection
+# of a cleared form must not widen to the rest of the guest desktop.
+: > "$mock_root/ssh-commands"
+summary=$(exuvia observe --run-id "$id" --name cleared --app 'Exuvia Fixture')
+jq -e '.desktop_screenshot == null and .window_id == 49' <<< "$summary" >/dev/null
+[[ -s "$result/evidence/cleared.png" && ! -e "$result/evidence/cleared.desktop.png" ]]
+expect_exit 1 grep -F 'image --mode screen' "$mock_root/ssh-commands"
+exuvia timeline add --run-id "$id" --name cleared --title Cleared --description Inspected --status PASS >/dev/null
+assert_file_contains "$result/timeline.md" '[App window](./evidence/cleared.png)'
+expect_exit 1 grep -F '![Cleared]' "$result/timeline.md"
 exuvia down --run-id "$id" >/dev/null
 
 # Losing a populated field identity must block new input and retention,

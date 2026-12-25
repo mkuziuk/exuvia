@@ -56,7 +56,21 @@ expect_exit 2 exuvia start --run-id "$waiting" --artifact "$temp/all.deb"
 jq -e '.status == "created" and (has("session") | not) and .application == {status:"idle"}' "$(state_path "$waiting")" >/dev/null
 summary=$(exuvia observe --run-id "$id" --name ready --window-title 'Exuvia Fixture')
 jq -e '.window_id == "atspi:0/1" and .controls[0].id == "atspi:0/1/4" and .remaining == 0' <<< "$summary" >/dev/null
-[[ -s "$result/evidence/ready.png" && -s "$result/evidence/ready.json" ]]
+jq -e --arg dir "$result/evidence" '.screenshot == ($dir + "/ready.png") and
+  .desktop_screenshot == ($dir + "/ready.desktop.png")' <<< "$summary" >/dev/null
+[[ -s "$result/evidence/ready.png" && -s "$result/evidence/ready.desktop.png" && -s "$result/evidence/ready.json" ]]
+assert_file_contains "$mock_root/ssh-commands" "/usr/bin/scrot --overwrite /tmp/exuvia-$id-ready.desktop.png"
+assert_file_contains "$mock_root/scp-commands" ":/tmp/exuvia-$id-ready.desktop.png"
+print -r -- previous > "$result/evidence/used.desktop.png"
+before=$(wc -l < "$mock_root/ssh-commands")
+expect_exit 2 exuvia observe --run-id "$id" --name used
+[[ $(wc -l < "$mock_root/ssh-commands") == "$before" && $(<"$result/evidence/used.desktop.png") == previous ]]
+MOCK_LINUX_FAIL_CAPTURE=1 expect_exit 2 exuvia observe --run-id "$id" --name no-desktop
+[[ ! -e "$result/evidence/no-desktop.png" && ! -e "$result/evidence/no-desktop.desktop.png" ]]
+jq -e '.checkpoint_rejected and (.success | not)' "$result/evidence/no-desktop.json" >/dev/null
+MOCK_WRONG_DESKTOP_SIZE=1 expect_exit 2 exuvia observe --run-id "$id" --name cropped
+[[ ! -e "$result/evidence/cropped.png" && ! -e "$result/evidence/cropped.desktop.png" ]]
+expect_exit 64 exuvia timeline add --run-id "$id" --name cropped --title Cropped --description Failed --status PASS
 expect_exit 2 exuvia observe --run-id "$id" --name other-app --app Unrelated
 jq -e '.success == false and .checkpoint_rejected' "$result/evidence/other-app.json" >/dev/null
 [[ ! -e "$result/evidence/other-app.png" ]]
@@ -138,9 +152,22 @@ chmod +x "$temp/replace-png"
 EXUVIA_SCP_BIN="$temp/replace-png" expect_exit 2 exuvia observe --run-id "$id" --name replaced-file
 [[ ! -e "$result/evidence/replaced-file.png" ]]
 exuvia timeline add --run-id "$id" --name ready --title 'Ready [1]' --description 'Proved *visible* <ready>' --status PASS >/dev/null
-assert_file_contains "$result/timeline.md" '![Ready \[1\]](./evidence/ready.png)'
+assert_file_contains "$result/timeline.md" '![Ready \[1\]](./evidence/ready.desktop.png)'
+assert_file_contains "$result/timeline.md" '[App window](./evidence/ready.png)'
+assert_file_contains "$result/timeline.md" '[Accessibility snapshot](./evidence/ready.json)'
+jq -es 'last | .screenshot == "evidence/ready.desktop.png" and .window_screenshot == "evidence/ready.png"' "$result/timeline.jsonl" >/dev/null
+mv "$result/evidence/controls.desktop.png" "$temp/controls.desktop.png"
+expect_exit 64 exuvia timeline add --run-id "$id" --name controls --title Control --description Missing --status PASS
+ln -s "$temp/controls.desktop.png" "$result/evidence/controls.desktop.png"
+expect_exit 64 exuvia timeline add --run-id "$id" --name controls --title Control --description Unsafe --status PASS
+unlink "$result/evidence/controls.desktop.png"
+mv "$temp/controls.desktop.png" "$result/evidence/controls.desktop.png"
+cp "$mock_root/ssh-commands" "$temp/before-timeline"
+exuvia timeline add --run-id "$id" --name controls --title Control --description Inspected --status PASS >/dev/null
+cmp "$mock_root/ssh-commands" "$temp/before-timeline"
 assert_file_contains "$result/timeline.md" 'Proved \*visible\* \<ready\>'
 exuvia finish --run-id "$id" --status PASS --summary Done >/dev/null
+assert_file_contains "$result/timeline.md" '![Ready \[1\]](./evidence/ready.desktop.png)'
 assert_file_contains "$mock_root/tart-commands" "stop exuvia-run-linux-$id --timeout 5"
 jq -e '.status == "deleted" and .outcome == "PASS" and .collected_at' "$(state_path "$id")" >/dev/null
 expect_exit 2 exuvia observe --run-id "$id" --name late
@@ -527,6 +554,11 @@ for consent in other duplicate known; do
   jq -e '.application | .installation.architecture == "arm64" and .setup.status == "confirmed" and .setup.completed_at' "$(state_path "$id")" >/dev/null
   summary=$(exuvia observe --run-id "$id" --name fixture)
   jq -e '.window_id == 49 and .controls[0].label == "Change state"' <<< "$summary" >/dev/null
+  assert_file_contains "$mock_root/ssh-commands" "peekaboo image --mode screen --screen-index 0 --format png --path /tmp/exuvia-$id-fixture.desktop.png"
+  MOCK_MAC_DESKTOP_FAIL=1 expect_exit 2 exuvia observe --run-id "$id" --name no-screen
+  MOCK_WRONG_DESKTOP_SIZE=1 expect_exit 2 exuvia observe --run-id "$id" --name cropped
+  [[ ! -e "$(result_for "$id")/evidence/no-screen.desktop.png" ]]
+  exuvia timeline add --run-id "$id" --name fixture --title Mac --description Verified --status PASS >/dev/null
   exuvia observe --run-id "$id" --name titled --window-title 'Exuvia Fixture' >/dev/null
   expect_exit 2 exuvia observe --run-id "$id" --name missing --window-title 'No such window'
   MOCK_MACOS_DUPLICATE_WINDOW=1 expect_exit 2 exuvia observe --run-id "$id" --name duplicate --window-title 'Exuvia Fixture'
@@ -534,6 +566,7 @@ for consent in other duplicate known; do
   exuvia finish --run-id "$id" --status PASS --summary Done >/dev/null
   assert_file_contains "$mock_root/tart-commands" "stop exuvia-run-macos-$id --timeout 5"
   assert_file_contains "$(result_for "$id")/timeline.md" 'consent-after.png'
+  assert_file_contains "$(result_for "$id")/timeline.md" '![Mac](./evidence/fixture.desktop.png)'
 done
 [[ ! -e "$mock_root/finder-open" ]]
 
@@ -652,7 +685,13 @@ jq -e '.application | .status == "launched" and .setup.status == "confirmed"
   and (.installation.token | endswith("ExuviaFixture.exe"))' "$(state_path "$id")" >/dev/null
 summary=$(exuvia observe --run-id "$id" --name ready --window-title 'Exuvia Fixture')
 jq -e '.window_id == "0x00123456" and .controls[0].selector == "PasswordInput"' <<< "$summary" >/dev/null
-jq -e '.arguments[0] == "5150" and .arguments[1] == "title=Exuvia Fixture"' "$mock_root/see-requests" >/dev/null
+jq -e '.arguments[0] == "5150" and .arguments[1] == "title=Exuvia Fixture" and
+  .arguments[3] == "--desktop"' "$mock_root/see-requests" >/dev/null
+exuvia timeline add --run-id "$id" --name ready --title Windows --description Verified --status PASS >/dev/null
+assert_file_contains "$(result_for "$id")/timeline.md" '![Windows](./evidence/ready.desktop.png)'
+MOCK_DESKTOP_PATH='C:\Windows\Temp\unrelated.png' expect_exit 2 exuvia observe --run-id "$id" --name wrong-desktop
+MOCK_WRONG_DESKTOP_SIZE=1 expect_exit 2 exuvia observe --run-id "$id" --name small-desktop
+[[ ! -e "$(result_for "$id")/evidence/small-desktop.desktop.png" ]]
 expect_exit 2 exuvia observe --run-id "$id" --name wrong-process --app 4242
 MOCK_WRONG_PNG_SIZE=1 expect_exit 2 exuvia observe --run-id "$id" --name wrong-size
 [[ ! -e "$(result_for "$id")/evidence/wrong-size.png" ]]
@@ -669,7 +708,7 @@ EXUVIA_SSH_BIN="$temp/other-window" MOCK_WRONG_PNG_SIZE=1 \
 jq -e '.windows_hwnd == "0x00123456"' "$(state_path "$id")" >/dev/null
 rm -f "$mock_root/security-args"
 : > "$mock_root/windows-bridge-requests"
-for rejected in wrong-size other-window; do
+for rejected in wrong-size other-window wrong-desktop small-desktop; do
   jq -e '.success == false and .checkpoint_rejected and .data.ui_elements' \
     "$(result_for "$id")/evidence/$rejected.json" >/dev/null
   expect_exit 2 exuvia secret type --run-id "$id" --name fixture.password --app 5150 \

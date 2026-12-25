@@ -1,7 +1,8 @@
 use super::{evidence, first, macos, send_ui};
 use crate::{
-    Error, Platform, Result, Run, Status, check_interrupted, evidence::Directory, safe_name,
-    transport,
+    Error, Platform, Result, Run, Status, check_interrupted,
+    evidence::{Directory, StagedFile},
+    linux, pins, safe_name, transport,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -49,7 +50,10 @@ pub fn observe(run: &Run, name: &str, app: &str, title: &str, window: &str) -> R
     if !window.is_empty() {
         args.extend(["--window-id", window]);
     }
-    let data = checkpoint.capture_checked(&args, |data| {
+    // Keep targeting and credential receipts tied to the exact window. The
+    // wider capture is only for the timeline, before any credential use.
+    let desktop = state.confirmed_nonsecret();
+    let data = checkpoint.capture_checked(&args, desktop, |data| {
         let reported = match run.platform {
             Platform::Macos => data.application_name.as_deref(),
             Platform::Linux | Platform::Windows => data.app.as_deref(),
@@ -67,6 +71,7 @@ pub fn observe(run: &Run, name: &str, app: &str, title: &str, window: &str) -> R
     Ok(json!({
         "app": app, "window_title":data.window_title, "window_id":data.id(),
         "snapshot_id":data.snapshot_id, "screenshot":checkpoint.png,
+        "desktop_screenshot":desktop.then(|| checkpoint.png.with_extension("desktop.png")),
         "accessibility":checkpoint.png.with_extension("json"), "controls":shown, "remaining":controls.count()
     }))
 }
@@ -123,6 +128,8 @@ pub(super) struct Snapshot {
     #[serde(default)]
     screenshot: Value,
     #[serde(default)]
+    desktop: Value,
+    #[serde(default)]
     window_id: Value,
     #[serde(default)]
     observation: Value,
@@ -172,7 +179,10 @@ impl<'a> Checkpoint<'a> {
     pub(super) fn new(run: &'a Run, name: &'a str) -> Result<Self> {
         checkpoint_name(name)?;
         let png = evidence(run, &format!("{name}.png"))?;
-        if png.try_exists()? || evidence(run, &format!("{name}.json"))?.try_exists()? {
+        if png.try_exists()?
+            || evidence(run, &format!("{name}.json"))?.try_exists()?
+            || evidence(run, &format!("{name}.desktop.png"))?.try_exists()?
+        {
             return Err(Error::blocked(format!("unsafe or used checkpoint: {name}")));
         }
         let directory = Directory::pin(run, "evidence")?;
@@ -185,12 +195,13 @@ impl<'a> Checkpoint<'a> {
     }
 
     pub(super) fn capture(&self, target: &[&str]) -> Result<Snapshot> {
-        self.capture_checked(target, |_| Ok(()))
+        self.capture_checked(target, false, |_| Ok(()))
     }
 
     fn capture_checked(
         &self,
         target: &[&str],
+        desktop: bool,
         verify: impl FnOnce(&Snapshot) -> Result<()>,
     ) -> Result<Snapshot> {
         let Self {
@@ -201,14 +212,19 @@ impl<'a> Checkpoint<'a> {
         } = self;
         let receipt = format!("{name}.json");
         let mut file = directory.reserve(&receipt)?;
-        let filename = format!("exuvia-{}-{name}.png", run.id);
-        let remote = match run.platform {
-            Platform::Windows => format!(r"C:\Windows\Temp\{filename}"),
-            _ => format!("/tmp/{filename}"),
+        let temp = if run.platform == Platform::Windows {
+            r"C:\Windows\Temp\"
+        } else {
+            "/tmp/"
         };
+        let base = format!("{temp}exuvia-{}-{name}", run.id);
+        let remote = format!("{base}.png");
         let mut args = vec!["see"];
         args.extend_from_slice(target);
         args.extend(["--json", "--path", &remote]);
+        if desktop && run.platform == Platform::Windows {
+            args.push("--desktop");
+        }
         // The raw driver's success alone must never authorize a credential.
         // Until the target and the downloaded image agree, the reserved
         // file stays empty, including across an interrupted transfer.
@@ -236,7 +252,22 @@ impl<'a> Checkpoint<'a> {
                     data.screenshot["height"].as_u64().unwrap_or_default(),
                 )
             });
-            receive_png(directory, &remote, png, expected)?;
+            // Take both views before the first transfer. A later timeline
+            // command must never sample a changed or already deleted guest.
+            let stage = Directory::temporary(run, "capture")?;
+            let screen = if desktop {
+                let source = format!("{base}.desktop.png");
+                let size = capture_desktop(run, &source, &data)?;
+                Some(stage_png(&stage, &source, size)?)
+            } else {
+                None
+            };
+            let window = stage_png(&stage, &remote, expected)?;
+            directory.verify(&receipt, &file)?;
+            if let Some(screen) = screen {
+                directory.publish_new(screen, &format!("{name}.desktop.png"))?;
+            }
+            directory.publish_new(window, &format!("{name}.png"))?;
             Ok(data)
         })();
         directory.verify(&receipt, &file)?;
@@ -262,21 +293,35 @@ impl<'a> Checkpoint<'a> {
     }
 }
 
+fn capture_desktop(run: &Run, remote: &str, data: &Snapshot) -> Result<Option<(u64, u64)>> {
+    let display = match run.platform {
+        Platform::Macos => return macos::capture_desktop(run, remote),
+        Platform::Linux => {
+            linux::capture_desktop(run, remote)?;
+            pins::LINUX_DISPLAY
+        }
+        Platform::Windows => {
+            // The console helper captured both images in the same task.
+            let image = &data.desktop;
+            if image["path"] != remote
+                || format!("{}x{}", image["width"], image["height"]) != pins::WINDOWS_DISPLAY
+            {
+                return Err(Error::blocked("inconsistent Windows desktop evidence"));
+            }
+            pins::WINDOWS_DISPLAY
+        }
+    };
+    let size = display
+        .split_once('x')
+        .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+        .ok_or_else(|| Error::blocked("invalid guest display pin"))?;
+    Ok(Some(size))
+}
+
 // Validate before publishing. A second writer cannot cause this pull to
 // overwrite a checkpoint that appeared after the initial existence test.
 pub fn pull_png(run: &Run, remote: &str, png: &Path, expected: Option<(u64, u64)>) -> Result<()> {
-    receive_png(&Directory::pin(run, "evidence")?, remote, png, expected)
-}
-
-fn receive_png(
-    directory: &Directory<'_>,
-    remote: &str,
-    png: &Path,
-    expected: Option<(u64, u64)>,
-) -> Result<()> {
-    check_interrupted()?;
-    let run = directory.run;
-    directory.path()?;
+    let directory = Directory::pin(run, "evidence")?;
     let name = png
         .file_name()
         .and_then(|s| s.to_str())
@@ -287,14 +332,23 @@ fn receive_png(
         )));
     }
     let stage = Directory::temporary(run, "capture")?;
+    directory.publish_new(stage_png(&stage, remote, expected)?, name)
+}
+
+fn stage_png<'a>(
+    stage: &'a Directory<'a>,
+    remote: &str,
+    expected: Option<(u64, u64)>,
+) -> Result<StagedFile<'a>> {
+    check_interrupted()?;
     let staging = stage.temporary_file(".png")?;
-    transport::pull(run, remote, &staging.path()?)
-        .map_err(|_| Error::blocked(format!("could not pull {name}")))?;
+    transport::pull(stage.run, remote, &staging.path()?)
+        .map_err(|_| Error::blocked(format!("could not pull {remote}")))?;
     check_interrupted()?;
     if !valid_png(&staging.file, expected).unwrap_or(false) {
-        return Err(Error::blocked(format!("invalid PNG at {}", png.display())));
+        return Err(Error::blocked(format!("invalid PNG at {remote}")));
     }
-    directory.publish_new(staging, name)
+    Ok(staging)
 }
 
 // A well-framed PNG can still contain an undecodable image. Bound both
