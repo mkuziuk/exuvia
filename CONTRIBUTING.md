@@ -12,13 +12,13 @@ zsh tests/run-host-tests.zsh
 
 The runner builds the release controller and its unit tests from `Cargo.lock`, then runs both against isolated fixtures. For a faster development cycle use `cargo test --locked`. Before submitting Rust changes run `cargo fmt --all -- --check` and `cargo clippy --locked --all-targets -- -D warnings`. Rebuild with `cargo build --locked --release --target-dir target` before using individual shell suites or benchmarking.
 
-Up to three suites run at a time. Each gets a private home, temporary state, simulated hypervisors and a version-only Codex stub. The final check [replays the public screenshots](docs/example/replay.py) with FFmpeg. They require no guest images, personal keys or Codex account. Add a regression test that fails before your fix. Keep live guest and Keychain checks out of CI.
+Up to four suites run at a time. Each gets a private home, temporary state, simulated hypervisors and a version-only Codex stub. The final check [replays the public screenshots](docs/example/replay.py) with FFmpeg. They require no guest images, personal keys or Codex account. Add a regression test that fails before your fix. Keep live guest and Keychain checks out of CI.
 
 The hosted job has an eight-minute execution limit. Runner assignment can add queue time. A new push cancels obsolete checks on the same pull request. Pushes to `main` and ordinary manual runs keep the Apple silicon job described below.
 
 Pull requests use Intel macOS 26 runners with pinned [FFmpeg and ffprobe archives](tests/ci-intel-media.zsh). The full VM-free suite runs alongside the default controller check for `aarch64-apple-darwin`. Both must pass. CI reuses Cargo dependencies and the two video archives within a pull request when the compiler and pins match. It removes Exuvia build outputs before saving that cache and verifies both archives on every run.
 
-Use `--ci-fixtures` only in a disposable checkout with the Apple silicon Rust target installed. It writes a fixture build to `target/release` whose local host checks require the suite's sandbox and mock tools. Rebuild with the default features before using Exuvia on a real host.
+Use `--ci-fixtures` only in a disposable checkout with the Apple silicon Rust target installed. It writes a fixture build to `target/release` whose local host checks require the suite's sandbox and mock tools. These two fixture binaries skip compiler optimization. Dependencies keep their release settings. Rebuild with the default features before using Exuvia on a real host or measuring performance.
 
 - For controller changes, start with [the command definitions](src/cli.rs), [run state](src/run.rs) and [lifecycle](src/lifecycle.rs). The controller reads the target map at creation. Later commands use the persisted target. Preserve unknown fields when updating old records.
 - Keep template pins in [one place](config/pins.zsh). The build imports literal assignments from that file. Rebuild after a pin change. Use [the paired benchmark](docs/acceptance.md#timing-checks) to compare a release build with the previous controller.

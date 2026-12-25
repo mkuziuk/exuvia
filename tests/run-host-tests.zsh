@@ -50,8 +50,9 @@ suites=(
   test_windows_exuvia.zsh
   test_workflow.zsh
   test_linux_exuvia.zsh
-  test_video.zsh
   test_secret.zsh
+  # Avoid competing with the target check during recorder startup.
+  test_video.zsh
   test_teardown_dispatch.zsh
   test_controller.zsh
   test_kvm_controller.zsh

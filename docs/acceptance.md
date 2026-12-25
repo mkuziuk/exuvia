@@ -12,7 +12,7 @@ zsh tests/run-host-tests.zsh
 
 The runner builds the Rust controller and runs its unit tests. The host suites use temporary directories, a Codex stub and simulated guests. They check run ownership, platform selection, installation, UI targeting, recording, credential handling, diagnostic collection, reporting and teardown. They exercise failure paths such as conflicting clone destinations, ambiguous windows and missing proof of deletion. They run without a VM, template, Keychain login or Codex account.
 
-The [hosted checks](../CONTRIBUTING.md#check-a-change) report elapsed time and exit status for each suite. Up to three suites run concurrently in isolated homes. Use the job's start and finish times to measure execution, and the workflow creation time to include the runner queue. The eight-minute timeout applies to execution.
+The [hosted checks](../CONTRIBUTING.md#check-a-change) report elapsed time and exit status for each suite. Up to four suites run concurrently in isolated homes. Use the job's start and finish times to measure execution, and the workflow creation time to include the runner queue. The eight-minute timeout applies to execution.
 
 ## Live results
 

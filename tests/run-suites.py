@@ -22,7 +22,7 @@ def run(suite):
 
 def main(suites):
     failed = []
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
         pending = {pool.submit(run, suite): suite for suite in suites}
         for task in as_completed(pending):
             suite = pending[task]
