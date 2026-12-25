@@ -35,11 +35,12 @@ def fail(code: str, message: str, **details: Any) -> NoReturn:
     raise UiError(code, message, details)
 
 
-def run_quiet(argv: Sequence[str], *, timeout: float = 15) -> subprocess.CompletedProcess[str]:
+def run_quiet(argv: Sequence[str], *, timeout: float = 15, text: str | None = None) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(
             list(argv),
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL if text is None else None,
+            input=text,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -52,9 +53,11 @@ def run_quiet(argv: Sequence[str], *, timeout: float = 15) -> subprocess.Complet
         fail("tool_timeout", f"tool timed out: {argv[0]}")
 
 
-def require_success(argv: Sequence[str], *, code: str, timeout: float = 15) -> str:
-    result = run_quiet(argv, timeout=timeout)
+def require_success(argv: Sequence[str], *, code: str, timeout: float = 15, text: str | None = None) -> str:
+    result = run_quiet(argv, timeout=timeout, text=text)
     if result.returncode != 0:
+        if text is not None:
+            fail(code, f"{argv[0]} failed")
         detail = result.stderr.strip().splitlines()
         suffix = f": {detail[-1]}" if detail else ""
         fail(code, f"{argv[0]} failed{suffix}")
@@ -686,8 +689,13 @@ def cmd_click(args: argparse.Namespace) -> dict[str, Any]:
     element = resolve_element(root, args.element_id)
     ensure_descendant(element, window)
 
+    role = role_name(element.node)
+    if getattr(args, "require_password", False) and (
+        role != "password text" or not is_visible(element.node, Atspi)
+    ):
+        fail("field_changed", "the selected control is no longer a visible password field")
     xid = activate_window(window, Atspi, getattr(args, "window_id", None) is not None)
-    if role_name(element.node) in TEXT_ROLES:
+    if role in TEXT_ROLES:
         # A GTK entry's default action can submit the form. It does not
         # establish focus. Prove the exact field and window before returning.
         component = safe_call(None, element.node.get_component_iface)
@@ -731,7 +739,8 @@ def cmd_type(args: argparse.Namespace) -> dict[str, Any]:
         )
     else:
         require_success(
-            ["xdotool", "type", "--clearmodifiers", "--delay", "1", "--", args.text],
+            ["xdotool", "type", "--clearmodifiers", "--delay", "1", "--file", "-"],
+            text=args.text,
             code="type_failed",
             timeout=30,
         )
@@ -793,6 +802,7 @@ def build_parser() -> argparse.ArgumentParser:
     click = sub.add_parser("click")
     add_target_args(click)
     click.add_argument("--element-id", required=True)
+    click.add_argument("--require-password", action="store_true")
     click.set_defaults(handler=cmd_click)
 
     type_parser = sub.add_parser("type")

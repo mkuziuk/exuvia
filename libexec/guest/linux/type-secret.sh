@@ -21,17 +21,14 @@ if [[ -n "$window_title" ]]; then
 fi
 
 focus_field() {
-  # Re-resolve the verified AT-SPI element against a fresh tree and activate its
-  # exact visible window. X and Y are still required because the host must prove
-  # that the selected snapshot contained usable secure-field bounds, but the
-  # fresh resolver owns the final centre click so a moved window cannot make the
-  # saved coordinates target an unrelated control.
+  # The host checked the original bounds. Recheck the live role and focus
+  # instead of trusting an old position or a reused accessibility path.
   /usr/local/bin/maclab-linux-ui click \
-    --element-id "$element_id" "${target[@]}" --json >/dev/null 2>&1
+    --element-id "$element_id" "${target[@]}" --require-password --json </dev/null >/dev/null 2>&1
 }
 
 erase_field() {
-  /usr/bin/xdotool key --clearmodifiers ctrl+a BackSpace >/dev/null 2>&1
+  /usr/bin/xdotool key --clearmodifiers ctrl+a BackSpace </dev/null >/dev/null 2>&1
 }
 
 case "$action" in
@@ -47,11 +44,12 @@ case "$action" in
     if IFS= read -r extra || [[ -n "$extra" ]]; then
       exit 13
     fi
-    secret_bytes=$(/usr/bin/printf '%s' "$secret" | /usr/bin/wc -c)
+    # Keep the value out of process arguments, including during validation.
+    secret_bytes=$(builtin printf '%s' "$secret" | /usr/bin/wc -c)
     (( secret_bytes >= 1 && secret_bytes <= 4096 )) || exit 13
-    /usr/bin/printf '%s' "$secret" | /usr/bin/iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 || exit 13
+    builtin printf '%s' "$secret" | /usr/bin/iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 || exit 13
 
-    /usr/bin/xdotool type --clearmodifiers --delay 1 -- "$secret" >/dev/null 2>&1
+    builtin printf '%s' "$secret" | /usr/bin/xdotool type --clearmodifiers --delay 1 --file - >/dev/null 2>&1
     unset secret
     ;;
   clear)

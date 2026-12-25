@@ -17,7 +17,7 @@ Keep the same checkout and state root from creation through cleanup. Use only th
 
 ## Credentials and evidence
 
-Use an explicitly authorized, repository-scoped Keychain alias and the [login procedure](docs/runner.md#keychain-backed-authentication). Keep values out of chat, files, arguments, environment variables and clipboard history. The target application and its service necessarily receive the value. On macOS and Linux, the final guest input utility can briefly expose the value through its process arguments.
+Use an explicitly authorized, repository-scoped Keychain alias and the [login procedure](docs/runner.md#keychain-backed-authentication). Keep values out of chat, files, arguments, environment variables and clipboard history. The target application and its service necessarily receive the value. In macOS and older Linux images, the final guest input utility can briefly expose it through process arguments. Rebuild both Ubuntu profiles to use the keyboard helper that reads from standard input.
 
 Recording captures the **entire guest desktop** without audio. Credential entry discards the recording before retrieving the value and disables recording for the rest of the run. Screenshots, accessibility data, logs, reports and executor transcripts can still reveal personal data or account information. Material shown to Codex is subject to your Codex configuration and data controls.
 

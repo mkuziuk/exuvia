@@ -562,6 +562,47 @@ class LinuxUiContractTests(unittest.TestCase):
                 self.assertEqual(raised.exception.code, "window_focus_failed")
                 self.assertNotIn("never-send", repr(run.call_args_list))
 
+    def test_reused_password_path_must_still_point_to_a_visible_password(self) -> None:
+        field = FakeNode("Field", "text")
+        frame = FakeNode("Target", "frame", [field])
+        target = (FakeAtspi, FakeNode("Desktop", "desktop", [frame]), None, UI.NodeRef(frame, (0,)))
+        args = argparse.Namespace(element_id="atspi:0/0/0", require_password=True)
+        with (
+            mock.patch.object(UI, "selected_tree", return_value=target),
+            mock.patch.object(UI, "activate_window") as activate,
+            mock.patch.object(UI, "is_visible", return_value=False) as visible,
+        ):
+            for role, shown in [("text", True), ("password text", False)]:
+                field._role = role
+                visible.return_value = shown
+                with self.assertRaisesRegex(UI.UiError, "password"):
+                    UI.cmd_click(args)
+            activate.assert_not_called()
+
+    def test_guest_keyboard_uses_stdin_only_and_preserves_input_bytes(self) -> None:
+        helper = HELPER.with_name("type-secret.sh").read_text()
+        # Substitute only guest binaries. The marker is synthetic and exercises
+        # both whitespace and multibyte input without accessing a Keychain.
+        commands = """
+focus() { [[ "$*" == *--require-password* ]] && ! read -r unexpected; }
+keyboard() {
+    if [[ $1 == key ]]; then ! read -r unexpected; return; fi
+    [[ "$*" == "type --clearmodifiers --delay 1 --file -" ]] || exit 73
+    /bin/cat >&3
+}
+exec 3>&1
+"""
+        script = commands + helper.replace("/usr/local/bin/maclab-linux-ui", "focus").replace("/usr/bin/xdotool", "keyboard")
+        self.assertNotIn('/usr/bin/printf', script)
+        marker = "  -λ $0 #\\  ".encode()
+        for data, code in [(marker + b"\n", 0), (b"\n", 13), (b"a\nb\n", 13), (b"\xff\n", 13)]:
+            with self.subTest(code=code):
+                result = subprocess.run(
+                    ["/bin/bash", "-c", script, "guest", "type", "app", "title", "atspi:0/1", "5", "6"],
+                    input=data, capture_output=True, check=False,
+                )
+                self.assertEqual((result.returncode, result.stdout), (code, marker if code == 0 else b""))
+
     def test_editable_click_proves_focus_instead_of_invoking_default_action(self) -> None:
         for role in ("entry", "password text", "text"):
             field = FakeNode("Field", role)
@@ -614,6 +655,8 @@ class LinuxUiContractTests(unittest.TestCase):
 
         self.assertEqual(typed, {"action": "type", "value_omitted": True})
         self.assertNotIn("sensitive", json.dumps(typed))
+        self.assertIn(["xdotool", "type", "--clearmodifiers", "--delay", "1", "--file", "-"], calls)
+        self.assertNotIn("sensitive", repr(calls))
         self.assertEqual(scrolled, {"action": "scroll", "direction": "down", "amount": 3})
         self.assertEqual(activate.call_count, 2)
         self.assertIn(
