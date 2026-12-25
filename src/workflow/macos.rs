@@ -7,7 +7,7 @@ use super::{
 use crate::{Error, Outcome, Result, Run, check_interrupted, timeline};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{fs::File, thread, time::Duration};
+use std::{fs::File, io::Write, thread, time::Duration};
 
 const CENTER: &str = "UserNotificationCenter";
 const RENEWAL: &str = "“Peekaboo” is requesting to bypass the system private window picker and directly access your screen and audio.";
@@ -112,19 +112,122 @@ fn desktop_clear(data: &Snapshot) -> bool {
             .is_some_and(|app| !app.is_empty() && app != CENTER)
 }
 
+// On Tahoe, AccessibilityUIServer can own focus indefinitely after login.
+// Only the windowless system accessory merits a Finder window. Never change
+// focus on the strength of a display name or an ambiguous inventory.
+fn login_finder_pid(reply: &Value) -> Option<u64> {
+    let apps = reply["data"]["applications"].as_array()?;
+    if reply["success"] != true
+        || apps.iter().any(|app| {
+            !app["isActive"].is_boolean()
+                || app["name"] == CENTER
+                || app["bundleIdentifier"] == "com.apple.UserNotificationCenter"
+        })
+    {
+        return None;
+    }
+    let mut active = apps.iter().filter(|app| app["isActive"] == true);
+    let owner = active.next()?;
+    if active.next().is_some()
+        || owner["bundleIdentifier"] != "com.apple.AccessibilityUIServer"
+        || owner["bundlePath"] != "/System/Library/CoreServices/AccessibilityUIServer.app"
+        || owner["activationPolicy"] != "accessory"
+        || owner["windowCount"] != 0
+    {
+        return None;
+    }
+    let mut finders = apps
+        .iter()
+        .filter(|app| app["bundleIdentifier"] == "com.apple.finder");
+    let finder = finders.next()?;
+    let pid = finder["processIdentifier"].as_u64()?;
+    (finders.next().is_none()
+        && finder["bundlePath"] == "/System/Library/CoreServices/Finder.app"
+        && finder["activationPolicy"] == "regular"
+        && pid > 0)
+        .then_some(pid)
+}
+
+fn prepare_desktop(run: &Run) -> Result<bool> {
+    if run.state()?.ui_driver_version.as_deref() != Some(crate::pins::PEEKABOO_VERSION) {
+        return Ok(false);
+    }
+    let timeout = run.config.ui_timeout()?;
+    let apps = send_ui(
+        run,
+        timeout,
+        &["list", "apps", "--json"],
+        Some("setup-apps.json"),
+    )?;
+    let Some(pid) = login_finder_pid(&crate::json::parse_ui(&apps.bytes)?) else {
+        return Ok(false);
+    };
+
+    // This is guest setup. Dispatch directly to Peekaboo so Finder can never
+    // issue a product launch receipt or change the recorded installer token.
+    let state = run.state()?;
+    run.check_guest(&state)?;
+    if !state.confirmed_nonsecret() || state.app_launched {
+        return Err(Error::blocked(
+            "expected a fresh desktop before opening Finder",
+        ));
+    }
+    let dir = crate::evidence::Directory::pin(run, "evidence")?;
+    let file = "setup-finder.json";
+    let mut receipt = dir.reserve(file)?;
+    let result = ui(
+        run,
+        timeout,
+        &[
+            "app",
+            "launch",
+            "com.apple.finder",
+            "--wait-until-ready",
+            "--json",
+        ],
+    );
+    dir.verify(file, &receipt)?;
+    receipt.write_all(match &result {
+        Ok(bytes) => bytes,
+        Err(error) => &error.stdout,
+    })?;
+    dir.verify(file, &receipt)?;
+    let reply = crate::json::parse_ui(&result?)?;
+    if reply["success"] != true
+        || reply["data"]["action"] != "launch"
+        || reply["data"]["bundle_id"] != "com.apple.finder"
+        || reply["data"]["pid"] != pid
+        || reply["data"]["is_ready"] != true
+    {
+        return Err(Error::blocked("could not confirm the guest Finder process"));
+    }
+    Ok(true)
+}
+
 pub(super) fn setup(run: &Run, stage: Stage) -> Result<()> {
     let name = match stage {
         Stage::Desktop => "setup-desktop",
         Stage::Prelaunch => "setup-prelaunch",
         Stage::Focus => "setup-focus",
     };
-    let screen = Checkpoint::new(run, name)?.capture(&["--mode", "screen"])?;
+    let checkpoint = Checkpoint::new(run, name)?;
+    let opened_finder = stage == Stage::Desktop && prepare_desktop(run)?;
+    let screen = checkpoint.capture(&["--mode", "screen"])?;
     if stage != Stage::Focus && desktop_clear(&screen) {
         if stage == Stage::Desktop {
+            if opened_finder && screen.application_name.as_deref() != Some("Finder") {
+                return Err(Error::blocked(
+                    "expected Finder in the fresh desktop capture",
+                ));
+            }
             attach(
                 run,
                 "Desktop ready",
-                "Captured the guest desktop with no capture dialog.",
+                if opened_finder {
+                    "Opened the guest Finder because Accessibility had no window. Confirmed Finder with no dialog."
+                } else {
+                    "Captured the guest desktop with no capture dialog."
+                },
                 Outcome::Pass,
                 name,
             )?;
@@ -428,6 +531,42 @@ fn verify_focus(run: &Run, app: &str, renewed: bool, mut original: Option<u64>) 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn finder_requires_a_single_windowless_system_accessory_at_login() {
+        let owner = json!({
+            "name":"Accessibility", "bundleIdentifier":"com.apple.AccessibilityUIServer",
+            "bundlePath":"/System/Library/CoreServices/AccessibilityUIServer.app",
+            "isActive":true, "activationPolicy":"accessory", "windowCount":0
+        });
+        let finder = json!({
+            "bundleIdentifier":"com.apple.finder","bundlePath":"/System/Library/CoreServices/Finder.app",
+            "isActive":false,"activationPolicy":"regular","processIdentifier":396
+        });
+        let reply = json!({"success":true,"data":{"applications":[owner, finder]}});
+        assert_eq!(login_finder_pid(&reply), Some(396));
+        for (index, key, value) in [
+            (0, "windowCount", json!(1)),
+            (0, "isActive", json!(false)),
+            (0, "bundleIdentifier", json!("test.fake")),
+            (0, "bundlePath", json!("/tmp/AccessibilityUIServer.app")),
+            (1, "bundlePath", json!("/tmp/Finder.app")),
+            (1, "isActive", json!(true)),
+            (1, "processIdentifier", json!(0)),
+        ] {
+            let mut changed = reply.clone();
+            changed["data"]["applications"][index][key] = value;
+            assert_eq!(login_finder_pid(&changed), None);
+        }
+        for extra in [owner, finder, json!({"name":CENTER,"isActive":false})] {
+            let mut changed = reply.clone();
+            changed["data"]["applications"]
+                .as_array_mut()
+                .unwrap()
+                .push(extra);
+            assert_eq!(login_finder_pid(&changed), None);
+        }
+    }
 
     #[test]
     fn permission_requires_a_unique_button_and_exact_snapshot() {

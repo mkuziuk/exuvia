@@ -32,6 +32,21 @@ elif [[ "$joined" == *'permissions status --json'* && "$joined" != *'--all-sourc
     exit 0
   fi
   print -r -- '{"success":true,"data":{"permissions":[{"name":"Screen Recording","isGranted":true},{"name":"Accessibility","isGranted":true},{"name":"Event Synthesizing","isGranted":true}]}}'
+elif [[ "$joined" == *'peekaboo list apps --json'* ]]; then
+  if [[ -z ${MOCK_MAC_LOGIN:-} ]]; then
+    print -r -- '{"success":true,"data":{"applications":[{"bundleIdentifier":"com.apple.finder","isActive":true}]}}'
+  else
+    print -r -- '{"success":true,"data":{"applications":[
+      {"isActive":true,"bundleIdentifier":"com.apple.AccessibilityUIServer","bundlePath":"/System/Library/CoreServices/AccessibilityUIServer.app","activationPolicy":"accessory","windowCount":0},
+      {"isActive":false,"bundleIdentifier":"com.apple.finder","bundlePath":"/System/Library/CoreServices/Finder.app","activationPolicy":"regular","processIdentifier":396}
+    ]}}'
+  fi
+elif [[ "$joined" == *'peekaboo app launch com.apple.finder --wait-until-ready --json'* ]]; then
+  [[ -n ${MOCK_MAC_LOGIN:-} && ! -e "$MOCK_MACLAB_ROOT/finder-open" ]] || exit 1
+  touch "$MOCK_MACLAB_ROOT/finder-open"
+  pid=396
+  [[ $MOCK_MAC_LOGIN != wrong-pid ]] || pid=397
+  printf '{"success":true,"data":{"bundle_id":"com.apple.finder","app_name":"Finder","action":"launch","pid":%s,"is_ready":true}}\n' "$pid"
 elif [[ "$joined" == *'peekaboo see '* ]]; then
   image=${joined##*--path }
   image=${image%% *}
@@ -50,7 +65,12 @@ elif [[ "$joined" == *'peekaboo see '* ]]; then
       }
     }'
   elif [[ "$joined" == *'--mode screen'* ]]; then
+    if [[ -n ${MOCK_MAC_LOGIN:-} && ! -e "$MOCK_MACLAB_ROOT/finder-open" ]]; then
+      print -r -- '{"success":false,"error":{"code":"WINDOW_NOT_FOUND","message":"Accessibility has no windows or dialogs"}}'
+      exit 1
+    fi
     app=Finder
+    [[ ${MOCK_MAC_LOGIN:-} != lost-focus ]] || app=Terminal
     dialog=false
     elements='[]'
     if [[ ! -e "$MOCK_MACLAB_ROOT/consent-clicked" && ${MOCK_CONSENT:-none} != none &&

@@ -468,6 +468,28 @@ jq -e 'has("launch_token") and .launch_token == null and (.app_launched or .laun
 expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Stale
 jq -e '.outcome == "BLOCKED" and .status == "deleted"' "$(state_path "$id")" >/dev/null
 
+# Tahoe can leave AccessibilityUIServer active with no application window.
+# A Finder setup action must not become the product launch or suppress consent.
+id=$(new_run_for macos desktop-login)
+MOCK_MAC_LOGIN=accessibility exuvia start --run-id "$id" --artifact "$temp/fixture.zip" >/dev/null
+result=$(result_for "$id")
+[[ -s "$result/evidence/setup-desktop.png" && -e "$mock_root/finder-open" ]]
+assert_file_contains "$result/timeline.md" "Opened the guest Finder"
+jq -e '.data.pid == 396 and .data.bundle_id == "com.apple.finder"' "$result/evidence/setup-finder.json" >/dev/null
+jq -e '.launched_app == "Maclab Fixture" and .launch_token == .installed_app' "$(state_path "$id")" >/dev/null
+exuvia finish --run-id "$id" --status PASS --summary Done >/dev/null
+for fault in wrong-pid lost-focus other-dialog; do
+  /bin/rm "$mock_root/finder-open"
+  id=$(new_run_for macos "desktop-$fault")
+  consent=none
+  [[ $fault != other-dialog ]] || consent=other
+  MOCK_MAC_LOGIN=$fault MOCK_CONSENT=$consent expect_exit 2 exuvia start --run-id "$id" --artifact "$temp/fixture.zip"
+  [[ -e "$mock_root/finder-open" && ! -e "$mock_root/consent-clicked" ]]
+  jq -e '(.installed_at or .app_launched or .app_launched_at or .launched_app or .launch_token) | not' "$(state_path "$id")" >/dev/null
+  exuvia finish --run-id "$id" --status BLOCKED --summary "Desktop unavailable" >/dev/null
+done
+/bin/rm "$mock_root/finder-open"
+
 for consent in other duplicate known; do
   export MOCK_CONSENT=$consent
   id=$(new_run_for macos "consent-$consent")
@@ -490,6 +512,7 @@ for consent in other duplicate known; do
   assert_file_contains "$mock_root/tart-commands" "stop maclab2-run-macos-$id --timeout 5"
   assert_file_contains "$(result_for "$id")/timeline.md" 'consent-after.png'
 done
+[[ ! -e "$mock_root/finder-open" ]]
 
 # A delayed renewal can arrive during installation. Clear it once before
 # launch so the new app never has to compete with Finder for activation.
