@@ -1,6 +1,7 @@
 #!/bin/zsh
 export EXUVIA_TARGETS_FILE="${0:A:h:h}/config/targets.local.json"
 set -euo pipefail
+trap 'if [[ -o errexit ]]; then print -ru2 -- "failed at $0:$LINENO"; fi' ZERR
 
 typeset -gr EXUVIA_HOME=${0:A:h:h}
 temp=$(mktemp -d /tmp/exuvia-windows-unit.XXXXXX)
@@ -12,6 +13,9 @@ fi
 source "$EXUVIA_HOME/tests/platform_test_helpers.zsh"
 platform_test_setup
 export EXUVIA_SSH_BIN="$EXUVIA_HOME/tests/mocks/ssh-windows"
+# The screenshot transfer starts Python and encodes a full PNG on the host.
+# Give it the same margin as the workflow suite on a busy CI runner.
+export EXUVIA_SSH_TIMEOUT_SECONDS=5
 windows_manifest="$state/template-manifest-windows.json"
 /usr/bin/jq '.guest.uiProof.markerObserved = true' "$windows_manifest" > "$windows_manifest.tmp"
 /bin/mv "$windows_manifest.tmp" "$windows_manifest"
@@ -370,7 +374,12 @@ for fault expected in ${(kv)faults}; do
   : > "$mock_root/windows-bridge-requests"
   : > "$mock_root/ssh-windows-commands"
   : > "$mock_root/windows-argv-lines"
-  expect_exit 2 env EXUVIA_SESSION_TIMEOUT_SECONDS=1 "$fault=1" "$EXUVIA_HOME/bin/exuvia" up --run-id "$id"
+  ssh_timeout=$EXUVIA_SSH_TIMEOUT_SECONDS
+  case $fault in
+    MOCK_WINDOWS_SSH_FAIL|MOCK_WINDOWS_HELPER_STALL) ssh_timeout=1 ;;
+  esac
+  expect_exit 2 env EXUVIA_SSH_TIMEOUT_SECONDS="$ssh_timeout" EXUVIA_SESSION_TIMEOUT_SECONDS=1 \
+    "$fault=1" "$EXUVIA_HOME/bin/exuvia" up --run-id "$id"
   file=$(state_path "$id")
   [[ $(/usr/bin/jq -r .status "$file") == deleted ]]
   [[ $(/usr/bin/jq -r .blocked_reason "$file") == *"$expected"* ]]

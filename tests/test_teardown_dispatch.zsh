@@ -1,6 +1,7 @@
 #!/bin/zsh
 export EXUVIA_TARGETS_FILE="${0:A:h:h}/config/targets.local.json"
 set -euo pipefail
+trap 'if [[ -o errexit ]]; then print -ru2 -- "failed at $0:$LINENO"; fi' ZERR
 
 typeset -gr EXUVIA_HOME=${0:A:h:h}
 temp=$(mktemp -d /tmp/exuvia-teardown.XXXXXX)
