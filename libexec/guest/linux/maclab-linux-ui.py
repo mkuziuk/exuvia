@@ -580,16 +580,28 @@ def safe_unit_name(token: str) -> str:
     return f"maclab-app-{suffix}"
 
 
+def belongs_to_launch(node: Any, unit: str) -> bool:
+    # A wrapper can start an application whose AT-SPI name matches neither
+    # the desktop file nor its executable. Require the transient systemd unit,
+    # including for a child process. A new desktop notification is unrelated.
+    pid = process_id(node)
+    if pid <= 0:
+        return False
+    try:
+        groups = Path(f"/proc/{pid}/cgroup").read_text()
+    except (OSError, UnicodeError):
+        return False
+    return any(
+        line.startswith("0::/") and f"{unit}.service" in line.split("/")
+        for line in groups.splitlines()
+    )
+
+
 def cmd_launch(args: argparse.Namespace) -> dict[str, Any]:
     argv, expected_app = resolve_launch_token(args.launch_token)
     unit = safe_unit_name(args.launch_token)
     Atspi = load_atspi()
-    root = desktop_root(Atspi)
-    baseline_names = {
-        accessible_name(ref.node)
-        for ref in direct_children(NodeRef(root, ()))
-        if accessible_name(ref.node)
-    }
+    desktop_root(Atspi)  # Check the session before starting any process.
     # The login overview can intercept keystrokes as desktop searches even
     # after an application has mapped its window. Leave it before launch.
     require_success(
@@ -603,15 +615,8 @@ def cmd_launch(args: argparse.Namespace) -> dict[str, Any]:
         code="launch_failed",
         timeout=30,
     )
-    # A GTK application registers with AT-SPI under its program name, which is the
-    # Exec basename — not the desktop entry's Name. Matching only the latter made the
-    # exact match miss for every entry whose Name differs from its binary, and the
-    # fallback then saw both the application and the toolkit helper processes a web
-    # view spawns, which is ambiguous and fails closed. Accepting either name resolves
-    # the intended application without loosening the ambiguity rule itself.
-    expected_names = {expected_app}
-    if argv:
-        expected_names.add(os.path.basename(argv[0]))
+    # GTK often registers the executable basename instead of the desktop name.
+    expected_names = {expected_app, os.path.basename(argv[0])}
     launched_app = expected_app
     if args.wait_until_ready:
         deadline = time.monotonic() + args.timeout
@@ -624,8 +629,7 @@ def cmd_launch(args: argparse.Namespace) -> dict[str, Any]:
                     if accessible_name(ref.node) and top_level_windows(ref, Atspi)
                 ]
                 exact = [ref for ref in visible_apps if accessible_name(ref.node) in expected_names]
-                new = [ref for ref in visible_apps if accessible_name(ref.node) not in baseline_names]
-                matches = exact or new
+                matches = exact or [ref for ref in visible_apps if belongs_to_launch(ref.node, unit)]
             except UiError:
                 matches = []
             if len(matches) == 1:

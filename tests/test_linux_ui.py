@@ -326,6 +326,35 @@ class LinuxUiContractTests(unittest.TestCase):
         self.assertEqual(payload["window_id"], "atspi:0/0/2")
         self.assertEqual(payload["window_title"], "Fixture Window")
 
+    def test_shell_startup_window_cannot_win_a_launch_race(self) -> None:
+        def app(name, pid):
+            return FakeNode(name, "application", [FakeNode("Window", "frame")], process_id=pid)
+
+        shell, editor = app("gjs", 123), app("editor-process", 456)
+        views = iter([[], [shell], [shell, editor]])
+
+        def desktop(_atspi):
+            return FakeNode("Desktop", "desktop", next(views))
+
+        def cgroup(path):
+            if str(path) == "/proc/456/cgroup":
+                return "0::/user.slice/maclab-app-demo.service\n"
+            return "0::/user.slice/maclab-app-demo.service-other\n"
+
+        with (
+            mock.patch.object(UI, "resolve_launch_token", return_value=(["/bin/wrapper"], "Editor")),
+            mock.patch.object(UI, "load_atspi", return_value=FakeAtspi),
+            mock.patch.object(UI, "safe_unit_name", return_value="maclab-app-demo"),
+            mock.patch.object(UI, "desktop_root", side_effect=desktop),
+            mock.patch.object(UI, "require_success", return_value=""),
+            mock.patch.object(UI.time, "sleep"),
+            mock.patch.object(Path, "read_text", autospec=True, side_effect=cgroup),
+        ):
+            payload = UI.cmd_launch(
+                argparse.Namespace(launch_token="desktop:fixture", wait_until_ready=True, timeout=1)
+            )
+        self.assertEqual(payload["app"], "editor-process")
+
     def test_ambiguous_launch_reports_the_competing_applications_and_windows(self) -> None:
         first = FakeNode(
             "Fixture",

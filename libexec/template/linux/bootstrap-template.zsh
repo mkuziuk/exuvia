@@ -391,8 +391,7 @@ platform_template_verify() {
     [[ ! -f "$manifest" ]] \
       || linux_template_reject "Linux template manifest already exists; use --replace to rebuild it recoverably"
   fi
-  /bin/rm -f "$LINUX_TEMPLATE_DIR/fixture-launch.json" "$LINUX_TEMPLATE_DIR/fixture-type.json" \
-    "$LINUX_TEMPLATE_DIR/fixture-see.json" "$LINUX_TEMPLATE_DIR/fixture.png" \
+  /bin/rm -f "$LINUX_TEMPLATE_DIR"/fixture-{launch,search,click,type,see}.json "$LINUX_TEMPLATE_DIR/fixture.png" \
     "$LINUX_TEMPLATE_DIR/linux-ui-health.json"
   trap 'linux_template_command_cleanup' EXIT
   linux_template_start "$binary" false || fail "BLOCKED: could not start the Linux staging VM" 2
@@ -454,9 +453,11 @@ UPDATES
       "$LINUX_TEMPLATE_DIR/fixture-launch.json") || fail "BLOCKED: unexpected x64 fixture application" 2
   fi
   local field window
-  field=$(linux_template_ssh "$ip" "${env_prefix[@]}" "$MACLAB_LINUX_UI" search --role text --app "$app" --json |
-    "$MACLAB_JQ_BIN" -er 'select(.success == true) | .data.element |
-      select(.role == "text" and .is_actionable == true) | .id | select(test("^atspi:0(/[0-9]+)+$"))') \
+  linux_template_ssh "$ip" "${env_prefix[@]}" "$MACLAB_LINUX_UI" search --role text --app "$app" --json \
+    > "$LINUX_TEMPLATE_DIR/fixture-search.json" \
+    && field=$("$MACLAB_JQ_BIN" -er 'select(.success == true) | .data.element |
+      select(.role == "text" and .is_actionable == true) | .id | select(test("^atspi:0(/[0-9]+)+$"))' \
+      "$LINUX_TEMPLATE_DIR/fixture-search.json") \
     || fail "BLOCKED: Linux editor has no unique editable control" 2
   linux_template_ssh "$ip" "${env_prefix[@]}" "$MACLAB_LINUX_UI" click --element-id "$field" --app "$app" --json \
     > "$LINUX_TEMPLATE_DIR/fixture-click.json" \
