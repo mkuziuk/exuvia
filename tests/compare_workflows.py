@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,23 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 PROFILES = ("macos", "linux", "windows", "linux-x64", "windows-x64")
 STAGES = ("create", "start", "observe", "timeline", "finish", "total", "report")
+
+
+def artifact_inputs(directory, env):
+    """Hash trusted benchmark inputs once, outside the measured commands."""
+    for profile in PROFILES:
+        family = profile.split("-")[0]
+        extension = {"macos": "dmg", "linux": "deb", "windows": "exe"}[family]
+        path = directory / f"{profile}.{extension}"
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"expected a regular benchmark artifact at {path}")
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+        key = profile.replace("-", "_")
+        env[f"BENCH_FILE_{key}"] = str(path)
+        env[f"BENCH_SHA_{key}"] = digest.hexdigest()
 
 
 def checkout(work, name, tree):
@@ -105,6 +123,9 @@ def compare(trees, env, samples, retry_ssh=False):
         result = {"platform": row["platform"], "stage": row["stage"]}
         if retry_ssh:
             result["scenario"] = "first-ssh-probe-fails"
+        elif "BENCH_FILE_macos" in env:
+            result["scenario"] = "supplied-artifacts"
+            result["sha256"] = env["BENCH_SHA_" + row["platform"].replace("-", "_")]
         for name, trials in results.items():
             times = [float(trial[i]["ms"]) for trial in trials]
             q1, median, q3 = statistics.quantiles(times, n=4, method="inclusive")
@@ -120,12 +141,14 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--samples", type=int, default=12, help="timed pairs, alternating order")
     mode.add_argument("--migration", action="store_true", help="check one-way recovery of shell runs")
-    parser.add_argument("--retry-ssh", action="store_true",
-                        help="fail only the first SSH readiness probe on every profile")
+    scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument("--retry-ssh", action="store_true",
+                          help="fail only the first SSH readiness probe on every profile")
+    scenario.add_argument("--artifacts", type=Path, help="directory of trusted DMG, DEB and EXE benchmark inputs")
     parser.add_argument("--json", action="store_true", help="include all timings in milliseconds")
     args = parser.parse_args()
-    if args.migration and (args.json or args.retry_ssh):
-        parser.error("--json and --retry-ssh require timed samples")
+    if args.migration and (args.json or args.retry_ssh or args.artifacts):
+        parser.error("--json, --artifacts and --retry-ssh require timed samples")
     if args.samples < 2:
         parser.error("quartiles require at least two samples")
     for tree in (args.baseline, ROOT):
@@ -133,6 +156,11 @@ def main():
             parser.error(f"not an Exuvia checkout: {tree}")
     with tempfile.TemporaryDirectory(prefix="exuvia-compare-") as directory:
         trees, env = fixtures(Path(directory).resolve(), args.baseline.resolve())
+        if args.artifacts:
+            try:
+                artifact_inputs(args.artifacts.resolve(), env)
+            except (OSError, ValueError) as error:
+                parser.error(str(error))
         if args.migration:
             check_migration(trees, env)
             return
@@ -142,6 +170,8 @@ def main():
         return
     if args.retry_ssh:
         print("First SSH readiness probe fails once per guest")
+    elif args.artifacts:
+        print("Supplied files, simulated guests and applications")
     print("profile      stage       old ms    new ms  speedup   jq old/new  ssh old/new  scp old/new")
     for row in rows:
         a, b = row["before"], row["after"]

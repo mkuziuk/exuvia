@@ -97,7 +97,16 @@ measure() {
 prepare_run() {
   measure create new-run --platform "$platform" "${flags[@]}" --repo "$repo" --run-id "$id"
   [[ $migrate_after != create ]] || return 0
-  measure start start --run-id "$id" --artifact "$temp/fixture.$extension"
+  local input=BENCH_FILE_${profile//-/_} expected=BENCH_SHA_${profile//-/_}
+  local -a app=()
+  if [[ -n ${(P)input:-} && $platform == windows ]]; then app=(--app-name MaclabFixture); fi
+  measure start start --run-id "$id" --artifact "${(P)input:-$temp/fixture.$extension}" "${app[@]}"
+  if [[ -n ${(P)input:-} ]]; then
+    [[ $(jq -er .artifact_sha256 "$(state_path "$id")") == "${(P)expected}" ]] || {
+      print -u2 "$profile benchmark input did not match the recorded SHA-256"
+      exit 1
+    }
+  fi
   [[ $migrate_after != start ]] || return 0
   measure observe observe --run-id "$id" --name ready --window-title 'Maclab Fixture'
   measure timeline timeline add --run-id "$id" --name ready --status PASS --title Ready --description 'Inspected fixture'
