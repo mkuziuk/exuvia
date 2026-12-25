@@ -18,9 +18,9 @@ This is an abridged report from December 25, 2026. The [protocol](../../tests/ex
 | Repository | [mkuziuk/rillo at 7bdc97dc62b8](https://github.com/mkuziuk/rillo/commit/7bdc97dc62b88ae263faabfb429c564a608d6a0e), clean |
 | SHA-256 | `f64758681580265f2c6b9a98f519a87fd8cc87afc1c132a6277ed744ab8e7972` |
 | Guest | macOS 26.6.2 ARM64 on local Tart, ARM64 application, Peekaboo 3.10.0 |
-| Recording | Silent H.264, 896 frames, 298.67 seconds. The README shows a 26-second edit with the full desktop in view. |
+| Recording | Silent H.264, 904 frames, 301.33 seconds. The README shows a 26-second edit with the full desktop in view. |
 | Credentials | None. The guest used bundled books and a synthetic equation. |
-| Cleanup | `deleted` after 5 minutes 20 seconds |
+| Cleanup | `deleted` after 5 minutes 22 seconds |
 
 ## Results
 
@@ -33,7 +33,7 @@ This is an abridged report from December 25, 2026. The [protocol](../../tests/ex
 | Reopen the book | PASS | After [selection](evidence/selected.webp), **Open book** in the [cover menu](evidence/menu.webp) returned to [Chapter I](evidence/reopened.png). |
 | Inspect the note | PASS | The [full-size curve](evidence/restored.png) crossed the origin and diminished toward both edges. |
 
-The check covered reopening a book in the same Rillo process. It did not cover relaunching the app, syncing or opening a personal library. Two guest notifications overlapped the upper-right toolbar. The [desktop view](evidence/restored.desktop.webp) shows that the plot remained unobstructed.
+The check covered reopening a book in the same Rillo process. It did not cover relaunching the app, syncing or opening a personal library.
 
 ## Check the pixels yourself
 
@@ -48,4 +48,4 @@ The two views use different scales. This measurement supplements the visual chec
 
 ## Timing and setup
 
-The VM was ready after 18 seconds. The DMG was installed at 40 seconds and Rillo launched at 42 seconds. Diagnostics finished at 5 minutes 19 seconds. Exuvia confirmed deletion one second later. These times include review of 18 desktop and window pairs.
+The VM was ready after 20 seconds. Exuvia dismissed two macOS setup banners in the guest before installation. The [first desktop capture](evidence/empty.desktop.webp) shows Rillo’s full toolbar. The DMG was installed at 46 seconds and Rillo launched at 48 seconds. Diagnostics finished at 5 minutes 21 seconds. Exuvia confirmed deletion one second later. These times include review of 18 desktop and window pairs.

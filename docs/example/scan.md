@@ -4,15 +4,15 @@ The [17-second comparison](../demo/scan.mp4?raw=1) opens with a new foreground r
 
 ## December 25 · Published Rillo 1.12.0
 
-**PASS_WITH_RETRY** · In a fresh macOS 26.6.2 ARM64 guest on Tart, Rillo opened the [release PDF](https://github.com/mkuziuk/rillo/blob/v1.12.0/output/pdf/Harbor-Almanac.pdf). Page 3 showed the three orange tide markers. Codex chose **Recognize text** once. The [window capture](evidence/recognized.png) caught recognition in progress. The [desktop capture](evidence/recognized.desktop.webp) showed the completion message.
+**PASS** · In a fresh macOS 26.6.2 ARM64 guest on Tart, Rillo opened the [release PDF](https://github.com/mkuziuk/rillo/blob/v1.12.0/output/pdf/Harbor-Almanac.pdf). Page 3 showed the three orange tide markers. Codex chose **Recognize text** once. The [window capture](evidence/recognized.png) caught recognition in progress. The [desktop capture](evidence/recognized.desktop.webp) showed the completion message.
 
-The first right-click command used an unsupported flag. Peekaboo rejected it before sending input. After checking a fresh observation, Codex retried with `--right`. The selection and toolbar appeared over the passage starting with *Nine gulls*. The page was left unmodified.
+Codex right-clicked *Nine gulls*. Rillo selected all three lines of the passage and displayed the selection toolbar on the first attempt. The page was left unmodified.
 
 ![Rillo on the guest desktop with the recognized passage selected and the selection toolbar visible](evidence/selection.desktop.webp)
 
 [App window](evidence/selection.png) · [Foreground protocol](../../tests/exuvia/rillo-scan-macos.md)
 
-The run took 2 minutes 53 seconds. Exuvia verified the 451-frame silent recording, deleted the guest and released the macOS lock. This check covered the foreground reader only.
+The run took 2 minutes 37 seconds. Exuvia verified the 409-frame silent recording, deleted the guest and released the macOS lock. This check covered the foreground reader only.
 
 ## December 23 · Pre-release investigation
 

@@ -72,7 +72,7 @@ Exuvia installed [Rillo](https://github.com/mkuziuk/rillo) in a clean macOS gues
 
 In Rillo 1.12.0, Codex recognized the scan on page 3 of *Harbor Almanac* and selected a passage. The recording then shows an earlier release candidate. A hidden reader had six OCR text nodes while **all 1,171,848 pixels** on its canvas were black. A test that only counted text would have passed.
 
-**Foreground · PASS_WITH_RETRY** · **Earlier hidden reader · FAIL** · [Watch the comparison](docs/demo/scan.mp4?raw=1) · [Inspect the evidence](docs/example/scan.md)
+**Foreground · PASS** · **Earlier hidden reader · FAIL** · [Watch the comparison](docs/demo/scan.mp4?raw=1) · [Inspect the evidence](docs/example/scan.md)
 
 ## Replay the evidence
 
