@@ -123,13 +123,18 @@ def verify_pass(request, result):
                     or state.get('architecture') != 'aarch64'):
                 raise ValueError('Linux x64 emulation requires a local ARM64 Tart guest')
             expected = {'.deb': 'amd64', '.appimage': 'x86_64'}[Path(request['artifact']).suffix.lower()]
-            artifact = result.get('artifact')
-            if (state.get('artifact_architecture') != expected or not isinstance(artifact, dict)
-                    or artifact.get('architecture') != expected):
+            if state.get('artifact_architecture') != expected:
                 raise ValueError('Linux x64 artifact architecture does not match the requested format')
-            digest = file_sha256(request['artifact'])
-            if state.get('artifact_transferred_sha256') != digest or artifact.get('sha256') != digest:
-                raise ValueError('Linux x64 transfer or reported checksum differs from the supplied artifact')
+    if request['platform'] == 'windows' or request.get('linux_x64') or state.get('hypervisor') == 'kvm':
+        platform = 'Windows' if request['platform'] == 'windows' else 'Linux'
+        artifact = result.get('artifact')
+        arch = state.get('artifact_architecture')
+        if not arch or not isinstance(artifact, dict) or artifact.get('architecture') != arch:
+            raise ValueError(f'{platform} result does not match the installed artifact architecture')
+        digest = file_sha256(request['artifact'])
+        if (state.get('artifact_transferred_sha256') != digest or state.get('artifact_sha256') != digest
+                or artifact.get('sha256') != digest):
+            raise ValueError(f'{platform} transfer or reported checksum differs from the supplied artifact')
     for name in ('report', 'timeline'):
         evidence = Path(state['result_dir']) / (name + '.md')
         if result.get(name + '_path') != str(evidence) or not evidence.is_file() or not evidence.stat().st_size:
@@ -272,8 +277,7 @@ def main():
         target += ' --linux-x64'
         target_checks = [
             'Require an amd64 DEB or x86_64 AppImage under Rosetta on local ARM64 Ubuntu (Tart, X11).',
-            'Confirm x64_emulated_smoke is true. Copy artifact_architecture into artifact.architecture '
-            'and artifact_transferred_sha256 into artifact.sha256. Report the actual guest architecture. '
+            'Confirm x64_emulated_smoke is true. Report the actual guest architecture. '
             'If translation is unavailable, report BLOCKED. '
             'Never switch modes.',
         ]
@@ -282,6 +286,11 @@ def main():
             'After start, inspect the saved desktop, consent and activation evidence before the first '
             'app observation. A focused window can appear before its contents render. '
             'Keep the first product capture and never retry a failed product assertion automatically.'
+        )
+    if args.platform in ('linux', 'windows'):
+        target_checks.append(
+            'Copy the installed artifact_architecture into artifact.architecture and the verified '
+            'artifact_transferred_sha256 (or artifact_sha256 for native Tart) into artifact.sha256.'
         )
     if args.record_video:
         target += ' --record-video'

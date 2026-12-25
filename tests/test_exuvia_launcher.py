@@ -50,6 +50,9 @@ class LauncherTests(unittest.TestCase):
                 'run.mkdir(parents=True)\n'
                 'identity = {k: launch[k] for k in ("platform", "run_id")}\n'
                 f'state = dict(identity, status={cleanup!r}, outcome="PASS", result_dir=str(run))\n'
+                f'state["artifact_sha256"] = {FIXTURE_SHA256!r}\n'
+                'if launch["platform"] == "windows":\n'
+                '    state.update(artifact_architecture="arm64", artifact_transferred_sha256=state["artifact_sha256"])\n'
                 f'state.update({run_fields or {}!r})\n'
                 '(run / "evidence").mkdir()\n'
                 f'recording = {recording!r}\n'
@@ -61,6 +64,8 @@ class LauncherTests(unittest.TestCase):
                 '    (run / ".video/discard").touch()\n'
                 '(run / "state.json").write_text(json.dumps(state))\n'
                 'verdict = dict(identity, status="PASS")\n'
+                'if launch["platform"] == "windows":\n'
+                '    verdict["artifact"] = dict(architecture="arm64", sha256=state["artifact_sha256"])\n'
                 f'verdict.update({result_fields or {}!r})\n'
                 'for name in ("report", "timeline"):\n'
                 '    doc = run / (name + ".md")\n'
@@ -516,6 +521,23 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(status['state'], 'executor_failed')
                 self.assertNotIn('result', status)
                 self.assertIn('Linux', status['process']['error'])
+
+    def test_windows_pass_matches_installed_and_reported_bytes_and_architecture(self):
+        wrong = '0' * 64
+        for key, changed, verdict in [
+                ('missing-proof', {'artifact_transferred_sha256': None}, {}),
+                ('wrong-transfer', {'artifact_transferred_sha256': wrong}, {}),
+                ('wrong-receipt', {'artifact_sha256': wrong}, {}),
+                ('wrong-verdict', {}, {'sha256': wrong}),
+                ('wrong-arch', {}, {'architecture': 'x64'})]:
+            with self.subTest(key=key):
+                self.output = self.root / key
+                artifact = {'architecture': 'arm64', 'sha256': FIXTURE_SHA256, **verdict}
+                self.fake(run_fields=changed, result_fields={'artifact': artifact})
+                self.assertEqual(self.launch('--foreground').returncode, 2)
+                state = self.status()
+                self.assertNotIn('result', state)
+                self.assertIn('Windows', state['process']['error'])
 
     def test_linux_x64_requires_guest_and_result_checksums_matching_input(self):
         wrong = '0' * 64
