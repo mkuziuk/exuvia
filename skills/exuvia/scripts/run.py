@@ -277,6 +277,12 @@ def main():
             'If translation is unavailable, report BLOCKED. '
             'Never switch modes.',
         ]
+    elif args.platform == 'macos':
+        target_checks.append(
+            'After start, inspect the saved desktop, consent and activation evidence before the first '
+            'app observation. A focused window can appear before its contents render. '
+            'Keep the first product capture and never retry a failed product assertion automatically.'
+        )
     if args.record_video:
         target += ' --record-video'
         target_checks.extend([
