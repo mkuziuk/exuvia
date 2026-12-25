@@ -5,13 +5,15 @@ mod artifact;
 mod checkpoint;
 mod macos;
 mod posix;
+mod staging;
 
 pub use artifact::Format;
 pub use checkpoint::{checkpoint_name, observe, pull_png};
+pub use staging::{InstallReceipt, StagedArtifact};
 
 use crate::{
-    Error, InstallReceipt, Outcome, Platform, Result, Run, StagedArtifact, Status, atomic_write,
-    check_interrupted, lifecycle, linux, now, safe_relative, state::RunState, transport, windows,
+    Error, Outcome, Platform, Result, Run, Status, atomic_write, check_interrupted, lifecycle,
+    linux, now, safe_relative, state::RunState, transport, windows,
 };
 use serde::{
     Deserialize,
@@ -21,13 +23,10 @@ use serde_json::Value;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-pub fn install(run: &Run, artifact: StagedArtifact) -> Result<InstallReceipt> {
-    run.check_guest(&run.state()?)?;
-    match artifact.format {
-        Format::Msi | Format::Exe => windows::install(run, artifact),
-        Format::Bundle | Format::Zip | Format::Dmg => posix::macos(run, artifact),
-        Format::Deb | Format::AppImage => posix::linux(run, artifact),
-    }
+pub fn install(run: &Run, path: &Path, app_name: &str) -> Result<String> {
+    Ok(StagedArtifact::new(run, path, app_name)?
+        .install(run)?
+        .output)
 }
 
 pub fn start(run: &Run, state: &RunState, artifact: &Path, app_name: &str) -> Result<()> {
@@ -72,7 +71,7 @@ fn install_and_launch(run: &Run, artifact: StagedArtifact) -> Result<String> {
     }
 
     check_interrupted()?;
-    let installed = install(run, artifact);
+    let installed = artifact.install(run);
     check_interrupted()?;
     let token = installed
         .map_err(|error| Error::blocked(format!("installation failed: {error}")))?

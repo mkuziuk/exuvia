@@ -36,7 +36,6 @@ use model::{Backend, Identity, Outcome, Platform, Status, Target, identity};
 use run::Run;
 use signals::check_interrupted;
 use support::*;
-use workflow::install;
 
 use std::{
     io::{self, Write},

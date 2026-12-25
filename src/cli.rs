@@ -11,8 +11,8 @@ use uuid::Uuid;
 
 use crate::{
     Backend, Config, Error, Outcome, Platform, Result, Run, Status, check_interrupted, collect,
-    config, create, install, lifecycle, lock, read_json, report, safe_name, secret, signals,
-    template, timeline, transport, workflow,
+    config, create, lifecycle, lock, read_json, report, safe_name, secret, signals, template,
+    timeline, transport, workflow,
 };
 
 #[derive(Parser)]
@@ -520,9 +520,8 @@ impl Command {
             }
             Self::Install(arg) => {
                 let run = guest(&arg.run_id)?;
-                let artifact = crate::StagedArtifact::new(&run, &arg.artifact, &arg.app_name)?;
-                let receipt = install(&run, artifact)?;
-                io::stdout().write_all(receipt.output.as_bytes())?;
+                let output = workflow::install(&run, &arg.artifact, &arg.app_name)?;
+                io::stdout().write_all(output.as_bytes())?;
             }
             Self::Exec { run_id, command } => {
                 let run = guest(&run_id)?;

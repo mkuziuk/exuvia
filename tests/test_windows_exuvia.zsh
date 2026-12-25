@@ -624,6 +624,25 @@ new_run_for windows windows-prepared-start >/dev/null
 MOCK_WINDOWS_FAIL_STAGING=1 exuvia start --run-id windows-prepared-start --artifact "$msi" >/dev/null
 exuvia install --run-id windows-prepared-start --artifact "$msi" >/dev/null
 (( $(sort -u "$mock_root/guest-artifact-uploads" | wc -l) == 2 ))
+# An MSI log pull runs after the installer has exited. It cannot authorize
+# publishing a receipt if the recorded installation has since changed.
+cat > "$temp/changed-install" <<'MOCK'
+#!/bin/zsh
+set -eu
+if [[ "${@[-2]}" == *'/install/msiexec.log' ]]; then
+  jq '.install_pending.started_at = "changed"' "$record" > "$record.tmp"
+  mv "$record.tmp" "$record"
+fi
+exec "$MACLAB_HOME/tests/mocks/scp-recording" "$@"
+MOCK
+chmod +x "$temp/changed-install"
+record=$(state_path windows-prepared-start)
+cp "$(result_for windows-prepared-start)/install/artifact.sha256" "$temp/first-receipt"
+print -r -- replacement > "$temp/replacement.msi"
+expect_exit 2 env MACLAB_SCP_BIN="$temp/changed-install" record="$record" \
+  "$MACLAB_HOME/bin/exuvia" install --run-id windows-prepared-start --artifact "$temp/replacement.msi"
+jq -e '.install_pending.started_at == "changed"' "$record" >/dev/null
+cmp "$temp/first-receipt" "$(result_for windows-prepared-start)/install/artifact.sha256"
 exuvia down --run-id windows-prepared-start >/dev/null
 
 install_id=windows-install

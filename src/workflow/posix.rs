@@ -1,11 +1,7 @@
 //! Host staging and evidence. Installation itself belongs to the guest helpers.
 
-use super::Format;
-
-use crate::{
-    Error, InstallReceipt, Result, Run, StagedArtifact, atomic_write, env_or, safe_name,
-    safe_relative, transport, workflow,
-};
+use super::{Format, InstallReceipt, StagedArtifact, installed_field};
+use crate::{Error, Result, Run, env_or, safe_name, transport};
 
 const STAGING: &str = "/tmp/maclab-artifacts";
 
@@ -20,27 +16,8 @@ fn destination(run: &Run, staged: &StagedArtifact) -> Result<(String, String)> {
     Ok((directory, remote))
 }
 
-fn execute(run: &Run, staged: &StagedArtifact, args: &[&str]) -> Result<String> {
-    let output = staged.invoke(run, || transport::output(run, args, None))?;
-    let log_file = safe_relative(run.results()?, "install/install.txt")?;
-    // Diagnostics are evidence, never a source of installation tokens.
-    let mut log = output.stdout;
-    let end = log.len();
-    log.extend(output.stderr);
-    atomic_write(&log_file, &log)?;
-    if !output.status.success() {
-        return Err(Error::new(
-            output.status.code().unwrap_or(1),
-            format!("guest installer failed; see {}", log_file.display()),
-        )
-        .with_stdout(log));
-    }
-    log.truncate(end);
-    String::from_utf8(log).map_err(|_| Error::blocked("installer returned invalid UTF-8"))
-}
-
-pub(super) fn macos(run: &Run, staged: StagedArtifact) -> Result<InstallReceipt> {
-    let (directory, remote) = destination(run, &staged)?;
+pub(super) fn macos(run: &Run, staged: &StagedArtifact) -> Result<InstallReceipt> {
+    let (directory, remote) = destination(run, staged)?;
     let app_name = staged.app_name.as_str();
     let guest_name = if app_name.is_empty() && staged.format == Format::Bundle {
         staged
@@ -54,8 +31,10 @@ pub(super) fn macos(run: &Run, staged: StagedArtifact) -> Result<InstallReceipt>
     let installer = run.config.home.join("libexec/install-artifact.zsh");
     transport::push_files(run, &[staged.payload.clone(), installer], &directory)?;
     let helper = format!("{directory}/install-artifact.zsh");
-    let output = execute(run, &staged, &["/bin/zsh", &helper, &remote, guest_name])?;
-    let token = workflow::installed_field(&output, "INSTALLED_APP=")?;
+    let output = staged.invoke(run, || {
+        transport::output(run, &["/bin/zsh", &helper, &remote, guest_name], None)
+    })?;
+    let token = installed_field(&output, "INSTALLED_APP=")?;
     if !token
         .strip_prefix("/Applications/")
         .and_then(|s| s.strip_suffix(".app"))
@@ -65,16 +44,13 @@ pub(super) fn macos(run: &Run, staged: StagedArtifact) -> Result<InstallReceipt>
             "macOS installer did not identify one installed application",
         ));
     }
-    staged.publish(
-        run,
-        InstallReceipt {
-            token: token.to_owned(),
-            architecture: mach_architecture(&output).to_owned(),
-            artifact_type: None,
-            x64_emulated: None,
-            output,
-        },
-    )
+    Ok(InstallReceipt {
+        token: token.to_owned(),
+        architecture: mach_architecture(&output).to_owned(),
+        artifact_type: None,
+        x64_emulated: None,
+        output,
+    })
 }
 
 fn mach_architecture(output: &str) -> &'static str {
@@ -113,12 +89,12 @@ impl Format {
     }
 }
 
-pub(super) fn linux(run: &Run, mut staged: StagedArtifact) -> Result<InstallReceipt> {
+pub(super) fn linux(run: &Run, staged: &mut StagedArtifact) -> Result<InstallReceipt> {
     let installer = env_or(
         "MACLAB_LINUX_INSTALLER",
         "/usr/local/libexec/maclab/install-artifact.sh",
     );
-    let (_, remote) = destination(run, &staged)?;
+    let (_, remote) = destination(run, staged)?;
     transport::push(run, &staged.payload, &remote)?;
     if run.requires_transfer_proof() {
         let readback = transport::remote(run, &["/usr/bin/sha256sum", &remote])
@@ -135,14 +111,14 @@ pub(super) fn linux(run: &Run, mut staged: StagedArtifact) -> Result<InstallRece
         args.push("--linux-x64");
     }
 
-    let output = execute(run, &staged, &args)?;
-    let token = workflow::installed_field(&output, "INSTALLED_APP=")?;
+    let output = staged.invoke(run, || transport::output(run, &args, None))?;
+    let token = installed_field(&output, "INSTALLED_APP=")?;
     if !staged.format.accepts_token(token) {
         return Err(Error::blocked(
             "Linux installer did not return a deterministic launch token",
         ));
     }
-    let architecture = workflow::installed_field(&output, "ARCHITECTURE=")?;
+    let architecture = installed_field(&output, "ARCHITECTURE=")?;
     if !staged
         .format
         .accepts_linux(run.backend, run.linux_x64, architecture)
@@ -151,16 +127,13 @@ pub(super) fn linux(run: &Run, mut staged: StagedArtifact) -> Result<InstallRece
             "Linux installer returned an incompatible artifact architecture",
         ));
     }
-    staged.publish(
-        run,
-        InstallReceipt {
-            token: token.to_owned(),
-            architecture: architecture.to_owned(),
-            artifact_type: None,
-            x64_emulated: run.linux_x64.then_some(true),
-            output,
-        },
-    )
+    Ok(InstallReceipt {
+        token: token.to_owned(),
+        architecture: architecture.to_owned(),
+        artifact_type: None,
+        x64_emulated: run.linux_x64.then_some(true),
+        output,
+    })
 }
 
 #[cfg(test)]

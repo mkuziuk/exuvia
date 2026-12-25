@@ -1,8 +1,7 @@
 use super::{GUEST_ROOT, INSTALLER, absolute_path, helper, helpers::powershell};
 use crate::{
-    Backend, Error, InstallReceipt, Result, Run, StagedArtifact, atomic_write, safe_name,
-    safe_relative, transport,
-    workflow::{Format, installed_field},
+    Backend, Error, Result, Run, safe_name, transport,
+    workflow::{Format, InstallReceipt, StagedArtifact, installed_field},
 };
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -181,7 +180,7 @@ pub fn inspect(
     }
 }
 
-pub fn install(run: &Run, mut staged: StagedArtifact) -> Result<InstallReceipt> {
+pub fn install(run: &Run, staged: &mut StagedArtifact) -> Result<InstallReceipt> {
     let extension = staged.format.extension();
     let sensitive = run.secret_bearing()?;
     let installer = helper(run, INSTALLER)?;
@@ -221,26 +220,13 @@ pub fn install(run: &Run, mut staged: StagedArtifact) -> Result<InstallReceipt> 
     if staged.format == Format::Msi && !sensitive {
         let _ = crate::collect::msi_log(run, &format!(r"{root}\install\msiexec.log"));
     }
-    let output = output?;
-    let transcript = safe_relative(run.results()?, "install/install.txt")?;
-    atomic_write(
-        &transcript,
-        &[output.stdout.as_slice(), output.stderr.as_slice()].concat(),
-    )?;
-    if !output.status.success() {
-        return Err(Error::new(
-            output.status.code().unwrap_or(2),
-            format!("Windows installer failed, see {}", transcript.display()),
-        ));
-    }
-    let text = std::str::from_utf8(&output.stdout)
-        .map_err(|_| Error::blocked("Windows installer output was not UTF-8"))?;
+    let text = output?;
     let Installed {
         path,
         kind,
         arch,
         emulated,
-    } = parse_install(text, staged.format, run.backend)?;
+    } = parse_install(&text, staged.format, run.backend)?;
     if staged.format == Format::Exe {
         // The helper strips one optional .exe suffix, then appends .exe
         // under this run's apps directory. No other path can be its output.
@@ -255,8 +241,8 @@ pub fn install(run: &Run, mut staged: StagedArtifact) -> Result<InstallReceipt> 
             ));
         }
     }
-    staged.verify(installed_field(text, "ARTIFACT_SHA256=")?, &remote)?;
-    staged.publish(run, InstallReceipt {
+    staged.verify(installed_field(&text, "ARTIFACT_SHA256=")?, &remote)?;
+    Ok(InstallReceipt {
         token: path.to_owned(),
         architecture: arch.to_owned(),
         artifact_type: Some(kind.to_owned()),
