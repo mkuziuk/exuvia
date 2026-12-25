@@ -39,8 +39,7 @@ authorizes any action outside its own window.
 
 ## Steps
 
-Capture a screenshot and accessibility snapshot at each checkpoint, inspect the
-pulled PNG, and add a timeline entry for each. Use `observe --run-id <id> --name ready --window-title 'Exuvia Fixture'` and `timeline add --name ready`. Repeat with fresh names after input and after invoking the button. Use the exact HWND and positional WinApp arguments in `docs/runner.md`.
+Use `observe --run-id <id> --name ready --window-title 'Exuvia Fixture'` and `timeline add --name ready`. Repeat with fresh names after input and after invoking the button. At each checkpoint inspect both PNGs and the accessibility tree. Confirm that the fixture is visible on the guest desktop, including its status and the control being tested. A PowerShell console over the fixture blocks that check. Use the exact HWND and positional WinApp arguments in `docs/runner.md`.
 
 1. Create a local Windows run. Use `start` with `--app-name ExuviaFixture` to
    install and launch. Verify `local`, `fusion`, guest and artifact architecture

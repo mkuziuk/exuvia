@@ -52,6 +52,9 @@ public static class ExuviaInteractiveNative {
     [DllImport("kernel32.dll")]
     public static extern uint WTSGetActiveConsoleSessionId();
 
+    [DllImport("kernel32.dll")]
+    public static extern bool FreeConsole();
+
     [DllImport("user32.dll")]
     public static extern bool SetProcessDPIAware();
 
@@ -543,6 +546,10 @@ if ($VideoPipeName -ne '') {
 $videoWorker = $VideoSessionId -ne 0
 if ($videoWorker -and ($sessionId -ne $VideoSessionId -or
     $PipeName -cnotmatch '^exuvia-video-[a-f0-9]{32}-worker\z')) { exit 70 }
+
+# Task Scheduler opens a PowerShell console over the test window. Detach
+# our own process before accepting work. Video workers already have none.
+if (-not $videoWorker -and -not [ExuviaInteractiveNative]::FreeConsole()) { exit 70 }
 
 $pipe = $null
 $requestBytes = $null

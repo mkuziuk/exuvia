@@ -15,7 +15,7 @@ The fixture uses no network, credentials or external services. Interact only wit
 3. From the fresh UI Automation tree, target `fixture-input` with `ui --run-id <id> -- set-value fixture-input accepted -w <hwnd> --json`. Observe again with the name `input` and verify the field reads exactly `accepted`.
 4. Target `fixture-change-state` using the fresh selector and the same HWND. Run `ui --run-id <id> -- invoke fixture-change-state -w <hwnd> --json`. Require a successful invocation. Observe with the name `changed` and verify `fixture-status` reads exactly `exuvia fixture changed: accepted`.
 
-For each observation, inspect the pulled PNG and accessibility JSON and record the result with `timeline add --name`. Record any evaluation watermark as a property of the guest.
+For each observation, inspect the desktop, app window and accessibility JSON and record the result with `timeline add --name`. Record any evaluation watermark as a property of the guest.
 
 ## Cleanup and fidelity
 
