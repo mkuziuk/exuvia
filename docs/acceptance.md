@@ -18,7 +18,9 @@ The [hosted checks](../CONTRIBUTING.md#check-a-change) report elapsed time and e
 
 ### Rust controller
 
-One Mac ran the five protocols on December 24–25, 2026. Each pair used the same artifact and guest template, with a fresh clone and a separate executor each time. The baseline was `7219900`. The table shows cumulative seconds at three milestones for the baseline and the indicated revision. The ten runs passed without retries, with recording disabled and no credentials. Each executor checked the screenshots and accessibility data, then confirmed deletion and release of the platform lock.
+On December 24–25, 2026, one Mac ran 24 fresh clones. **21 passed, two failed a visual assertion and one was blocked.** All 24 guests were deleted. A separate executor ran each case without recording or credentials.
+
+The first ten runs paired five protocols on the same artifacts and guest templates. They all passed without retries. The table shows cumulative seconds at three milestones for the first Rust version (`7219900`) and the indicated revision. Each executor checked the screenshots and accessibility data, then confirmed deletion and release of the platform lock.
 
 | Guest and application | Revision | Desktop ready | App launched | Guest deleted |
 | --- | --- | ---: | ---: | ---: |
@@ -30,7 +32,7 @@ One Mac ran the five protocols on December 24–25, 2026. Each pair used the sam
 
 These are single observations. Timing starts at run creation and includes guest boot, review of each checkpoint, diagnostics and teardown. Executor reasoning time and host activity vary. The four fixture protocols checked the initial status, typed `accepted` and verified the change after pressing the button. The translated Linux protocol installed the pinned package, verified its guest SHA-256, typed `exuvia x64 input` and cleared the document.
 
-Later runs on the same templates measured the Windows installer and evidence changes. Times are cumulative seconds from run creation. All six clones were deleted and their platform locks released.
+Follow-up runs exercised the installer, readiness and evidence changes. Times are cumulative seconds from run creation. Every run ended with confirmed deletion and release of its platform lock, including the failed assertion.
 
 | Guest and application | Revision | Desktop ready | App launched | Guest deleted | Result |
 | --- | --- | ---: | ---: | ---: | --- |
@@ -40,12 +42,18 @@ Later runs on the same templates measured the Windows installer and evidence cha
 | Windows 11, x64 EXE | `5dbcc9b` | 39 | 53 | 135 | PASS |
 | Ubuntu, amd64 L3afpad | `5dbcc9b` | 16 | 19 | 62 | PASS |
 | Ubuntu, architecture-independent DEB | `5dbcc9b` | 17 | 19 | 52 | FAIL |
+| Ubuntu, amd64 L3afpad | `1c72906` | 16 | 19 | 57 | PASS |
+| Windows 11, ARM64 EXE | `0c695e7` | 43 | 57 | 131 | PASS |
+| Windows 11, x64 EXE | `0c695e7` | 41 | 56 | 133 | PASS |
+| Windows 11, ARM64 EXE | `837730a` | 42 | 55 | 124 | PASS |
+| Windows 11, x64 EXE | `72592f0` | 41 | 55 | 132 | PASS |
+| Ubuntu, amd64 L3afpad | `9234e93` | 18 | 21 | 57 | PASS |
 
-Each Windows run verified the uploaded executable against its source SHA-256 inside the guest. The initial, typed and changed states shared one window handle. The latest native Windows run took 23% less time than the first Rust run. The latest x64 run took 27% less. No complete guest workflow demonstrated a twofold speedup.
+Each follow-up Windows run verified the uploaded executable against its source SHA-256 inside the guest. The initial, typed and changed states shared one window handle. The last native run took 44 seconds less than the first Rust run. The last emulated run saved 54 seconds. Both reached the application in 55 seconds. No complete guest workflow demonstrated a twofold speedup.
 
 On the last native Ubuntu run, click and type returned success but the field stayed empty. The two PNGs were byte-identical. GNOME logged desktop search activity during input. The executor stopped at that assertion without retrying. Later changes require keyboard focus on the exact X11 window and AT-SPI field. The independent template editor check exercises this path without repeating the failed product assertion.
 
-After installing the focus fixes on both Ubuntu profiles, the template checks opened GNOME Text Editor and L3afpad, selected the text field, entered a marker and verified the text and screenshot. On `1c72906`, a fresh translated clone then ran the L3afpad protocol in 57 seconds. The desktop was ready at 16 seconds and the editor launched at 19 seconds. All three screenshots showed the expected document state. Exuvia deleted the clone and released the reservation.
+After installing the focus fixes on both Ubuntu profiles, the template checks opened GNOME Text Editor and L3afpad, selected the text field, entered a marker and verified the text and screenshot. Two fresh translated clones then ran the L3afpad protocol on `1c72906` and `9234e93`. Both finished in 57 seconds. The screenshots showed the blank document, the expected text and the cleared document.
 
 The [Rillo 1.12.0 protocol](../tests/exuvia/rillo-macos.md) also exercised an ARM64 DMG on Tahoe 26.5. Both attempts installed and launched it. The baseline stopped at Settings when navigation could not be established. On `c96fa14`, the first library capture showed only an empty window, so the first visual assertion failed. The evidence cannot distinguish an early capture from an application fault. Both clones were deleted. No timing comparison uses those incomplete scenarios.
 
@@ -207,17 +215,17 @@ Use these measurements to compare controller overhead. They exclude real VM boot
 
 ### Repeat measurements against the first Rust version
 
-The same Apple M4 Max ran locked release builds of `7219900` and `1c72906` with the [paired driver](https://github.com/mkuziuk/exuvia/blob/e5fc715eab5428ba9b474efea8cab5e8f38c3ccc/tests/compare_workflows.py). Each cell gives the two medians in milliseconds and their ratio. The three scenarios use the same five simulated guest profiles. The revised controller finished first in all 185 [individual pairs](controller-repeat.csv).
+The same Apple M4 Max ran locked release builds of `7219900` and `9234e93` with the [paired driver](https://github.com/mkuziuk/exuvia/blob/9234e932b1704b88785576c85a455b32e9269969/tests/compare_workflows.py). Each cell gives two medians in milliseconds and their ratio. The three scenarios use the same five simulated guest profiles. The revised controller finished first in 185 of 185 [individual pairs](controller-repeat.csv). The [earlier measurements](https://github.com/mkuziuk/exuvia/blob/c19aead083b533052cd989607be92940916367e0/docs/acceptance.md#repeat-measurements-against-the-first-rust-version) used `1c72906` and the previous Windows transport fixture.
 
 | Profile | Small inputs, 20 pairs | First SSH probe fails, 5 pairs | Supplied files, 12 pairs |
 | --- | ---: | ---: | ---: |
-| macOS | 238.75 → 168.80 (1.41×) | 2304.90 → 508.00 (4.54×) | 549.00 → 242.40 (2.26×) |
-| Ubuntu | 234.20 → 159.90 (1.46×) | 2281.50 → 456.70 (5.00×) | 234.95 → 162.15 (1.45×) |
-| Windows | 617.65 → 463.00 (1.33×) | 2647.90 → 761.40 (3.48×) | 939.05 → 637.85 (1.47×) |
-| Ubuntu, amd64 app | 249.95 → 172.50 (1.45×) | 2300.80 → 469.60 (4.90×) | 257.35 → 174.65 (1.47×) |
-| Windows, x64 app | 617.90 → 463.00 (1.33×) | 2701.00 → 754.30 (3.58×) | 920.00 → 625.75 (1.47×) |
+| macOS | 237.35 → 166.95 (1.42×) | 2269.80 → 454.80 (4.99×) | 545.55 → 239.55 (2.28×) |
+| Ubuntu | 233.00 → 160.65 (1.45×) | 2268.80 → 442.80 (5.12×) | 234.40 → 161.05 (1.46×) |
+| Windows | 509.75 → 385.45 (1.32×) | 2536.00 → 665.60 (3.81×) | 825.75 → 559.40 (1.48×) |
+| Ubuntu, amd64 app | 249.05 → 172.00 (1.45×) | 2281.60 → 455.30 (5.01×) | 253.50 → 174.85 (1.45×) |
+| Windows, x64 app | 507.80 → 384.20 (1.32×) | 2545.40 → 669.80 (3.80×) | 805.40 → 548.10 (1.47×) |
 
-With small inputs, `new-run` alone improved by 2.73–2.83×. Ubuntu and Windows each used two fewer SSH calls. Windows also saved two SCP transfers and macOS saved one. A missed probe benefits from the shorter initial retry delay. A guest that still needs to boot may miss several probes.
+With small inputs, `new-run` alone improved by 2.74–2.81×. macOS used one fewer SSH call. Ubuntu and Windows each used two fewer SSH calls. Windows also saved two SCP transfers and macOS saved one. A missed probe benefits from the shorter initial retry delay. A guest that still needs to boot may miss several probes.
 
 To measure the cost of processing actual artifacts, supply a directory of trusted regular files. Run the following inside the comparison subshell after building both versions.
 
@@ -233,12 +241,12 @@ The [Windows observation benchmark](../tests/compare_windows_ui.py) times `obser
 
 On the same Apple M4 Max, the medians below exclude one warm-up per controller and use 12 alternating pairs. Times include launching the CLI and the mock transport. The last two columns measure the saved accessibility JSON.
 
-| Nested panels | Buttons | `7219900` | `5dbcc9b` | Speedup | Earlier bytes | Revised bytes |
+| Nested panels | Buttons | `7219900` | `9234e93` | Speedup | Earlier bytes | Revised bytes |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 1 | 37.3 ms | 34.3 ms | 1.09× | 1,532 | 1,332 |
-| 20 | 550 | 69.4 ms | 37.1 ms | 1.87× | 2,484,961 | 348,806 |
-| 12 | 1,600 | 97.9 ms | 40.8 ms | 2.40× | 4,764,828 | 1,009,841 |
-| 40 | 1,200 | 166.2 ms | 40.2 ms | 4.13× | 10,147,202 | 764,547 |
+| 1 | 1 | 35.8 ms | 34.1 ms | 1.05× | 1,532 | 1,332 |
+| 20 | 550 | 69.5 ms | 36.9 ms | 1.88× | 2,484,961 | 348,806 |
+| 12 | 1,600 | 97.3 ms | 40.5 ms | 2.40× | 4,764,828 | 1,009,841 |
+| 40 | 1,200 | 164.1 ms | 39.5 ms | 4.15× | 10,147,202 | 764,547 |
 
 ### Earlier shell-to-Rust measurements
 
