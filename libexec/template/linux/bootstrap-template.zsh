@@ -8,6 +8,8 @@ if [[ $ZSH_EVAL_CONTEXT == toplevel ]]; then
   : ${MACLAB_JQ_BIN:=/usr/bin/jq}
 fi
 
+source "$MACLAB_HOME/libexec/template/tart.zsh"
+
 fail() {
   print -u2 -r -- "$1"
   exit ${2:-1}
@@ -53,32 +55,11 @@ linux_env_prefix() {
     DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
 }
 
-linux_tart_inventory() {
-  local binary=$1 output
-  output=$("$binary" list --source local --quiet 2>/dev/null) || return 2
-  print -r -- "$output"
-}
-
 platform_has_vm() {
-  local name=$1 binary inventory candidate
+  local binary power
   binary=$(tart_bin) || return 2
-  inventory=$(linux_tart_inventory "$binary") || return 2
-  while IFS= read -r candidate; do
-    [[ "$candidate" == "$name" ]] && return 0
-  done <<< "$inventory"
-  return 1
-}
-
-linux_vm_is_running() {
-  local name=$1 binary inventory
-  binary=$(tart_bin) || return 2
-  inventory=$("$binary" list --source local --format json 2>/dev/null) || return 2
-  print -r -- "$inventory" | "$MACLAB_JQ_BIN" -e 'type == "array"' >/dev/null 2>&1 || return 2
-  if print -r -- "$inventory" | "$MACLAB_JQ_BIN" -e --arg name "$name" \
-    'any(.[]; .Name == $name and .Running == true)' >/dev/null 2>&1; then
-    return 0
-  fi
-  return 1
+  power=$(tart_template_power "$binary" "$1") || return 2
+  [[ "$power" != absent ]]
 }
 
 linux_verified_manifest() {
@@ -145,7 +126,7 @@ linux_template_command_cleanup() {
   binary=$(tart_bin 2>/dev/null || true)
   if [[ -n "$binary" ]]; then
     # Isolate return/break from the EXIT trap so it always releases the lock.
-    (linux_template_stop "$binary") \
+    (linux_template_stop "$binary" allow-absent) \
       || print -u2 -r -- "WARNING: Linux staging VM cleanup could not prove the guest stopped"
   fi
   linux_template_release_command
@@ -227,13 +208,7 @@ linux_template_stop() {
   # Let Ubuntu flush pending writes before unloading the process running Tart.
   "$binary" stop "$LINUX_TEMPLATE_STAGING_NAME" --timeout 120 >/dev/null 2>&1 || true
   "$MACLAB_LAUNCHCTL_BIN" remove "$LINUX_TEMPLATE_LABEL" >/dev/null 2>&1 || true
-  local running_state deadline=$(( SECONDS + 5 ))
-  while true; do
-    running_state=$(set +e; linux_vm_is_running "$LINUX_TEMPLATE_STAGING_NAME"; print -r -- $?)
-    (( running_state == 1 )) && break
-    (( running_state == 0 && SECONDS < deadline )) || return 1
-    /bin/sleep 0.25
-  done
+  tart_template_wait_stopped "$binary" "$LINUX_TEMPLATE_STAGING_NAME" "${2:-}" || return 1
   typeset -g LINUX_TEMPLATE_VM_STARTED=false
   return 0
 }

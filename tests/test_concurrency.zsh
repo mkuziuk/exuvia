@@ -8,6 +8,24 @@ trap '/bin/rm -rf "$temp"' EXIT INT TERM
 source "$MACLAB_HOME/tests/platform_test_helpers.zsh"
 platform_test_setup
 
+# Read the whole inventory, even when the first row is a match. A failed
+# producer, duplicate names or an ambiguous power state cannot prove absence.
+(
+  source "$MACLAB_HOME/libexec/template/tart.zsh"
+  vm="$MACLAB_TEMPLATE_NAME"
+  [[ $(tart_template_power "$MACLAB_TART_BIN" "$vm") == stopped ]]
+  [[ $(MOCK_TART_RUNNING_VM="$vm" tart_template_power "$MACLAB_TART_BIN" "$vm") == running ]]
+  [[ $(tart_template_power "$MACLAB_TART_BIN" "$vm-other") == absent ]]
+  expect_exit 1 tart_template_wait_stopped "$MACLAB_TART_BIN" "$vm-other"
+  tart_template_wait_stopped "$MACLAB_TART_BIN" "$vm-other" allow-absent
+  mock_inventory() { print -r -- "$inventory_fixture"; return ${inventory_code:-0}; }
+  for inventory_fixture in '' '[] []' '[{}]' '[{"Name":"x","Running":1}]' \
+      '[{"Name":"x","Running":false},{"Name":"x","Running":true}]'; do
+    expect_exit 2 tart_template_power mock_inventory "$vm"
+  done
+  inventory_fixture='[]' inventory_code=1 expect_exit 2 tart_template_power mock_inventory "$vm"
+)
+
 # Host bootstrap is the one globally serialized maintenance mutation.
 mkdir -p "$state/setup"
 print -r -- bootstrap-host:other > "$state/setup/owner"
@@ -155,6 +173,11 @@ expect_exit 2 "$MACLAB_HOME/libexec/template/windows/bootstrap-template.zsh" ver
 
 # Harmless verification preflight failures release a newly claimed platform
 # reservation instead of blocking that platform forever.
+for fault in MOCK_TART_FAIL_LIST MOCK_TART_INVALID_JSON; do
+  expect_exit 2 env "$fault=1" MOCK_MACLAB_ROOT="$mock_root" MACLAB_STATE_DIR="$state" \
+    MACLAB_TART_BIN="$MACLAB_TART_BIN" "$MACLAB_HOME/bin/bootstrap-template" verify --platform macos
+  [[ ! -e "$state/active/macos" ]]
+done
 expect_exit 2 env MOCK_MACLAB_ROOT="$mock_root" MACLAB_STATE_DIR="$state" \
   MACLAB_TART_BIN="$MACLAB_TART_BIN" "$MACLAB_HOME/bin/bootstrap-template" verify --platform macos
 [[ ! -e "$state/active/macos" ]]

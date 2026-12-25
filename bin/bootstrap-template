@@ -3,6 +3,7 @@ set -euo pipefail
 
 typeset -gr MACLAB_HOME=${MACLAB_HOME:-${0:A:h:h}}
 source "$MACLAB_HOME/config/pins.zsh"
+source "$MACLAB_HOME/libexec/template/tart.zsh"
 
 action=${1:-}
 shift $(( $# > 0 ? 1 : 0 ))
@@ -50,6 +51,7 @@ active_dir="$state_dir/active/$platform"
 template_command_dir="$template_state_dir/command-lock"
 template_command_owner="$action:$$"
 template_command_claimed=false
+new_reservation=false
 template_lock_owner="template:macos"
 label=com.maclab.template.macos.staging
 bridge="/Users/admin/Library/Application Support/Peekaboo/bridge.sock"
@@ -90,6 +92,7 @@ claim_template_lock() {
     exit 2
   fi
   if /bin/mkdir "$active_dir" 2>/dev/null; then
+    new_reservation=true
     print -r -- "$template_lock_owner" > "$active_dir/owner"
     owner=$template_lock_owner
   else
@@ -109,17 +112,20 @@ release_template_lock() {
 }
 
 has_vm() {
-  "$tart" list --source local --quiet 2>/dev/null | /usr/bin/grep -Fxq "$1"
-}
-
-is_vm_running() {
-  "$tart" list --source local --format json 2>/dev/null | \
-    /usr/bin/jq -e --arg name "$1" 'any(.[]; .Name == $name and .Running == true)' >/dev/null
+  local power
+  power=$(tart_template_power "$tart" "$1") || {
+    print -u2 "BLOCKED: cannot verify local Tart inventory"
+    if [[ "$new_reservation" == true && ! -e "$stage_source" ]]; then
+      release_template_lock
+    fi
+    exit 2
+  }
+  [[ "$power" != absent && "$power" == "${2:-$power}" ]]
 }
 
 start_staging() {
   local graphics=$1
-  if is_vm_running "$MACLAB_TEMPLATE_STAGING_NAME"; then
+  if has_vm "$MACLAB_TEMPLATE_STAGING_NAME" running; then
     return
   fi
   /bin/launchctl remove "$label" >/dev/null 2>&1 || true
@@ -136,6 +142,10 @@ stop_staging() {
   /bin/launchctl disable "gui/$(id -u)/$label" >/dev/null 2>&1 || true
   "$tart" stop "$MACLAB_TEMPLATE_STAGING_NAME" --timeout 240 >/dev/null 2>&1 || true
   /bin/launchctl remove "$label" >/dev/null 2>&1 || true
+  tart_template_wait_stopped "$tart" "$MACLAB_TEMPLATE_STAGING_NAME" || {
+    print -u2 "BLOCKED: could not prove the macOS staging VM stopped"
+    exit 2
+  }
 }
 
 wait_ip() {
@@ -376,6 +386,7 @@ verify() {
   backup_manifest=""
   if has_vm "$MACLAB_TEMPLATE_NAME"; then
     [[ "$replace" == true ]] || { print -u2 "BLOCKED: final template already exists"; release_template_lock; exit 2; }
+    has_vm "$MACLAB_TEMPLATE_NAME" stopped || { print -u2 "BLOCKED: macOS template is not stopped"; exit 2; }
     backup_stamp=$(date -u +%Y%m%dT%H%M%SZ)
     backup_name="$MACLAB_TEMPLATE_NAME-backup-$backup_stamp"
     backup_dir="$state_dir/template-backups/macos/$backup_stamp"
