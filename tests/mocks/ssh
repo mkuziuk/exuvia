@@ -33,7 +33,13 @@ elif [[ "$joined" == *'permissions status --json'* && "$joined" != *'--all-sourc
   fi
   print -r -- '{"success":true,"data":{"permissions":[{"name":"Screen Recording","isGranted":true},{"name":"Accessibility","isGranted":true},{"name":"Event Synthesizing","isGranted":true}]}}'
 elif [[ "$joined" == *'peekaboo list apps --json'* ]]; then
-  if [[ -z ${MOCK_MAC_LOGIN:-} ]]; then
+  if [[ ${MOCK_MAC_BANNERS:-0} == 1 ]]; then
+    print -r -- '{"success":true,"data":{"applications":[
+      {"bundleIdentifier":"com.apple.finder","isActive":true},
+      {"bundleIdentifier":"com.apple.notificationcenterui","bundlePath":"/System/Library/CoreServices/NotificationCenter.app",
+       "isActive":false,"activationPolicy":"accessory","windowCount":4,"processIdentifier":445}
+    ]}}'
+  elif [[ -z ${MOCK_MAC_LOGIN:-} ]]; then
     print -r -- '{"success":true,"data":{"applications":[{"bundleIdentifier":"com.apple.finder","isActive":true}]}}'
   else
     print -r -- '{"success":true,"data":{"applications":[
@@ -41,6 +47,31 @@ elif [[ "$joined" == *'peekaboo list apps --json'* ]]; then
       {"isActive":false,"bundleIdentifier":"com.apple.finder","bundlePath":"/System/Library/CoreServices/Finder.app","activationPolicy":"regular","processIdentifier":396}
     ]}}'
   fi
+elif [[ "$joined" == *'peekaboo list windows --pid 445 --json'* ]]; then
+  if [[ -s "$MOCK_EXUVIA_ROOT/closed-banners" && $(<"$MOCK_EXUVIA_ROOT/closed-banners") == $'tips\nlogin' ]]; then
+    if [[ -e "$MOCK_EXUVIA_ROOT/banner-fading" ]]; then
+      touch "$MOCK_EXUVIA_ROOT/banners-gone"
+      print -r -- '{"success":true,"data":{"windows":[{"window_id":12,"title":"Notification Center","isOnScreen":true,"layer":21}]}}'
+      exit 0
+    fi
+    touch "$MOCK_EXUVIA_ROOT/banner-fading"
+  fi
+  print -r -- '{"success":true,"data":{"windows":[
+    {"window_id":16,"title":"Month","subrole":"AXUnknown","isOnScreen":true},
+    {"window_id":12,"title":"Notification Center","subrole":"AXSystemDialog","isOnScreen":true,"layer":21}
+  ]}}'
+elif [[ "$joined" == *'peekaboo move --on elem_5 --snapshot 1234-1 --json'* ]]; then
+  touch "$MOCK_EXUVIA_ROOT/hover-tips"
+  print -r -- '{"success":true}'
+elif [[ "$joined" == *'peekaboo click --on '* && ${MOCK_MAC_BANNERS:-0} == 1 ]]; then
+  case "$joined" in
+    *'click --on elem_8 --snapshot 1234-2 --json'*) name=tips; id=elem_8; snapshot=1234-2 ;;
+    *'click --on elem_7 --snapshot 1234-3 --json'*) name=login; id=elem_7; snapshot=1234-3 ;;
+    *) exit 1 ;;
+  esac
+  print -r -- "$name" >> "$MOCK_EXUVIA_ROOT/closed-banners"
+  jq -cn --arg id "$id" --arg snapshot "$snapshot" \
+    '{success:true,data:{targetApp:"Notification Center",targetPoint:{elementId:$id,snapshotId:$snapshot}}}'
 elif [[ "$joined" == *'peekaboo app launch com.apple.finder --wait-until-ready --json'* ]]; then
   [[ -n ${MOCK_MAC_LOGIN:-} && ! -e "$MOCK_EXUVIA_ROOT/finder-open" ]] || exit 1
   touch "$MOCK_EXUVIA_ROOT/finder-open"
@@ -52,7 +83,32 @@ elif [[ "$joined" == *'peekaboo image --mode screen --screen-index 0 --format pn
 elif [[ "$joined" == *'peekaboo see '* ]]; then
   image=${joined##*--path }
   image=${image%% *}
-  if [[ "$image" == /tmp/login-form.png ]]; then
+  if [[ "$joined" == *'peekaboo see --pid 445 --window-id 12 --json'* ]]; then
+    # Hover renumbers the groups. After the first click the next banner
+    # moves under the pointer and already exposes its own Close button.
+    phase=1
+    # Tahoe can return the previous accessibility tree after either action.
+    if [[ -e "$MOCK_EXUVIA_ROOT/hover-tips" ]]; then
+      [[ ! -e "$MOCK_EXUVIA_ROOT/stale-hover" ]] || phase=2
+      touch "$MOCK_EXUVIA_ROOT/stale-hover"
+    fi
+    if [[ -e "$MOCK_EXUVIA_ROOT/closed-banners" ]]; then
+      [[ ! -e "$MOCK_EXUVIA_ROOT/stale-banner" ]] || phase=3
+      touch "$MOCK_EXUVIA_ROOT/stale-banner"
+    fi
+    jq -cn --arg image "$image" --argjson phase "$phase" '{
+      success:true,data:{screenshot_raw:$image,snapshot_id:("1234-"+($phase|tostring)),
+      application_name:"Notification Center",window_title:"Notification Center",is_dialog:true,
+      observation:{target:{window_id:12}},ui_elements:[
+        {id:"elem_2",role:"group",is_actionable:true,description:"Another application"},
+        (if $phase < 3 then {id:"elem_5",role:"group",is_actionable:true,bounds:{x:50,y:42},
+          description:"Tips, See what’s new in macOS Tahoe, Discover more ways to personalize with the new design, work across devices, and boost productivity on Mac."} else empty end),
+        {id:"elem_4",role:"group",is_actionable:true,bounds:{x:50,y:(if $phase == 3 then 42 else 141 end)},
+          description:"Login Items, App Background Activity, “open” can run in the background. You can manage background activity in Login Items & Extensions."},
+        (if $phase > 1 then {id:(if $phase == 2 then "elem_8" else "elem_7" end),role:"button",label:"Close",
+          identifier:"xmark",is_actionable:true,bounds:{x:50,y:42}} else empty end)
+      ]}}'
+  elif [[ "$image" == /tmp/login-form.png ]]; then
     /usr/bin/jq -n --arg image "$image" '{
       success:true,
       data:{
@@ -67,6 +123,7 @@ elif [[ "$joined" == *'peekaboo see '* ]]; then
       }
     }'
   elif [[ "$joined" == *'--mode screen'* ]]; then
+    [[ ${MOCK_MAC_BANNERS:-0} != 1 || -e "$MOCK_EXUVIA_ROOT/banners-gone" ]] || exit 1
     if [[ -n ${MOCK_MAC_LOGIN:-} && ! -e "$MOCK_EXUVIA_ROOT/finder-open" ]]; then
       print -r -- '{"success":false,"error":{"code":"WINDOW_NOT_FOUND","message":"Accessibility has no windows or dialogs"}}'
       exit 1

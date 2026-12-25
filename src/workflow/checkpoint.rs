@@ -122,7 +122,7 @@ pub(super) struct Snapshot {
     pub application_name: Option<String>,
     pub is_dialog: Option<bool>,
     app: Option<String>,
-    window_title: Option<String>,
+    pub(super) window_title: Option<String>,
     image_path: Option<String>,
     screenshot_raw: Option<String>,
     #[serde(default)]
@@ -152,7 +152,7 @@ impl Snapshot {
         Some(snapshot)
     }
 
-    fn id(&self) -> &Value {
+    pub(super) fn id(&self) -> &Value {
         first([
             &self.window_id,
             &self.observation["target"]["window_id"],

@@ -1,4 +1,6 @@
-//! Peekaboo's guest-only consent renewal and exact-window focus checks.
+//! Peekaboo's guest desktop setup, consent renewal and exact-window focus checks.
+
+mod notifications;
 
 use super::{
     checkpoint::{Checkpoint, Snapshot, same_id},
@@ -15,6 +17,8 @@ const RENEWAL: &str = "“Peekaboo” is requesting to bypass the system private
 #[derive(Deserialize)]
 struct Reply {
     success: bool,
+    #[serde(default)]
+    data: Value,
     #[serde(default)]
     error: Value,
 }
@@ -143,6 +147,18 @@ fn desktop_clear(data: &Snapshot) -> bool {
             .is_some_and(|app| !app.is_empty() && app != CENTER)
 }
 
+fn unique<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {
+    let item = matches.next()?;
+    matches.next().is_none().then_some(item)
+}
+
+fn system_app<'a>(apps: &'a Value, bundle: &str, path: &str, policy: &str) -> Option<&'a Value> {
+    let list = apps["data"]["applications"].as_array()?;
+    let app = unique(list.iter().filter(|app| app["bundleIdentifier"] == bundle))?;
+    (apps["success"] == true && app["bundlePath"] == path && app["activationPolicy"] == policy)
+        .then_some(app)
+}
+
 // On Tahoe, AccessibilityUIServer can own focus indefinitely after login.
 // Only the windowless system accessory merits a Finder window. Never change
 // focus on the strength of a display name or an ambiguous inventory.
@@ -157,26 +173,21 @@ fn login_finder_pid(reply: &Value) -> Option<u64> {
     {
         return None;
     }
-    let mut active = apps.iter().filter(|app| app["isActive"] == true);
-    let owner = active.next()?;
-    if active.next().is_some()
-        || owner["bundleIdentifier"] != "com.apple.AccessibilityUIServer"
+    let owner = unique(apps.iter().filter(|app| app["isActive"] == true))?;
+    if owner["bundleIdentifier"] != "com.apple.AccessibilityUIServer"
         || owner["bundlePath"] != "/System/Library/CoreServices/AccessibilityUIServer.app"
         || owner["activationPolicy"] != "accessory"
         || owner["windowCount"] != 0
     {
         return None;
     }
-    let mut finders = apps
-        .iter()
-        .filter(|app| app["bundleIdentifier"] == "com.apple.finder");
-    let finder = finders.next()?;
-    let pid = finder["processIdentifier"].as_u64()?;
-    (finders.next().is_none()
-        && finder["bundlePath"] == "/System/Library/CoreServices/Finder.app"
-        && finder["activationPolicy"] == "regular"
-        && pid > 0)
-        .then_some(pid)
+    let finder = system_app(
+        reply,
+        "com.apple.finder",
+        "/System/Library/CoreServices/Finder.app",
+        "regular",
+    )?;
+    finder["processIdentifier"].as_u64().filter(|&pid| pid > 0)
 }
 
 fn prepare_desktop(run: &Run) -> Result<bool> {
@@ -187,19 +198,20 @@ fn prepare_desktop(run: &Run) -> Result<bool> {
         &["list", "apps", "--json"],
         Some("setup-apps.json"),
     )?;
-    let Some(pid) = login_finder_pid(&crate::json::parse_ui(&apps.bytes)?) else {
-        return Ok(false);
-    };
-
-    // This is guest setup. Dispatch directly to Peekaboo so Finder can never
-    // issue a product launch receipt or change the recorded installer token.
+    let apps = crate::json::parse_ui(&apps.bytes)?;
     let state = run.state()?;
     run.check_guest(&state)?;
     if !state.confirmed_nonsecret() || state.launch().is_some() {
         return Err(Error::blocked(
-            "expected a fresh desktop before opening Finder",
+            "expected a fresh guest desktop before application setup",
         ));
     }
+    notifications::dismiss(run, &apps, timeout)?;
+    let Some(pid) = login_finder_pid(&apps) else {
+        return Ok(false);
+    };
+    // This is guest setup. Dispatch directly to Peekaboo so Finder can never
+    // issue a product launch receipt or change the recorded installer token.
     let dir = crate::evidence::Directory::pin(run, "evidence")?;
     let file = "setup-finder.json";
     let mut receipt = dir.reserve(file)?;
@@ -328,35 +340,41 @@ fn attach(run: &Run, title: &str, description: &str, status: Outcome, name: &str
     )
 }
 
-fn renewal_target(data: &Snapshot) -> Option<(&str, &str)> {
+fn dialog_target<'a>(
+    data: &'a Snapshot,
+    app: &str,
+    element: &'a Value,
+) -> Option<(&'a str, &'a str)> {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|n| n.is_ascii_digit());
     let snapshot = data.snapshot_id.as_str();
     let (a, b) = snapshot.split_once('-')?;
-    if data.application_name.as_deref() != Some(CENTER)
+    let id = element["id"].as_str()?;
+    if data.application_name.as_deref() != Some(app)
         || data.is_dialog != Some(true)
         || !digits(a)
         || !digits(b)
-    {
-        return None;
-    }
-    let elements = &data.ui_elements;
-    let messages = elements
-        .iter()
-        .filter(|e| e["role"] == "other" && e["label"] == RENEWAL);
-    let mut buttons = elements
-        .iter()
-        .filter(|e| e["role"] == "button" && e["label"] == "Allow");
-    let button = buttons.next()?;
-    let id = button["id"].as_str()?;
-    if messages.count() != 1
-        || buttons.next().is_some()
-        || button["is_actionable"] != true
+        || element["is_actionable"] != true
         || !digits(id.strip_prefix("elem_")?)
-        || elements.iter().filter(|e| e["id"] == id).count() != 1
+        || data.ui_elements.iter().filter(|e| e["id"] == id).count() != 1
     {
         return None;
     }
     Some((snapshot, id))
+}
+
+fn renewal_target(data: &Snapshot) -> Option<(&str, &str)> {
+    let elements = &data.ui_elements;
+    unique(
+        elements
+            .iter()
+            .filter(|e| e["role"] == "other" && e["label"] == RENEWAL),
+    )?;
+    let button = unique(
+        elements
+            .iter()
+            .filter(|e| e["role"] == "button" && e["label"] == "Allow"),
+    )?;
+    dialog_target(data, CENTER, button)
 }
 
 #[derive(Serialize)]
@@ -369,7 +387,7 @@ fn select_window(list: &Value, title: &str, id: &str) -> Option<Window> {
     if list["success"] != true {
         return None;
     }
-    let mut visible = list["data"]["windows"].as_array()?.iter().filter(|w| {
+    let visible = list["data"]["windows"].as_array()?.iter().filter(|w| {
         let name = first([&w["title"], &w["window_title"]])
             .as_str()
             .unwrap_or_default();
@@ -385,11 +403,8 @@ fn select_window(list: &Value, title: &str, id: &str) -> Option<Window> {
             && w["layer"] == 0
             && (id.is_empty() || same_id(&w["window_id"], id))
     });
-    let selected = visible.next()?;
-    let id = selected["window_id"].as_u64()?;
-    if id == 0 || visible.next().is_some() {
-        return None;
-    }
+    let selected = unique(visible)?;
+    let id = selected["window_id"].as_u64().filter(|&id| id > 0)?;
     let front = first([&selected["isFrontmost"], &selected["is_frontmost"]]) == true
         && first([&selected["isKeyWindow"], &selected["is_key"]]) == true;
     Some(Window { id, front })

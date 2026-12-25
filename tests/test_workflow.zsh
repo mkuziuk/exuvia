@@ -540,6 +540,14 @@ for fault in wrong-pid lost-focus other-dialog; do
 done
 /bin/rm "$mock_root/finder-open"
 
+# Clearing the two stock macOS notices must not click an unrelated banner,
+# turn a setup action into an app launch, or act again at prelaunch.
+id=$(new_run_for macos desktop-banners)
+MOCK_MAC_BANNERS=1 exuvia start --run-id "$id" --artifact "$temp/fixture.zip" >/dev/null
+[[ -s "$mock_root/closed-banners" && $(<"$mock_root/closed-banners") == $'tips\nlogin' ]]
+jq -e '.application.launch.app == "Exuvia Fixture"' "$(state_path "$id")" >/dev/null
+exuvia finish --run-id "$id" --status PASS --summary "Desktop ready" >/dev/null
+
 for consent in other duplicate known; do
   export MOCK_CONSENT=$consent
   id=$(new_run_for macos "consent-$consent")
