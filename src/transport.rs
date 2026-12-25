@@ -430,23 +430,28 @@ pub(crate) fn push_files(run: &Run, files: &[PathBuf], directory: &str) -> Resul
     transfer(run, directory, Transfer::Push(files))
 }
 
-fn pull_destination(run: &Run, relative: &Path) -> Result<PathBuf> {
-    let destination = safe_relative(run.results()?, checked_path(relative)?)?;
-    // Compare inodes so a different spelling on case-insensitive volumes
-    // cannot turn the next SSH trust decision into guest-controlled input.
-    match destination.symlink_metadata() {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-        Err(e) => return Err(e.into()),
-        Ok(meta) if meta.is_dir() => (),
-        Ok(meta) if meta.is_file() && meta.nlink() == 1 => {
-            let trust = run.results()?.join("known_hosts").symlink_metadata()?;
-            if (meta.dev(), meta.ino()) == (trust.dev(), trust.ino()) {
-                return Err(Error::blocked("cannot replace the run's SSH trust file"));
-            }
+fn file_id(meta: &fs::Metadata) -> (u64, u64) {
+    (meta.dev(), meta.ino())
+}
+
+// Use one observation for the trust-file guard, type and inode. A second
+// lookup could describe a different entry than the one we authorized.
+fn pull_destination(run: &Run, relative: &Path) -> Result<(PathBuf, Option<fs::Metadata>)> {
+    let path = safe_relative(run.results()?, checked_path(relative)?)?;
+    let meta = match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((path, None)),
+        result => result?,
+    };
+    if meta.is_file() && meta.nlink() == 1 {
+        // On case-insensitive volumes even a different name may be the trust file.
+        let trust = run.results()?.join("known_hosts").symlink_metadata()?;
+        if file_id(&meta) == file_id(&trust) {
+            return Err(Error::blocked("cannot replace the run's SSH trust file"));
         }
-        _ => return Err(Error::blocked("unsafe guest transfer destination")),
+    } else if !meta.is_dir() {
+        return Err(Error::blocked("unsafe guest transfer destination"));
     }
-    Ok(destination)
+    Ok((path, Some(meta)))
 }
 
 // Checkpoints and diagnostic archives already own private staging files.
@@ -454,8 +459,8 @@ pub fn pull(run: &Run, remote: &str, destination: &Path) -> Result<()> {
     let relative = destination
         .strip_prefix(run.results()?)
         .map_err(|_| Error::usage("result destination must stay inside the run directory"))?;
-    let destination = pull_destination(run, relative)?;
-    if !destination.is_file() {
+    let (destination, meta) = pull_destination(run, relative)?;
+    if !meta.is_some_and(|m| m.is_file()) {
         return Err(Error::blocked("expected a staging file for guest evidence"));
     }
     transfer(run, remote, Transfer::StagedFile(&destination))
@@ -464,46 +469,34 @@ pub fn pull(run: &Run, remote: &str, destination: &Path) -> Result<()> {
 // Keep each previous file in the staging tree until the complete merge
 // succeeds. Swapping it back restores the original inode, mode and contents.
 struct Incoming {
-    source: PathBuf,
     relative: PathBuf,
     previous: Option<(u64, u64)>,
     incoming: (u64, u64),
 }
 
-fn file_id(path: &Path) -> Result<Option<(u64, u64)>> {
-    match path.symlink_metadata() {
-        Ok(meta) => Ok(Some((meta.dev(), meta.ino()))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-    }
-}
-
 impl Incoming {
-    fn publish(&self, stage: &Directory<'_>, undo: bool) -> Result<()> {
+    fn publish(&self, stage: &Directory<'_>, parent: &Path, undo: bool) -> Result<()> {
         use rustix::fs::{AtFlags, RenameFlags, renameat_with, statat};
         let run = stage.run;
-        let destination = pull_destination(run, &self.relative)?;
-        let relative = self
-            .source
-            .strip_prefix(stage.path()?)
-            .map_err(|_| Error::blocked("unexpected guest staging path"))?;
-        let from = descend(&stage.fd, relative.parent().unwrap(), false)?;
-        let to = descend(run.results_fd()?, self.relative.parent().unwrap(), false)?;
-        let staged = (&from, relative.file_name().unwrap());
-        let public = (&to, destination.file_name().unwrap());
+        stage.path()?;
+        let destination = parent.join(&self.relative);
+        pull_destination(run, &destination)?;
+        let staged = descend(&stage.fd, self.relative.parent().unwrap(), false)?;
+        let public = descend(run.results_fd()?, destination.parent().unwrap(), false)?;
         let (source, target) = if undo {
             (public, staged)
         } else {
             (staged, public)
         };
-        let identity = |(dir, name): (&fs::File, &std::ffi::OsStr)| -> Result<_> {
+        let name = self.relative.file_name().unwrap();
+        let identity = |dir: &fs::File| -> Result<_> {
             match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(m) => Ok(Some((m.st_dev as u64, m.st_ino))),
                 Err(rustix::io::Errno::NOENT) => Ok(None),
                 Err(error) => Err(std::io::Error::from(error).into()),
             }
         };
-        if identity(source)? != Some(self.incoming) || identity(target)? != self.previous {
+        if identity(&source)? != Some(self.incoming) || identity(&target)? != self.previous {
             return Err(Error::blocked("guest transfer destination changed"));
         }
         let flags = if self.previous.is_some() {
@@ -511,8 +504,7 @@ impl Incoming {
         } else {
             RenameFlags::NOREPLACE
         };
-        renameat_with(source.0, source.1, target.0, target.1, flags)
-            .map_err(std::io::Error::from)?;
+        renameat_with(source, name, target, name, flags).map_err(std::io::Error::from)?;
         Ok(())
     }
 }
@@ -521,61 +513,60 @@ impl Incoming {
 /// received tree before touching any existing evidence. Move new subtrees
 /// as units and merge only directories already present on both sides.
 pub fn pull_evidence(run: &Run, remote: &str, relative: &str) -> Result<PathBuf> {
-    let destination = pull_destination(run, Path::new(relative))?;
+    let relative = Path::new(relative);
+    let (destination, existing) = pull_destination(run, relative)?;
+    let original = existing.as_ref().map(file_id);
     // Even when the requested leaf is new, do not adopt a replacement
     // evidence directory while waiting for SCP. The run pins its own root.
     let root = run.results()?;
-    let mut parent = destination.parent().unwrap();
-    while parent != root && !parent.try_exists()? {
-        parent = parent.parent().unwrap();
+    let mut ancestor = destination.parent().unwrap();
+    while ancestor != root && !ancestor.try_exists()? {
+        ancestor = ancestor.parent().unwrap();
     }
-    let anchor = (parent != root)
-        .then(|| Directory::pin(run, checked_path(parent.strip_prefix(root).unwrap())?))
+    let anchor = (ancestor != root)
+        .then(|| Directory::pin(run, checked_path(ancestor.strip_prefix(root).unwrap())?))
         .transpose()?;
-    let original = file_id(&destination)?;
+    // A staged entry and its final destination have the same path below
+    // their respective roots. Track it once, including for rollback.
+    let parent = relative.parent().unwrap();
+    let leaf = Path::new(destination.file_name().unwrap());
     let stage = Directory::temporary(run, "pull")?;
-    let source = stage.path()?.join(destination.file_name().unwrap());
-    if destination.is_dir() {
+    let source = stage.path()?.join(leaf);
+    if existing.is_some_and(|m| m.is_dir()) {
         fs::create_dir(&source)?;
     }
     transfer(run, remote, Transfer::Pull(&source))?;
     stage.path()?;
-    if let Some(parent) = &anchor {
-        parent.path()?;
-    }
-    if file_id(&destination)? != original {
-        return Err(Error::blocked("guest transfer destination changed"));
+    if let Some(dir) = &anchor {
+        dir.path()?;
     }
 
     let mut changes = Vec::new();
-    let mut pending = vec![(source, PathBuf::from(relative), false)];
-    while let Some((from, path, covered)) = pending.pop() {
+    let mut pending = vec![(leaf.to_owned(), false)];
+    while let Some((path, covered)) = pending.pop() {
         check_interrupted()?;
-        stage.path()?;
-        let to = pull_destination(run, &path)?;
+        let from = stage.path()?.join(&path);
+        let (_, existing) = pull_destination(run, &parent.join(&path))?;
+        let previous = existing.as_ref().map(file_id);
+        if path == leaf && previous != original {
+            return Err(Error::blocked("guest transfer destination changed"));
+        }
         let meta = from.symlink_metadata()?;
-        let previous = file_id(&to)?;
-        if previous.is_some() && meta.is_dir() != to.is_dir() {
+        if existing.is_some_and(|m| m.is_dir() != meta.is_dir()) {
             return Err(Error::blocked("guest transfer file type conflict"));
         }
         if meta.is_dir() {
             for entry in fs::read_dir(&from)? {
-                let entry = entry?;
-                pending.push((
-                    entry.path(),
-                    path.join(entry.file_name()),
-                    covered || previous.is_none(),
-                ));
+                pending.push((path.join(entry?.file_name()), covered || previous.is_none()));
             }
         } else if !meta.is_file() || meta.nlink() != 1 {
             return Err(Error::blocked("unexpected file type in guest transfer"));
         }
         if !covered && (!meta.is_dir() || previous.is_none()) {
             changes.push(Incoming {
-                source: from,
                 relative: path,
                 previous,
-                incoming: (meta.dev(), meta.ino()),
+                incoming: file_id(&meta),
             });
         }
     }
@@ -583,16 +574,13 @@ pub fn pull_evidence(run: &Run, remote: &str, relative: &str) -> Result<PathBuf>
     // Keep publication and rollback order independent of the filesystem's
     // directory iteration order.
     changes.sort_unstable_by(|a, b| a.relative.cmp(&b.relative));
-    descend(
-        run.results_fd()?,
-        Path::new(relative).parent().unwrap(),
-        true,
-    )?;
+    descend(run.results_fd()?, parent, true)?;
     for (i, change) in changes.iter().enumerate() {
-        if let Err(error) = check_interrupted().and_then(|_| change.publish(&stage, false)) {
+        if let Err(error) = check_interrupted().and_then(|_| change.publish(&stage, parent, false))
+        {
             let mut restored = true;
             for prior in changes[..i].iter().rev() {
-                restored &= prior.publish(&stage, true).is_ok();
+                restored &= prior.publish(&stage, parent, true).is_ok();
             }
             if !restored {
                 return Err(Error::blocked(format!(

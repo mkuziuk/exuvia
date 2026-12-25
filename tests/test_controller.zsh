@@ -134,6 +134,15 @@ print -r -- prior > "$group/later/last.txt"
 [[ $(<"$group/earlier.txt") == replacement ]]
 [[ $(<"$destination/evidence/group/guest.txt") == incoming ]]
 
+# The path chosen by SCP is relative to the requested parent, even when
+# that parent is more than one level below the run root.
+mkdir -p "$destination/logs/nested/evidence/group"
+print -r -- keep > "$group/earlier.txt"
+MOCK_RECEIVE_GROUP=1 "${receive[@]}" logs/nested/evidence >/dev/null
+[[ $(<"$destination/logs/nested/evidence/group/earlier.txt") == replacement ]]
+[[ $(<"$destination/logs/nested/evidence/group/later/last.txt") == replacement ]]
+[[ $(<"$group/earlier.txt") == keep ]]
+
 # A transfer can finish in its original directory after that directory
 # has moved. Neither publication nor cleanup may follow the old spelling.
 cat > "$temp/swap-stage" <<'MOCK'
