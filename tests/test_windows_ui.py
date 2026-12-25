@@ -775,10 +775,12 @@ foreach ($op in 0, 1, 255) {
             r"'exec'\s*\{[\s\S]*Resolve-AllowedExecutable[\s\S]*ExuviaInteractiveNative\]::Start",
         )
 
-    def test_interactive_task_releases_its_console_before_observation(self) -> None:
+    def test_interactive_task_checks_its_own_console_before_observation(self) -> None:
         runner = WINDOWS_INTERACTIVE_RUNNER.read_text(encoding="utf-8")
-        detach = runner.index("if (-not $videoWorker -and -not [ExuviaInteractiveNative]::FreeConsole())")
-        self.assertLess(detach, runner.index("$pipe = [ExuviaInteractiveNative]::CreateServer($PipeName,"))
+        clear = runner.index("if (-not $videoWorker -and -not [ExuviaInteractiveNative]::ClearTaskConsole())")
+        self.assertLess(clear, runner.index("$pipe = [ExuviaInteractiveNative]::CreateServer($PipeName,"))
+        self.assertIn("IntPtr window = GetConsoleWindow();", runner)
+        self.assertIn("return !IsWindowVisible(window);", runner)
         self.assertLess(runner.index("$capture = Invoke-ObservationStep @('screenshot'"),
                         runner.index("$output.desktop = Save-ObservationDesktop $imagePath"))
 

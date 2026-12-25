@@ -53,7 +53,21 @@ public static class ExuviaInteractiveNative {
     public static extern uint WTSGetActiveConsoleSessionId();
 
     [DllImport("kernel32.dll")]
-    public static extern bool FreeConsole();
+    private static extern IntPtr GetConsoleWindow();
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr window, int command);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr window);
+
+    public static bool ClearTaskConsole() {
+        IntPtr window = GetConsoleWindow();
+        if (window == IntPtr.Zero) return true;
+        const int SW_HIDE = 0;
+        ShowWindow(window, SW_HIDE);
+        return !IsWindowVisible(window);
+    }
 
     [DllImport("user32.dll")]
     public static extern bool SetProcessDPIAware();
@@ -547,9 +561,9 @@ $videoWorker = $VideoSessionId -ne 0
 if ($videoWorker -and ($sessionId -ne $VideoSessionId -or
     $PipeName -cnotmatch '^exuvia-video-[a-f0-9]{32}-worker\z')) { exit 70 }
 
-# Task Scheduler opens a PowerShell console over the test window. Detach
-# our own process before accepting work. Video workers already have none.
-if (-not $videoWorker -and -not [ExuviaInteractiveNative]::FreeConsole()) { exit 70 }
+# Task Scheduler opens a PowerShell console over the test window. Only
+# affect this task's own console. Video workers start without one.
+if (-not $videoWorker -and -not [ExuviaInteractiveNative]::ClearTaskConsole()) { exit 70 }
 
 $pipe = $null
 $requestBytes = $null

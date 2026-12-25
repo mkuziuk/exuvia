@@ -111,7 +111,7 @@ Before app installation, one interactive request launches the fixed Notepad fixt
 
 For the usual 60-second app launch, one new console task starts the installed executable once and queries its window by process ID. Only a read-only query can repeat. The bridge caps each request at 60 seconds, so longer explicit launch budgets use separate window queries after a single launch. Ambiguous results block selection.
 
-The scheduled task detaches from its own PowerShell console before accepting work so the console cannot obscure the app. A `see` request selects, inspects and captures the app window in one task. The title and handle must agree throughout. For a non-secret checkpoint, the same task also captures the full interactive desktop. It leaves other windows in place.
+The scheduled task hides its own PowerShell console and verifies that it is out of view before accepting work. A `see` request selects, inspects and captures the app window in one task. The title and handle must agree throughout. For a non-secret checkpoint, the same task also captures the full interactive desktop. It leaves other windows in place.
 
 If SSH succeeds but the interactive task fails, read `windows-bridge.log` and `windows-console.json`. The latter records task status, Explorer sessions, script parser failures and the test account's expiry state. An expired test account, LogonUI and no Explorer session indicate a blocked desktop. Replace an affected image through [template setup](template-setup.md). A manifest refresh cannot alter the guest account. A pre-install console image may also be available in `evidence/windows-console.png`.
 
