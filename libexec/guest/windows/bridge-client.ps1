@@ -200,7 +200,16 @@ try {
         } finally { $control.Dispose() }
         $PipeName = "maclab-video-$ConsoleId-worker"
     } else {
-        Start-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName
+        # Connect locally with the current token. The registered InteractiveToken
+        # task ignores duplicate starts, so require READY before using its pipe.
+        $scheduler = New-Object -ComObject Schedule.Service
+        $null = $scheduler.Connect()
+        $folder = $scheduler.GetFolder($TaskPath.TrimEnd('\'))
+        $task = $folder.GetTask($TaskName)
+        # Run can silently do nothing if demand starts are disabled.
+        if ($task.Path -ine "$TaskPath$TaskName" -or [int] $task.State -ne 3 -or
+            -not $task.Definition.Settings.AllowDemandStart) { exit 10 }
+        $null = $task.Run($null)
     }
     $pipe = [System.IO.Pipes.NamedPipeClientStream]::new(
         '.', $PipeName, [System.IO.Pipes.PipeDirection]::InOut,
@@ -234,15 +243,21 @@ try {
     if ($recordedUi) {
         if ([uint32] $response.session.pid -ne $workerPid -or -not $worker.WaitForExit($TimeoutMs)) { exit 11 }
     } else {
-        while (([string] (Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName).State) -eq 'Running') {
-            if ([DateTime]::UtcNow -ge $taskExitDeadline) { throw 'interactive bridge task did not exit' }
-            Start-Sleep -Milliseconds 50
+        # Re-read the registration until READY. Only QUEUED and RUNNING
+        # can become ready during this wait. Never start the action again.
+        while ($true) {
+            $state = [int] $folder.GetTask($TaskName).State
+            if ([DateTime]::UtcNow -ge $taskExitDeadline) { exit 10 }
+            if ($state -eq 3) { break }
+            if ($state -notin 2, 4) { exit 10 }
+            Start-Sleep -Milliseconds 20
         }
     }
 } catch {
     exit 10
 } finally {
     if ($null -ne $worker) { $worker.Dispose() }
+    $task = $folder = $scheduler = $null
 }
 
 $actualUser = [string] $response.session.user
