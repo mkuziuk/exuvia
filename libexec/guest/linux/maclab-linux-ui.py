@@ -702,14 +702,20 @@ def cmd_click(args: argparse.Namespace) -> dict[str, Any]:
     if role in TEXT_ROLES:
         # A GTK entry's default action can submit the form. It does not
         # establish focus. Prove the exact field and window before returning.
-        component = safe_call(None, element.node.get_component_iface)
-        if component is None or not safe_call(False, component.grab_focus):
-            fail("field_focus_failed", "could not focus the selected text field")
-        element.node.clear_cache()
-        if not state_contains(element.node, Atspi.StateType.FOCUSED):
-            fail("field_focus_failed", "the selected text field does not have focus")
-        check_focus(xid)
-        return {"action": "click", "element_id": element.element_id}
+        # Some editors do not implement GrabFocus. They can still prove an
+        # existing caret, or gain focus asynchronously on window activation.
+        for attempt in range(11):
+            if attempt:
+                time.sleep(0.025)
+            element.node.clear_cache()
+            if state_contains(element.node, Atspi.StateType.FOCUSED):
+                check_focus(xid)
+                return {"action": "click", "element_id": element.element_id}
+            if not attempt:
+                component = safe_call(None, element.node.get_component_iface)
+                if component is not None:
+                    safe_call(False, component.grab_focus)
+        fail("field_focus_failed", "the selected text field does not have focus")
 
     action = safe_call(None, element.node.get_action_iface)
     invoked = False

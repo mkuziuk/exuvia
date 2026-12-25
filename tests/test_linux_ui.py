@@ -649,16 +649,24 @@ exec 3>&1
                 mock.patch.object(UI, "activate_window", return_value="42"),
                 mock.patch.object(UI, "require_success", return_value="42\n"),
             ):
-                component.grab_focus.return_value = True
-                self.assertEqual(UI.cmd_click(args)["element_id"], args.element_id)
-                component.grab_focus.assert_called_once()
-                field.clear_cache.assert_called_once()
+                # GTK 4 can report the correct focused editor but reject
+                # GrabFocus for a control that already has the insertion point.
                 component.grab_focus.return_value = False
-                with self.assertRaisesRegex(UI.UiError, "focus"):
-                    UI.cmd_click(args)
+                self.assertEqual(UI.cmd_click(args)["element_id"], args.element_id)
+                component.grab_focus.assert_not_called()
+                field.clear_cache.assert_called_once()
                 component.grab_focus.return_value = True
-                with mock.patch.object(UI, "state_contains", return_value=False), self.assertRaisesRegex(UI.UiError, "focus"):
-                    UI.cmd_click(args)
+                with mock.patch.object(UI, "state_contains", side_effect=[False, True]):
+                    self.assertEqual(UI.cmd_click(args)["element_id"], args.element_id)
+                component.grab_focus.assert_called_once()
+                for reported in (True, False):
+                    component.grab_focus.return_value = reported
+                    with (
+                        mock.patch.object(UI, "state_contains", return_value=False),
+                        mock.patch.object(UI.time, "sleep"),
+                        self.assertRaisesRegex(UI.UiError, "focus"),
+                    ):
+                        UI.cmd_click(args)
                 field.get_action_iface.assert_not_called()
 
     def test_type_and_scroll_return_only_normalized_action_metadata(self) -> None:
