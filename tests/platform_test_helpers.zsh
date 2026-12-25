@@ -48,8 +48,12 @@ platform_test_setup() {
   print -r -- maclab-ubuntu-24.04-v1 >> "$mock_root/vms"
   print -r -- test-key > "$config/id_ed25519"
   print -r -- test-key-pub > "$config/id_ed25519.pub"
-  /usr/bin/jq -n '{template:"maclab-tahoe-v1",tart_version:"2.34.0",peekaboo_version:"3.9.8",vision_proof:"passed"}' \
-    > "$state/template-manifest.json"
+  export MOCK_PEEKABOO_VERSION="$MACLAB_PEEKABOO_VERSION"
+  /usr/bin/jq -n --arg name "$MACLAB_TEMPLATE_NAME" --arg tart "$MACLAB_TART_VERSION" \
+    --arg source "$MACLAB_TAHOE_SOURCE" --arg version "$MACLAB_PEEKABOO_VERSION" \
+    --arg team "$MACLAB_PEEKABOO_TEAM_ID" \
+    '{template:$name,source:$source,tart_version:$tart,peekaboo_version:$version,
+      peekaboo_team_id:$team,vision_proof:"passed"}' > "$state/template-manifest.json"
   /usr/bin/jq -n \
     --arg template "$MACLAB_LINUX_TEMPLATE_NAME" \
     --arg source "$MACLAB_UBUNTU_SOURCE" \
@@ -148,6 +152,21 @@ mock_platform_owner() {
   mkdir -p "$state/active"
   mkdir "$state/active/$1"
   print -r -- "run:$2" > "$state/active/$1/owner"
+}
+
+# Tests that synthesize a running Windows session still need the same
+# run-specific helper identities produced by a successful mock upload.
+mock_windows_helpers() {
+  local file=$(state_path "$1")
+  /usr/bin/jq '
+    .windows_runtime_helpers = (
+      .run_id as $id | ["install-artifact.ps1","bridge-client.ps1","interactive-runner.ps1"]
+      | map(. as $file | (. == "interactive-runner.ps1") as $fixed |
+        {source:$file, placement:(if $fixed then "fixed" else "run-owned" end),
+         guest_path:("C:\\ProgramData\\maclab\\" +
+            (if $fixed then "" else "runs\\" + $id + "\\helpers\\" end) + $file),
+         sha256:("a" * 64)}))' "$file" > "$file.tmp"
+  mv "$file.tmp" "$file"
 }
 
 # One complete PE32+ section with inert, zero-filled contents. The mock

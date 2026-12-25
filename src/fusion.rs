@@ -8,22 +8,25 @@ mod template;
 
 pub use ownership::{absent, down, recorded_vmx};
 pub use probe::Probe;
-pub use readiness::readiness;
 pub use template::{snapshot_name, template_vmx};
 
 use crate::{
-    Config, Error, Outcome, Result, Run, check_interrupted, checked_path, command_path, env_or,
-    epoch, need_command, pins, transport, windows,
+    Config, Error, Identity, Result, Run, append_log, check_interrupted, checked_path,
+    command_path, env_or, epoch,
+    lifecycle::{self, Startup},
+    need_command, pins, transport, windows,
 };
-use serde_json::json;
 use std::{
-    io::Write,
     net::Ipv4Addr,
     path::{Path, PathBuf},
     process::Command,
-    thread,
-    time::{Duration, Instant},
 };
+
+pub struct GuestDetails {
+    pub guest_build: String,
+    pub guest_update_level: String,
+    pub guest_tools_version: String,
+}
 
 struct Fusion<'a> {
     config: &'a Config,
@@ -148,30 +151,15 @@ esac"#;
     }
 
     fn address(&self, vmx: &Path, template: &Path, started: u64, budget: u64) -> Result<Ipv4Addr> {
-        let start = Instant::now();
-        let limit = Duration::from_secs(budget);
-        loop {
-            check_interrupted()?;
+        let mut deadline = lifecycle::Deadline::new(budget);
+        while deadline.next_attempt()? {
             if let Ok(ip) = probe::address(vmx, template, started) {
                 return Ok(ip);
             }
-            if start.elapsed() >= limit {
-                return Err(Error::blocked(
-                    "Windows guest did not receive an IP address",
-                ));
-            }
-            thread::sleep(
-                limit
-                    .saturating_sub(start.elapsed())
-                    .min(Duration::from_secs(1)),
-            );
         }
-    }
-}
-
-fn append_log(path: &Path, bytes: &[u8]) {
-    if let Some(mut file) = crate::diagnostic_log(path) {
-        let _ = file.write_all(bytes);
+        Err(Error::blocked(
+            "Windows guest did not receive an IP address",
+        ))
     }
 }
 
@@ -209,14 +197,15 @@ pub fn doctor(cfg: &Config, host_only: bool) -> Result<String> {
 
 /// Check the exact snapshot and template under the Windows lock. Once
 /// reserve() succeeds, every failure uses the common rollback path.
-pub fn up(run: &Run, startup: crate::lifecycle::Startup) -> Result<()> {
+pub fn up(run: &Run, startup: Startup, identity: &Identity) -> Result<()> {
     let cfg = &run.config;
-    let identity = run.identity(false)?;
     let vmx = recorded_vmx(run, false)?;
     let source = template_vmx(cfg)?;
     let snapshot = snapshot_name()?;
     let state = run.state()?;
-    if state["template_vmx"] != checked_path(&source)? || state["fusion_snapshot"] != snapshot {
+    if state.template_vmx.as_deref() != Some(checked_path(&source)?)
+        || state.fusion_snapshot.as_deref() != Some(snapshot.as_str())
+    {
         return Err(Error::blocked(
             "recorded Windows template VMX or snapshot drifted from the pinned configuration",
         ));
@@ -243,7 +232,7 @@ pub fn up(run: &Run, startup: crate::lifecycle::Startup) -> Result<()> {
             "Fusion clone did not produce the recorded run-owned VMX",
         ));
     }
-    run.update(json!({"clone_type":"full"}))?;
+    run.edit(|s| s.clone_type = Some("full".into()))?;
     check_interrupted()?;
     let started = epoch();
     // --soft registers the guest with Fusion's power and inventory service.
@@ -255,17 +244,15 @@ pub fn up(run: &Run, startup: crate::lifecycle::Startup) -> Result<()> {
         )
         .map_err(|_| Error::blocked("Fusion could not start the Windows clone"))?;
     let ip = fusion.address(&vmx, &template.vmx, started, cfg.vm_timeout()?)?;
-    run.update(json!({"ip":ip}))?;
-    transport::wait(run)
-        .map_err(|_| Error::blocked("key-only Windows OpenSSH did not become ready"))?;
-    check_interrupted()?;
-    windows::ship_helpers(run).map_err(|_| Error::blocked("the current Windows run-time guest helpers could not be shipped to the clone and proven"))?;
-    readiness::wait_for_console(run, &fusion, &vmx)?;
-    let guest = readiness::system(run)?;
-    readiness(run).map_err(|_| {
-        Error::blocked("per-clone WinApp inspect, real input, and nonblank screenshot proof failed")
-    })?;
-    fusion.require_service()?;
-    run.ready(guest)?;
-    run.event("Windows VM ready", "The fresh Fusion clone passed key-only OpenSSH, ARM64, VMware Tools, and active-console InteractiveToken bridge gates.", Outcome::Pass)
+    lifecycle::verify_guest(run, ip.into(), || {
+        windows::prepare_console(run, Some(&|| readiness::diagnostics(run, &fusion, &vmx)))?;
+        let guest = readiness::system(run)?;
+        windows::readiness(run).map_err(|_| {
+            Error::blocked(
+                "per-clone WinApp inspect, real input, and nonblank screenshot proof failed",
+            )
+        })?;
+        fusion.require_service()?;
+        Ok(guest)
+    })
 }

@@ -71,8 +71,7 @@ pub(super) enum Stage {
 }
 
 pub(super) fn can_renew(run: &Run) -> Result<bool> {
-    Ok(!evidence(run, "consent-before.json")?.try_exists()?
-        && run.state()?["secret_bearing"] == false)
+    Ok(!evidence(run, "consent-before.json")?.try_exists()? && run.state()?.confirmed_nonsecret())
 }
 
 fn desktop_clear(data: &Snapshot) -> bool {
@@ -258,7 +257,7 @@ pub(super) fn prepare_target(
     if !selected.front {
         if matches!(action, "observe" | "click")
             && can_renew(run)?
-            && run.state()?["launched_app"] == app
+            && run.state()?.launched_app.as_deref() == Some(app)
         {
             setup(run, Stage::Focus)?;
             activate(run, app, Some(selected.id))?;
@@ -337,7 +336,7 @@ fn verify_focus(run: &Run, app: &str, renewed: bool, mut original: Option<u64>) 
     let id = original
         .filter(|_| renewed)
         .ok_or_else(|| Error::blocked("could not confirm application focus"))?;
-    if run.state()?["secret_bearing"] != false {
+    if !run.state()?.confirmed_nonsecret() {
         return Err(Error::blocked("cannot retry focus after credential entry"));
     }
     let before = Checkpoint::new(run, "focus-before-retry")?.capture(&["--mode", "screen"])?;

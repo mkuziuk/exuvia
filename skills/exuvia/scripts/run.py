@@ -297,6 +297,11 @@ def main():
         f'Create one run with new-run --platform {target} --run-id {token} --repo {json.dumps(str(repo))}.',
         *target_checks,
         'Prefer start, observe, timeline add --name, and finish. Use the same ID throughout.',
+        'Group independent preflight reads. When the protocol needs no intervening check, '
+        'chain an action and its observation with &&. Stop at every assertion, inspect the '
+        'fresh PNG and accessibility data, and verify targeting before the next action.',
+        'Wait for the command to finish within its budget. Do not add fixed sleeps or '
+        'repeat a successful probe unless the protocol requires a new observation.',
         'Finish calls down. If interrupted before finish, use down or cleanup for your own guest.',
         'Use the protocol budget, authorization, and assertions. Inspect each meaningful screenshot.',
         'Write the report and timeline, prove cleanup, and return the required structured result.',

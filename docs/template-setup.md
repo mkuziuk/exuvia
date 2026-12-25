@@ -53,7 +53,9 @@ bin/exuvia template prepare --platform macos
 
 Omitting `--platform` retains the macOS default. Preparation pulls the pinned Tahoe OCI digest, fixes CPU, memory, and display, boots the staging VM, installs the dedicated SSH key and Peekaboo, disables sleep and lock, and opens the VM display. The official base image uses `admin`; its initial password is used only to install the dedicated key, after which SSH password authentication is disabled.
 
-Inside the staging VM, grant Peekaboo all three permissions in System Settings:
+Preparation records the pinned source digest and prints the staging OS and Peekaboo versions. Verification requires that source receipt. Keep the staging guest and its reservation intact until verification succeeds. The previous verified Tahoe and Peekaboo pair remains recognized during the transition. A replacement needs fresh permissions even when an older image already has them.
+
+Inside the staging VM, grant Peekaboo all three permissions in System Settings.
 
 1. Privacy & Security → Screen & System Audio Recording → Peekaboo.
 2. Privacy & Security → Accessibility → Peekaboo.

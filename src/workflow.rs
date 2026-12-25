@@ -4,22 +4,32 @@
 mod artifact;
 mod checkpoint;
 mod macos;
+mod posix;
 
 pub use artifact::check_start_artifact;
 pub use checkpoint::{checkpoint_name, observe, pull_png};
+pub use posix::LinuxPackage;
 
 use crate::{
-    Error, Outcome, Platform, Result, Run, StagedArtifact, Status, atomic_write, check_interrupted,
-    install, lifecycle, now, safe_relative, tart, transport, windows,
+    Error, InstallReceipt, Outcome, Platform, Result, Run, StagedArtifact, Status, atomic_write,
+    check_interrupted, lifecycle, linux, now, safe_relative, transport, windows,
 };
 use serde::{
     Deserialize,
     de::{DeserializeOwned, IgnoredAny},
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+
+pub fn install(run: &Run, artifact: StagedArtifact, app: &str) -> Result<InstallReceipt> {
+    run.check_guest()?;
+    match run.platform {
+        Platform::Windows => windows::install(run, artifact, app),
+        Platform::Macos | Platform::Linux => posix::install(run, artifact, app),
+    }
+}
 
 pub fn start(run: &Run, artifact: &Path, app_name: &str) -> Result<()> {
     run.identity(false)?;
@@ -39,7 +49,7 @@ pub fn start(run: &Run, artifact: &Path, app_name: &str) -> Result<()> {
             Err(error) => error,
         },
     };
-    let _ = run.update(json!({"blocked_reason":"Application setup was interrupted."}));
+    let _ = run.edit(|s| s.blocked_reason = Some("Application setup was interrupted.".into()));
     let _ = run.event(
         "Start interrupted",
         "The controller could not finish application setup.",
@@ -54,7 +64,7 @@ pub fn start(run: &Run, artifact: &Path, app_name: &str) -> Result<()> {
 fn confirm_start(run: &Run, app: &str) -> Result<()> {
     writeln!(io::stdout(), "APP={app}")?;
     check_interrupted()?;
-    run.update(json!({"app_start_completed_at":now()}))?;
+    run.edit(|s| s.app_start_completed_at = Some(now()))?;
     check_interrupted()
 }
 
@@ -66,16 +76,16 @@ fn install_and_launch(run: &Run, artifact: StagedArtifact, app_name: &str) -> Re
     check_interrupted()?;
     let installed = install(run, artifact, app_name);
     check_interrupted()?;
-    let installed =
-        installed.map_err(|error| Error::blocked(format!("installation failed: {error}")))?;
-    let token = installed_field(&installed, "INSTALLED_APP=")?;
+    let token = installed
+        .map_err(|error| Error::blocked(format!("installation failed: {error}")))?
+        .token;
 
     // A renewal triggered by the first capture can arrive during installation.
     if run.platform == Platform::Macos && macos::can_renew(run)? {
         macos::setup(run, macos::Stage::Prelaunch)?;
     }
     let path = evidence(run, "launch.json")?;
-    let args = ["app", "launch", token, "--wait-until-ready", "--json"];
+    let args = ["app", "launch", &token, "--wait-until-ready", "--json"];
     let app = send_ui(run, 60, &args, Some(&path))
         .map_err(|error| Error::blocked(format!("Launch failed. {error}. See {}", path.display())))?
         .launched_app
@@ -114,22 +124,36 @@ pub fn ui(run: &Run, timeout: u64, args: &[&str]) -> Result<Vec<u8>> {
         }
         error
     })?;
-    if run.platform == Platform::Windows && see {
-        let reply = crate::json::parse_ui(&response.bytes)?;
+    if !see {
+        return Ok(response.bytes);
+    }
+    let mut reply = match response
+        .document
+        .take()
+        .map_or_else(|| crate::json::parse_ui(&response.bytes), Ok)
+    {
+        Ok(reply) => reply,
+        // Plain driver output cannot authorize a secure field.
+        Err(_) if run.platform != Platform::Windows => return Ok(response.bytes),
+        Err(error) => return Err(error.into()),
+    };
+    if run.platform == Platform::Windows {
         let data = &reply["data"];
         let app = data["app"]
             .as_str()
             .ok_or_else(|| Error::blocked("missing Windows app"))?;
         windows::confirm_observation(run, app, &data["windows"])?;
     }
-    if see && let Some(digest) = checkpoint::prepare_form(&mut response.bytes)? {
-        run.update(json!({"secure_snapshot_sha256":digest}))?;
+    if let Some((bytes, digest)) = checkpoint::prepare_form(&mut reply)? {
+        run.edit(|s| s.secure_snapshot_sha256 = Some(digest))?;
+        response.bytes = bytes;
     }
     Ok(response.bytes)
 }
 
 struct UiOutput {
     bytes: Vec<u8>,
+    document: Option<Value>,
     launched_app: Option<String>,
 }
 
@@ -140,55 +164,69 @@ fn send_ui(run: &Run, timeout: u64, args: &[&str], save: Option<&Path>) -> Resul
             "expected a UI command and a timeout of 1–999 seconds",
         ));
     }
-    if run.status()? != Status::Running {
+    let state = run.state()?;
+    if state.status != Status::Running {
         return Err(Error::blocked("ui requires a running guest"));
     }
-    let saved = save.map(reserve_ui).transpose()?;
-    let launch = args.starts_with(&["app", "launch"]);
-    if launch && run.state()?.get("install_pending").is_some() {
+    let launch = match args {
+        ["app", "launch", token, ..] if !token.trim().is_empty() => Some(*token),
+        ["app", "launch", ..] => {
+            return Err(Error::usage("app launch requires an application token"));
+        }
+        _ => None,
+    };
+    if launch.is_some() && state.install_pending.is_some() {
         return Err(Error::blocked(
             "the last guest installation was never confirmed",
         ));
     }
+    let saved = save.map(reserve_ui).transpose()?;
     // Even a plain Peekaboo launch can change the active application.
     // Only a structured reply can establish a fresh launch receipt.
-    let confirm_launch = launch && (run.platform != Platform::Macos || args.contains(&"--json"));
-    if launch && run.platform != Platform::Windows {
-        run.modify(|state| run.retire_launch(state, true))?;
+    let confirm_launch =
+        launch.filter(|_| run.platform != Platform::Macos || args.contains(&"--json"));
+    if launch.is_some() && run.platform != Platform::Windows {
+        run.edit(|state| run.retire_launch(state, true))?;
     }
     let response = match run.platform {
-        Platform::Macos => macos::ui(run, timeout, args),
-        Platform::Linux => linux_ui(run, timeout, args),
+        Platform::Macos => macos::ui(run, timeout, args).map(|bytes| (bytes, None)),
+        Platform::Linux => linux_ui(run, timeout, args).map(|bytes| (bytes, None)),
         Platform::Windows => windows::ui(run, timeout, args),
     };
     if let Some(mut file) = saved {
         file.write_all(match &response {
-            Ok(bytes) => bytes,
+            Ok((bytes, _)) => bytes,
             Err(error) => &error.stdout,
         })?;
     }
     check_interrupted()?;
-    let response = response.and_then(|bytes| {
-        let launched_app = if confirm_launch {
+    let response = response.and_then(|(bytes, document)| {
+        let launched_app = if let Some(token) = confirm_launch {
             let app = match launch_identity(&bytes) {
                 Ok(app) => app,
                 Err(error) => return Err(error.with_stdout(bytes)),
             };
             // Publish the identity and timestamp together after saving the reply.
             check_interrupted()?;
-            run.update(json!({"app_launched":true, "app_launched_at":now(), "launched_app":app, "launch_token":args.get(2)}))?;
+            run.edit(|s| {
+                s.app_launched = true;
+                s.app_launched_at = Some(now());
+                s.launched_app = Some(app.clone());
+                s.launch_token = Some(Some(token.to_owned()));
+            })?;
             Some(app)
         } else {
             None
         };
         Ok(UiOutput {
             bytes,
+            document,
             launched_app,
         })
     });
     if response.is_err() {
         // Diagnostics are best effort. Preserve the driver's status and stdout.
-        let _ = failed_ui(run, launch);
+        let _ = failed_ui(run, launch.is_some());
     }
     response
 }
@@ -211,9 +249,9 @@ pub(crate) fn launch_identity(bytes: &[u8]) -> Result<String> {
 }
 
 fn linux_ui(run: &Run, timeout: u64, args: &[&str]) -> Result<Vec<u8>> {
-    let mut prefix = tart::linux_env(run)?;
+    let mut prefix = linux::desktop_env(run)?;
     prefix.push(format!("MACLAB_RUN_ID={}", run.id));
-    prefix.push(tart::linux_ui());
+    prefix.push(linux::ui_path());
     let mut command: Vec<_> = prefix.iter().map(String::as_str).collect();
     command.extend_from_slice(args);
     posix_ui(run, timeout, &command)
@@ -234,10 +272,11 @@ fn posix_ui(run: &Run, timeout: u64, command: &[&str]) -> Result<Vec<u8>> {
 
 fn failed_ui(run: &Run, launch: bool) -> Result<()> {
     check_interrupted()?;
-    if !launch && run.state()?["app_launched"] != true {
+    let state = run.state()?;
+    if !launch && !state.app_launched {
         return Ok(());
     }
-    if run.secret_bearing()? {
+    if state.secret_bearing()? {
         atomic_write(
             &evidence(run, "post-launch-evidence-skipped.txt")?,
             b"Post-launch screenshot and window inventory were suppressed because this run entered a Keychain credential.\n",
@@ -252,18 +291,16 @@ fn failed_ui(run: &Run, launch: bool) -> Result<()> {
     if run.platform == Platform::Linux {
         let mut index = 0;
         run.modify(|state| {
-            let count = state
-                .get("ui_failure_evidence_count")
-                .map_or(Some(0), Value::as_u64);
-            index = count
-                .and_then(|n| n.checked_add(1))
+            index = state
+                .ui_failure_evidence_count
+                .checked_add(1)
                 .ok_or_else(|| Error::blocked("invalid evidence count"))?;
-            state["ui_failure_evidence_count"] = json!(index);
+            state.ui_failure_evidence_count = index;
             Ok(())
         })?;
         let budget = run.config.ui_timeout()?.min(run.config.ssh_timeout()?);
         transport::with_timeout(std::time::Duration::from_secs(budget), || {
-            tart::blocked_evidence(run, index)
+            linux::blocked_evidence(run, index)
         })?;
     }
     Ok(())
@@ -326,6 +363,7 @@ fn first<const N: usize>(values: [&Value; N]) -> &Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn exact_installer_token_preserves_spaces_and_rejects_multiple_results() {

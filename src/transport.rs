@@ -10,23 +10,21 @@ use crate::{
     run::checked_identity,
     safe_name, safe_relative, signals, windows,
 };
+use crate::{Status, state::RunState};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde_json::Value;
 use std::fs;
 use std::net::IpAddr;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::thread;
 use std::time::{Duration, Instant};
 
-pub fn user<'a>(run: &'a Run, state: &'a Value) -> Result<&'a str> {
-    let user = match state.get("ssh_user") {
-        Some(name) => name.as_str(),
-        None => Some(run.config.ssh_user.as_str()),
-    };
-    user.filter(|s| safe_name(s, 64))
-        .ok_or_else(|| Error::blocked("unsafe SSH user in run state"))
+pub fn user<'a>(run: &'a Run, state: &'a RunState) -> Result<&'a str> {
+    let user = state.ssh_user.as_deref().unwrap_or(&run.config.ssh_user);
+    if !safe_name(user, 64) {
+        return Err(Error::blocked("unsafe SSH user in run state"));
+    }
+    Ok(user)
 }
 
 // OpenSSH parses -o arguments as config lines, even when passed in one argv
@@ -44,24 +42,20 @@ fn known_hosts_option(path: &str) -> Result<String> {
     }
 }
 
-fn known_hosts(run: &Run, state: &Value) -> Result<String> {
-    let path = match state.get("known_hosts") {
-        None if state["identity_schema"] != 2 => checked_path(&run.config.known_hosts)?,
-        Some(Value::String(path)) => path.as_str(),
-        _ => return Err(Error::blocked("missing SSH known_hosts in run state")),
+fn known_hosts(run: &Run, state: &RunState) -> Result<String> {
+    let Some(path) = state.known_hosts.as_deref() else {
+        return Err(Error::blocked("missing SSH known_hosts in run state"));
     };
-    if state["identity_schema"] == 2 {
-        let expected = run.results()?.join("known_hosts");
-        let meta = fs::symlink_metadata(&expected)?;
-        if path != checked_path(&expected)?
-            || !meta.is_file()
-            || meta.nlink() != 1
-            || meta.mode() & 0o077 != 0
-        {
-            return Err(Error::blocked("invalid run-owned known_hosts file"));
-        }
+    let expected = run.results()?.join("known_hosts");
+    let meta = fs::symlink_metadata(&expected)?;
+    if path != checked_path(&expected)?
+        || !meta.is_file()
+        || meta.nlink() != 1
+        || meta.mode() & 0o077 != 0
+    {
+        return Err(Error::blocked("invalid run-owned known_hosts file"));
     }
-    known_hosts_option(checked_path(&std::path::absolute(path)?)?)
+    known_hosts_option(path)
 }
 
 struct Connection {
@@ -81,7 +75,8 @@ impl Connection {
         // A persisted address alone never authorizes guest access, even
         // for older records or during a shutdown request.
         crate::lock::require_owner(run)?;
-        if !signals::cleaning() && !matches!(state["status"].as_str(), Some("starting" | "running"))
+        if state.recovery_only
+            || (!signals::cleaning() && !matches!(state.status, Status::Starting | Status::Running))
         {
             return Err(Error::blocked("the recorded guest is no longer active"));
         }
@@ -90,19 +85,20 @@ impl Connection {
             return Err(Error::blocked("dedicated guest SSH key is missing"));
         }
         let user = user(run, &state)?;
-        let ip = state["ip"]
-            .as_str()
+        let ip = state
+            .ip
+            .as_deref()
             .filter(|s| s.parse::<IpAddr>().is_ok())
             .ok_or_else(|| Error::blocked("invalid guest address"))?;
         let windows_shell = if run.platform == Platform::Windows {
-            let shell = match state.get("remote_shell") {
+            let shell = match state.remote_shell.as_deref() {
                 None => "powershell.exe",
-                Some(Value::String(s)) if matches!(s.as_str(), "powershell.exe" | "pwsh.exe") => s,
+                Some(s @ ("powershell.exe" | "pwsh.exe")) => s,
                 _ => return Err(Error::blocked("unsafe Windows remote shell in run state")),
             };
             Some(shell.to_owned())
         } else {
-            if state.get("remote_shell").is_some_and(|s| s != "posix") {
+            if state.remote_shell.as_deref().is_some_and(|s| s != "posix") {
                 return Err(Error::blocked("unsafe remote shell in run state"));
             }
             None
@@ -182,46 +178,90 @@ fn posix(args: &[&str]) -> String {
     command
 }
 
-// Windows OpenSSH invokes a shell too. Only the base64 alphabet crosses the
-// outer shell. Inside the fixed PowerShell program each word decodes to a
-// separate UTF-8 argument, including empty strings and embedded metacharacters.
-fn powershell(args: &[&str]) -> String {
-    let mut script = String::from("$encoded = @(");
-    for (i, arg) in args.iter().enumerate() {
-        if i != 0 {
-            script.push(',');
-        }
-        script.push('\'');
-        STANDARD.encode_string(arg.as_bytes(), &mut script);
-        script.push('\'');
-    }
-    script.push_str(r#")
-$utf8 = [System.Text.UTF8Encoding]::new($false)
-[Console]::OutputEncoding = $utf8; $OutputEncoding = $utf8
-$argv = @($encoded | ForEach-Object { $utf8.GetString([Convert]::FromBase64String($_)) })
-$exe = $argv[0]; $rest = @(); if ($argv.Count -gt 1) { $rest = @($argv[1..($argv.Count - 1)]) }
+// Windows OpenSSH invokes a shell too. Only base64 crosses the outer shell.
+// guest_command rejects NUL, so one UTF-8 payload preserves every argument
+// boundary, including consecutive and trailing empty strings.
+fn powershell(args: &[&str], invocation: &str) -> String {
+    let mut script = String::from(
+        r#"$utf8 = [Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = $OutputEncoding = $utf8
+$exe,[string[]]$rest = $utf8.GetString([Convert]::FromBase64String('"#,
+    );
+    STANDARD.encode_string(args.join("\0"), &mut script);
+    script.push_str(
+        r#"')).Split([char]0)
+if ($null -eq $rest) { $rest = @() }
 $global:LASTEXITCODE = 0
-$commandIndexes = @()
-if ($exe -ieq "powershell.exe" -or $exe -ieq "pwsh.exe") {
-    for ($i = 0; $i -lt $rest.Count; $i++) {
-        if ($rest[$i] -ieq "-Command") { $commandIndexes += $i }
-    }
-}
-if ($commandIndexes.Count -eq 1) {
-    $commandIndex = $commandIndexes[0]
-    if ($commandIndex + 1 -ge $rest.Count) { exit 64 }
-    for ($i = 0; $i -lt $commandIndex; $i++) {
-        if ($rest[$i] -notin @("-NoLogo", "-NoProfile", "-NonInteractive")) { exit 64 }
-    }
-    $source = $rest[$commandIndex + 1]
-    $scriptArgs = @(); if ($commandIndex + 2 -lt $rest.Count) { $scriptArgs = @($rest[($commandIndex + 2)..($rest.Count - 1)]) }
-    & ([ScriptBlock]::Create($source)) @scriptArgs
-} else { & $exe @rest }
+"#,
+    );
+    script.push_str(invocation);
+    script.push_str(
+        r#"
 $ok = $?; $code = $LASTEXITCODE
 if (-not $ok -and $code -eq 0) { exit 1 }
-exit $code"#);
+exit $code"#,
+    );
     let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     STANDARD.encode(bytes)
+}
+
+const COMMAND: &str = r#"if ($exe -in 'powershell.exe','pwsh.exe' -and ($rest -eq '-Command').Count -eq 1) {
+    $i = 0
+    while ($rest[$i] -ne '-Command') {
+        if ($rest[$i] -notin '-NoLogo','-NoProfile','-NonInteractive') { exit 64 }
+        $i++
+    }
+    $i++
+    if ($i -ge $rest.Count) { exit 64 }
+    $source,[string[]]$scriptArgs = $rest[$i..($rest.Count - 1)]
+    if ($null -eq $scriptArgs) { $scriptArgs = @() }
+    & ([ScriptBlock]::Create($source)) @scriptArgs
+} else { & $exe @rest }"#;
+
+// Only the two verified helpers use this path. Resolve named parameters as
+// data in the existing interpreter, without another powershell.exe process
+// or a second trip through Windows command-line quoting.
+const HELPER: &str = r#"$ErrorActionPreference = 'Stop'
+$named = @{}
+for ($i = 0; $i -lt $rest.Count; $i += 2) {
+    $named.Add($rest[$i].Substring(1), $rest[$i+1])
+}
+& $exe @named"#;
+
+pub(crate) fn windows_helper(
+    run: &Run,
+    args: &[&str],
+    seconds: u64,
+    input: Option<&[u8]>,
+) -> Result<Output> {
+    if run.platform != Platform::Windows
+        || !(1..=999).contains(&seconds)
+        || args.len() < 3
+        || args.len().is_multiple_of(2)
+        || args.iter().any(|arg| arg.contains('\0'))
+        || args[1..]
+            .chunks_exact(2)
+            .any(|p| !p[0].starts_with('-') || p[0].len() < 2)
+    {
+        return Err(Error::blocked("invalid Windows helper command"));
+    }
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let mut ssh = Connection::load(run, Some(deadline))?.ssh(run);
+    ssh.args([
+        "powershell.exe",
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-EncodedCommand",
+    ])
+    .arg(powershell(args, HELPER));
+    exchange(
+        &mut ssh,
+        input,
+        Some(deadline.saturating_duration_since(Instant::now())),
+    )
 }
 
 pub fn command(run: &Run, args: &[&str]) -> Result<Command> {
@@ -243,18 +283,13 @@ fn guest_command(run: &Run, args: &[&str], deadline: Option<Instant>) -> Result<
                 "-NonInteractive",
                 "-EncodedCommand",
             ])
-            .arg(powershell(args)),
+            .arg(powershell(args, COMMAND)),
         None => ssh.arg(posix(args)),
     };
     Ok(ssh)
 }
 
-pub fn output_with_input(
-    run: &Run,
-    args: &[&str],
-    timeout: Option<u64>,
-    input: Option<&[u8]>,
-) -> Result<Output> {
+pub fn output(run: &Run, args: &[&str], timeout: Option<u64>) -> Result<Output> {
     if timeout.is_some_and(|s| !(1..=999).contains(&s)) {
         return Err(Error::usage("invalid guest command timeout"));
     }
@@ -263,23 +298,17 @@ pub fn output_with_input(
         None => run.config.ssh_timeout()?,
     };
     let deadline = Instant::now() + Duration::from_secs(seconds);
-    output_until(run, args, Some(deadline), input)
+    output_until(run, args, deadline)
 }
 
 // A lease refresh and the guest request consume one wall-clock allowance.
-pub(crate) fn output_until(
-    run: &Run,
-    args: &[&str],
-    deadline: Option<Instant>,
-    input: Option<&[u8]>,
-) -> Result<Output> {
-    let mut ssh = guest_command(run, args, deadline)?;
-    let remaining = deadline.map(|end| end.saturating_duration_since(Instant::now()));
-    exchange(&mut ssh, input, remaining)
-}
-
-pub fn output(run: &Run, args: &[&str], timeout: Option<u64>) -> Result<Output> {
-    output_with_input(run, args, timeout, None)
+pub(crate) fn output_until(run: &Run, args: &[&str], deadline: Instant) -> Result<Output> {
+    let mut ssh = guest_command(run, args, Some(deadline))?;
+    exchange(
+        &mut ssh,
+        None,
+        Some(deadline.saturating_duration_since(Instant::now())),
+    )
 }
 
 pub fn remote(run: &Run, args: &[&str]) -> Result<String> {
@@ -296,10 +325,10 @@ pub fn remote(run: &Run, args: &[&str]) -> Result<String> {
 }
 
 pub fn wait(run: &Run) -> Result<()> {
-    let timeout = Duration::from_secs(run.config.ssh_timeout()?);
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        let guest = Connection::load(run, Some(start + timeout))?;
+    let timeout = run.config.ssh_timeout()?;
+    let mut deadline = crate::lifecycle::Deadline::new(timeout);
+    while deadline.next_attempt()? {
+        let guest = Connection::load(run, Some(deadline.end))?;
         let probe = if guest.windows_shell.is_some() {
             "cmd.exe /d /c exit 0"
         } else {
@@ -307,11 +336,7 @@ pub fn wait(run: &Run) -> Result<()> {
         };
         let mut ssh = guest.ssh(run);
         ssh.arg(probe);
-        let attempt = exchange(
-            &mut ssh,
-            None,
-            Some(timeout.saturating_sub(start.elapsed())),
-        );
+        let attempt = exchange(&mut ssh, None, Some(deadline.remaining()));
         let diagnostic = run.results()?.join("ssh-last-error.txt");
         let result = match attempt {
             Err(error) if error.code == 124 => {
@@ -326,21 +351,19 @@ pub fn wait(run: &Run) -> Result<()> {
         if result.status.success() {
             return Ok(());
         }
-        thread::sleep(Duration::from_secs(2).min(timeout.saturating_sub(start.elapsed())));
     }
     Err(Error::blocked(format!(
-        "SSH did not become ready within {} seconds (see ssh-last-error.txt)",
-        timeout.as_secs()
+        "OpenSSH did not become ready within {timeout} seconds (see ssh-last-error.txt)"
     )))
 }
 
-enum Direction {
-    Push,
-    Pull,
-    StagedFile,
+enum Transfer<'a> {
+    Push(&'a [PathBuf]),
+    Pull(&'a Path),
+    StagedFile(&'a Path),
 }
 
-fn transfer(run: &Run, local: &Path, remote: &str, direction: Direction) -> Result<()> {
+fn transfer(run: &Run, remote: &str, files: Transfer<'_>) -> Result<()> {
     let remote = match run.platform {
         Platform::Windows => windows::scp_path(remote)?,
         _ if remote.is_empty() || remote.contains(['\r', '\n', '\0']) => {
@@ -354,7 +377,9 @@ fn transfer(run: &Run, local: &Path, remote: &str, direction: Direction) -> Resu
         &run.config.scp_bin,
     )?)?);
     scp.args(&guest.options);
-    if matches!(direction, Direction::Pull) || local.is_dir() {
+    if matches!(files, Transfer::Pull(_))
+        || matches!(files, Transfer::Push([local]) if local.is_dir())
+    {
         scp.arg("-r");
     }
     let destination = if guest.destination.contains(':') {
@@ -364,12 +389,12 @@ fn transfer(run: &Run, local: &Path, remote: &str, direction: Direction) -> Resu
     };
     let target = format!("{destination}:{remote}");
     scp.arg("--");
-    match direction {
-        Direction::Push => scp.arg(local).arg(target),
+    match files {
+        Transfer::Push(sources) => scp.args(sources).arg(target),
         // Resolve the directory before the child starts receiving data.
         // Renaming it or replacing its public name during the transfer
         // cannot redirect writes through the old absolute path.
-        Direction::Pull | Direction::StagedFile => scp
+        Transfer::Pull(local) | Transfer::StagedFile(local) => scp
             .current_dir(local.parent().unwrap())
             .arg(target)
             .arg(Path::new(".").join(local.file_name().unwrap())),
@@ -386,7 +411,23 @@ pub fn push(run: &Run, local: &Path, remote: &str) -> Result<()> {
     let local = local
         .canonicalize()
         .map_err(|_| Error::usage("local path does not exist"))?;
-    transfer(run, &local, remote, Direction::Push)
+    transfer(run, remote, Transfer::Push(&[local]))
+}
+
+// Multi-source scp preserves the basenames in an existing remote directory.
+// Reject symlinks and never enable recursive copy for these files.
+pub(crate) fn push_files(run: &Run, files: &[PathBuf], directory: &str) -> Result<()> {
+    if files.len() < 2 {
+        return Err(Error::usage("expected multiple files to upload"));
+    }
+    for path in files {
+        if !path.is_file() || path.canonicalize()?.as_os_str() != path.as_os_str() {
+            return Err(Error::blocked(
+                "expected a regular, non-symlink upload source",
+            ));
+        }
+    }
+    transfer(run, directory, Transfer::Push(files))
 }
 
 fn pull_destination(run: &Run, relative: &Path) -> Result<PathBuf> {
@@ -417,7 +458,7 @@ pub fn pull(run: &Run, remote: &str, destination: &Path) -> Result<()> {
     if !destination.is_file() {
         return Err(Error::blocked("expected a staging file for guest evidence"));
     }
-    transfer(run, &destination, remote, Direction::StagedFile)
+    transfer(run, remote, Transfer::StagedFile(&destination))
 }
 
 // Keep each previous file in the staging tree until the complete merge
@@ -497,7 +538,7 @@ pub fn pull_evidence(run: &Run, remote: &str, relative: &str) -> Result<PathBuf>
     if destination.is_dir() {
         fs::create_dir(&source)?;
     }
-    transfer(run, &source, remote, Direction::Pull)?;
+    transfer(run, remote, Transfer::Pull(&source))?;
     stage.path()?;
     if let Some(parent) = &anchor {
         parent.path()?;
@@ -604,35 +645,32 @@ mod tests {
     }
 
     #[test]
-    fn powershell_command_contains_only_encoded_words() {
+    fn powershell_packs_literal_arguments_in_one_payload() {
         let words = [
             r"C:\Program Files\Test.exe",
             "",
+            "",
             "'@;$_(東)",
-            "some\r\ntext",
+            "some\r\ntext\n",
+            "🧪",
+            "",
         ];
-        let bytes = STANDARD.decode(powershell(&words)).unwrap();
+        let bytes = STANDARD.decode(powershell(&words, COMMAND)).unwrap();
         let utf16: Vec<u16> = bytes
             .chunks_exact(2)
             .map(|p| u16::from_le_bytes([p[0], p[1]]))
             .collect();
         let script = String::from_utf16(&utf16).unwrap();
         let payload = script
-            .split_once("@(")
+            .split_once("[Convert]::FromBase64String('")
             .unwrap()
             .1
-            .split_once(')')
+            .split_once("')).Split([char]0)")
             .unwrap()
             .0;
-        let decoded: Vec<_> = payload
-            .split(',')
-            .map(|word| {
-                let raw = STANDARD.decode(word.trim_matches('\'')).unwrap();
-                String::from_utf8(raw).unwrap()
-            })
-            .collect();
-        assert_eq!(decoded, words);
-        assert!(!script.contains(words[2]));
+        let decoded = String::from_utf8(STANDARD.decode(payload).unwrap()).unwrap();
+        assert_eq!(decoded.split('\0').collect::<Vec<_>>(), words);
+        assert!(!script.contains(words[3]));
     }
 
     #[test]

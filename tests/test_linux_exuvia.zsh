@@ -84,13 +84,22 @@ assert_file_contains "$MACLAB_HOME/libexec/template/linux/bootstrap-template.zsh
 
 )
 
+# The migration and benchmark drivers run older controllers with these mocks.
+# Their GDM request expects plain text and a separate property lookup.
+old_gdm='/usr/bin/systemctl is-active gdm3 && /usr/bin/loginctl list-sessions --no-legend --no-pager'
+[[ $("$MACLAB_HOME/tests/mocks/ssh-linux" "$old_gdm") == $'active\n2 1000 admin seat0 tty2' ]]
+MOCK_LINUX_FAIL_GDM=1 expect_exit 3 "$MACLAB_HOME/tests/mocks/ssh-linux" "$old_gdm"
+
 # Every readiness dependency has a distinct injected failure. Each failed start
 # must delete only its fresh clone and release the Linux platform owner.
 typeset -A faults
 faults=(
+  MOCK_LINUX_FAIL_UID 'could not resolve Linux desktop user'
+  MOCK_LINUX_CHANGED_UID 'local admin X11 session'
   MOCK_LINUX_FAIL_GDM GDM
   MOCK_LINUX_FAIL_SESSION 'local admin X11 session'
   MOCK_LINUX_DUPLICATE_SESSION 'local admin X11 session'
+  MOCK_LINUX_WRONG_SESSION 'local admin X11 session'
   MOCK_LINUX_FAIL_DBUS D-Bus
   MOCK_LINUX_FAIL_X11 'X11 display'
   MOCK_LINUX_FAIL_ATSPI AT-SPI
@@ -100,19 +109,25 @@ faults=(
   MOCK_LINUX_FAIL_INPUT input
   MOCK_LINUX_FAIL_OS_RELEASE 'Linux guest readiness'
 )
-# A one-second budget exercises one attempt and each timeout diagnostic
-# without leaving time for a second poll.
+# Keep retries and the final diagnostic inside the one-second test budget.
 for fault expected in ${(kv)faults}; do
   id="linux-fault-${fault:l}"
   new_run_for linux "$id" >/dev/null
+  # A retry cannot switch the admin identity resolved before autologin.
+  [[ $fault != MOCK_LINUX_CHANGED_UID ]] || touch "$mock_root/gdm-starting"
   expect_exit 2 env "$fault=1" MACLAB_SESSION_TIMEOUT_SECONDS=1 "$MACLAB_HOME/bin/exuvia" up --run-id "$id"
   file=$(state_path "$id")
   result=$(result_for "$id")
   [[ $(/usr/bin/jq -r .status "$file") == deleted ]]
   [[ $(/usr/bin/jq -r .blocked_reason "$file") == *"$expected"* ]]
   case "$fault" in
+    MOCK_LINUX_CHANGED_UID) assert_file_contains "$result/linux-session-blocked.txt" '2 1001 admin seat0 tty2' ;;
     MOCK_LINUX_FAIL_GDM) assert_file_contains "$result/linux-session-blocked.txt" 'gdm3: inactive' ;;
     MOCK_LINUX_FAIL_SESSION) assert_file_contains "$result/linux-session-blocked.txt" 'Type=wayland' ;;
+    MOCK_LINUX_WRONG_SESSION)
+      assert_file_contains "$result/linux-session-blocked.txt" '2 1000 admin seat0 tty2'
+      assert_file_contains "$result/linux-session-blocked.txt" 'loginctl show-session 3:'
+      [[ ! -e "$result/linux-session-ready.json" ]] ;;
     MOCK_LINUX_DUPLICATE_SESSION)
       assert_file_contains "$result/linux-session-blocked.txt" '3 1000 admin seat0 tty3'
       assert_file_contains "$result/linux-session-blocked.txt" '<not queried>' ;;
@@ -154,8 +169,9 @@ new_run_for linux "$ready_id" >/dev/null
 : > "$mock_root/ssh-commands"
 exuvia up --run-id "$ready_id" >/dev/null
 # On the first successful attempt we need only one connection to check SSH
-# and six for the readiness gates. Each extra call would reopen a KVM tunnel.
-[[ $(/usr/bin/wc -l < "$mock_root/ssh-commands") -le 7 ]]
+# and four for the readiness gates. Each extra call would reopen a KVM tunnel.
+[[ $(/usr/bin/wc -l < "$mock_root/ssh-commands") -le 5 ]]
+[[ $(/usr/bin/grep -c '/usr/bin/id -u admin.*systemctl.*list-sessions.*show-session' "$mock_root/ssh-commands") == 1 ]]
 ready_result=$(result_for "$ready_id")
 [[ $(/usr/bin/jq -r .status "$(state_path "$ready_id")") == running ]]
 /usr/bin/jq -e '.session_id == "2" and .uid == 1000 and .type == "x11" and .active == true and .remote == false' \
@@ -170,10 +186,11 @@ exuvia down --run-id "$ready_id" >/dev/null
 # Even with only two seconds left, give a slow autologin a fresh probe.
 new_run_for linux linux-delayed >/dev/null
 : > "$mock_root/ssh-commands"
+: > "$mock_root/session-queries"
 touch "$mock_root/gdm-starting"
 MACLAB_SESSION_TIMEOUT_SECONDS=2 exuvia up --run-id linux-delayed >/dev/null
 [[ $(/usr/bin/grep -c systemctl "$mock_root/ssh-commands") == 2 ]]
-[[ $(/usr/bin/grep -c show-session "$mock_root/ssh-commands") == 1 ]]
+[[ $(<"$mock_root/session-queries") == 2 ]]
 exuvia down --run-id linux-delayed >/dev/null
 
 # Deliberate template replacement verifies the staging guest before touching the

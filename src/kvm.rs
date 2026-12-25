@@ -1,8 +1,11 @@
 //! Protocol 1 client. The worker owns the shared slot, domain, lease and
 //! expiry cleanup. Only the worker may decide whether those assets are gone.
 use crate::{
-    Backend, Config, Error, Outcome, Platform, Result, Run, check_interrupted, env_or, epoch,
-    fusion, safe_name, sha256, tart, transport, windows, write_json,
+    Backend, Config, Error, Identity, Platform, Result, Run, Status, env_or, epoch,
+    lifecycle::{self, Guest, Startup},
+    linux, safe_name, sha256,
+    state::RunState,
+    transport, windows, write_json,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -10,11 +13,10 @@ use std::fs;
 use std::io::{self, Write};
 use std::net::Ipv4Addr;
 use std::process::Command;
-use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-const PROTOCOL: u8 = 1;
+pub(crate) const PROTOCOL: u8 = 1;
 
 // The runner defines exactly which deployable files constitute its payload.
 // Existing leases and cleanup do not depend on the current checkout hash.
@@ -126,18 +128,19 @@ struct WorkerRun<'a> {
 }
 
 impl<'a> WorkerRun<'a> {
-    fn new(run: &'a Run, state: &'a Value) -> Result<Self> {
+    fn new(run: &'a Run, state: &'a RunState) -> Result<Self> {
         if run.backend != Backend::Kvm
             || run.platform == Platform::Macos
             || !host_valid(&run.host)
-            || state["run_id"] != run.id
-            || state["identity_schema"] != 2
-            || state["runner_protocol"] != PROTOCOL
+            || state.run_id != run.id
+            || state.identity_schema != Some(2)
+            || state.runner_protocol != Some(PROTOCOL)
         {
             return Err(Error::blocked("invalid recorded runner target"));
         }
-        let owner = state["runner_owner"]
-            .as_str()
+        let owner = state
+            .runner_owner
+            .as_deref()
             .filter(|s| Uuid::parse_str(s).is_ok_and(|id| id.to_string() == *s))
             .ok_or_else(|| Error::blocked("invalid recorded runner owner"))?;
         Ok(Self { run, owner })
@@ -175,17 +178,12 @@ impl<'a> WorkerRun<'a> {
 
 // The tunnel checks the live lease, exact MAC and owner again when opening
 // every guest connection. The explicit renewal also checks for address drift.
-pub fn proxy(run: &Run, state: &Value, ip: &str, deadline: Option<Instant>) -> Result<String> {
+pub fn proxy(run: &Run, state: &RunState, ip: &str, deadline: Option<Instant>) -> Result<String> {
     let worker = WorkerRun::new(run, state)?;
-    if !matches!(state["status"].as_str(), Some("starting" | "running")) {
+    if !matches!(state.status, Status::Starting | Status::Running) {
         return Err(Error::blocked("no active remote guest"));
     }
-    let last = match state.get("runner_lease_at") {
-        None => 0,
-        Some(stamp) => stamp
-            .as_u64()
-            .ok_or_else(|| Error::blocked("invalid runner lease timestamp"))?,
-    };
+    let last = state.runner_lease_at.unwrap_or_default();
     let now = epoch();
     if now < last || now - last >= 60 {
         let budget = Duration::from_secs(run.config.vm_timeout()?);
@@ -198,14 +196,14 @@ pub fn proxy(run: &Run, state: &Value, ip: &str, deadline: Option<Instant>) -> R
         }
         run.modify(|current| {
             if WorkerRun::new(run, current)?.owner != worker.owner
-                || current["ip"] != ip
-                || current["status"] != state["status"]
+                || current.ip.as_deref() != Some(ip)
+                || current.status != state.status
             {
                 return Err(Error::blocked(
                     "recorded guest changed during lease renewal",
                 ));
             }
-            current["runner_lease_at"] = json!(now);
+            current.runner_lease_at = Some(now);
             Ok(())
         })?;
     }
@@ -263,7 +261,7 @@ pub fn doctor(
             .ok_or_else(|| Error::blocked("invalid runner template hash"))?;
         if let Some(run) = run {
             write_json(&run.results()?.join("runner-doctor.json"), &response)?;
-            run.update(json!({"runner_template_sha256":hash}))?;
+            run.edit(|s| s.runner_template_sha256 = Some(hash.into()))?;
         }
     }
     Ok(format!("PASS: {platform} x64 prerequisites on {host}"))
@@ -291,43 +289,41 @@ pub fn template(
     Ok(())
 }
 
-fn lease_address(ip: &Value) -> Option<&str> {
-    let text = ip.as_str()?;
-    let address = text.parse::<Ipv4Addr>().ok()?;
-    matches!(address.octets(), [192, 168, 153, 2..=254]).then_some(text)
+fn lease_address(ip: &Value) -> Option<Ipv4Addr> {
+    let address = ip.as_str()?.parse::<Ipv4Addr>().ok()?;
+    matches!(address.octets(), [192, 168, 153, 2..=254]).then_some(address)
 }
 
-fn guest_address(worker: &WorkerRun<'_>) -> Result<String> {
-    let budget = Duration::from_secs(worker.run.config.vm_timeout()?);
-    let start = Instant::now();
-    while start.elapsed() < budget {
-        let state = worker.live_state(budget.saturating_sub(start.elapsed()))?;
+fn guest_address(worker: &WorkerRun<'_>) -> Result<Ipv4Addr> {
+    let mut deadline = lifecycle::Deadline::new(worker.run.config.vm_timeout()?);
+    while deadline.next_attempt()? {
+        let state = worker.live_state(deadline.remaining())?;
         if let Some(ip) = lease_address(&state["ip"]) {
-            return Ok(ip.to_owned());
+            return Ok(ip);
         }
-        thread::sleep(Duration::from_secs(2).min(budget.saturating_sub(start.elapsed())));
     }
     Err(Error::blocked(
         "no unique live DHCP lease for the recorded guest",
     ))
 }
 
-pub fn up(run: &Run, startup: crate::lifecycle::Startup) -> Result<()> {
-    let identity = run.identity(false)?;
+pub fn up(run: &Run, startup: Startup, identity: &Identity) -> Result<()> {
+    doctor(&run.config, run.platform, &run.host, Some(run), false)?;
     let state = run.state()?;
     let worker = WorkerRun::new(run, &state)?;
-    let template_sha256 = state["runner_template_sha256"]
-        .as_str()
+    let template_sha256 = state
+        .runner_template_sha256
+        .as_deref()
         .filter(|s| crate::lowercase_sha256(s))
         .ok_or_else(|| Error::blocked("missing verified runner template hash"))?;
-    let lease_seconds = state["runner_lease_seconds"]
-        .as_u64()
+    let lease_seconds = state
+        .runner_lease_seconds
         .filter(|s| (60..=3600).contains(s))
         .ok_or_else(|| Error::blocked("invalid runner lease duration"))?;
     let payload_sha256 = fingerprint(&run.config)?;
     // A disconnected SSH client cannot withdraw a request already in flight.
     // Persist the recovery requirement before handing the worker any bytes.
-    run.begin_with(startup, json!({"runner_start_fence_required":true}))?;
+    run.begin_with(startup, |s| s.runner_start_fence_required = Some(true))?;
     let created = worker.call(
         Action::Up {
             payload_sha256,
@@ -346,26 +342,19 @@ pub fn up(run: &Run, startup: crate::lifecycle::Startup) -> Result<()> {
         ));
     }
     let ip = guest_address(&worker)?;
-    run.update(json!({"ip":ip,"runner_lease_at":epoch()}))?;
-    transport::wait(run)?;
-
-    let (version, session) = match run.platform {
+    lifecycle::verify_guest(run, ip.into(), || match run.platform {
         Platform::Linux => {
             if transport::remote(run, &["/usr/bin/uname", "-m"])? != "x86_64" {
                 return Err(Error::blocked("Linux guest architecture is not x86_64"));
             }
-            (tart::linux_readiness(run)?, "x11")
+            linux::readiness(run)
         }
-        Platform::Windows => (windows_ready(run)?, "interactive-console"),
-        Platform::Macos => return Err(Error::blocked("unsupported KVM platform")),
-    };
-    run.ready(json!({"guest_session":session,"guest_version":version,"architecture":"x86_64"}))?;
-    run.event("Remote x64 VM ready",
-        "The fresh KVM guest passed key-only SSH, desktop, accessibility, screenshot, and input checks.",
-        Outcome::Pass)
+        Platform::Windows => windows_ready(run),
+        Platform::Macos => Err(Error::blocked("unsupported KVM platform")),
+    })
 }
 
-fn windows_ready(run: &Run) -> Result<String> {
+fn windows_ready(run: &Run) -> Result<Guest> {
     let powershell = |source: &str| {
         transport::remote(
             run,
@@ -382,27 +371,8 @@ fn windows_ready(run: &Run) -> Result<String> {
     if powershell("[Console]::Write($env:PROCESSOR_ARCHITECTURE)")? != "AMD64" {
         return Err(Error::blocked("Windows guest architecture is not AMD64"));
     }
-    windows::ship_helpers(run)?;
-    let budget = Duration::from_secs(run.config.session_timeout()?);
-    let start = Instant::now();
-    loop {
-        check_interrupted()?;
-        let left = budget.saturating_sub(start.elapsed());
-        if left.is_zero() {
-            return Err(Error::blocked(
-                "Windows console bridge did not become ready",
-            ));
-        }
-        if let Ok(health) = windows::health(run, left.as_secs().clamp(1, 15))
-            && start.elapsed() < budget
-        {
-            write_json(&run.results()?.join("windows-bridge-ready.json"), &health)?;
-            break;
-        }
-        check_interrupted()?;
-        thread::sleep(Duration::from_secs(2).min(budget.saturating_sub(start.elapsed())));
-    }
-    fusion::readiness(run)?;
+    windows::prepare_console(run, None)?;
+    windows::readiness(run)?;
     let version = powershell("[Console]::Write((Get-CimInstance Win32_OperatingSystem).Caption)")?;
     let response = powershell(
         r#"
@@ -415,19 +385,25 @@ $items[0] | Select-Object LicenseStatus,GracePeriodRemaining,EvaluationEndDate |
     )?;
     let license = crate::json::parse(response.as_bytes())?;
     write_json(&run.results()?.join("windows-license.json"), &license)?;
-    match license["LicenseStatus"].as_u64() {
-        Some(1) => Ok(version),
-        Some(2 | 3 | 6)
-            if license["GracePeriodRemaining"]
-                .as_u64()
-                .is_some_and(|minutes| minutes > 0) =>
-        {
-            Ok(version)
-        }
-        _ => Err(Error::blocked(
+    let active = match license["LicenseStatus"].as_u64() {
+        Some(1) => true,
+        Some(2 | 3 | 6) => license["GracePeriodRemaining"]
+            .as_u64()
+            .is_some_and(|minutes| minutes > 0),
+        _ => false,
+    };
+    if !active {
+        return Err(Error::blocked(
             "Windows evaluation is not activated or has expired",
-        )),
+        ));
     }
+    Ok(Guest {
+        architecture: "x86_64".into(),
+        guest_version: version,
+        guest_session: Some("interactive-console"),
+        ui_driver_version: Some(crate::pins::WINAPP_VERSION.into()),
+        fusion: None,
+    })
 }
 
 fn cleanup_proven(result: &Value, keep: bool) -> bool {
@@ -449,7 +425,7 @@ pub fn down(run: &Run, keep: bool) -> Result<()> {
     // Protocol 1 workers predating cancellation records could only prove
     // absence at an instant. A real deleted run already reserves its ID.
     let proof = &response["cleanup_proof"];
-    if state.get("runner_start_fence_required").is_some()
+    if state.runner_start_fence_required.is_some()
         && proof["never_created"] == true
         && proof["start_fenced"] != true
     {

@@ -4,7 +4,7 @@
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 use crate::{Error, Result, checked_path, sha256};
 
@@ -14,12 +14,13 @@ fn git(repo: &Path, args: &[&str]) -> Command {
         .arg(repo)
         .args(args)
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .env("GIT_OPTIONAL_LOCKS", "0");
     cmd
 }
 
-fn git_line(repo: &Path, args: &[&str]) -> Result<String> {
-    let out = git(repo, args).stderr(Stdio::null()).output()?;
+fn git_line(out: Output) -> Result<String> {
     if !out.status.success() {
         return Ok(String::new());
     }
@@ -32,8 +33,10 @@ fn git_line(repo: &Path, args: &[&str]) -> Result<String> {
     Ok(text.to_owned())
 }
 
-fn origin(repo: &Path) -> Result<String> {
-    git_line(repo, &["remote", "get-url", "origin"])
+fn origin(repo: &Path) -> Command {
+    let mut command = git(repo, &["remote", "get-url", "origin"]);
+    command.stderr(Stdio::null());
+    command
 }
 
 // Keep the original Keychain normalization, including custom schemes, ports
@@ -67,13 +70,16 @@ fn keychain_identity(mut url: &str) -> String {
     identity
 }
 
-fn scope(repo: &Path, url: &str) -> Result<String> {
+fn scope(repo: &Path, url: &str, common: Option<String>) -> Result<String> {
     let identity = if url.is_empty() {
         // Linked worktrees share the original checkout's Keychain service.
-        let common = git_line(
-            repo,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )?;
+        let common = match common {
+            Some(dir) => dir,
+            None => {
+                let query = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+                git_line(git(repo, &query).output()?)?
+            }
+        };
         checked_path(&repo.join(common).canonicalize()?)?.to_owned()
     } else {
         keychain_identity(url)
@@ -82,7 +88,37 @@ fn scope(repo: &Path, url: &str) -> Result<String> {
 }
 
 pub fn secret_scope(repo: &Path) -> Result<String> {
-    scope(repo, &origin(repo)?)
+    scope(repo, &git_line(origin(repo).output()?)?, None)
+}
+
+// Only the full object ID belongs in git-head.txt. The abbreviated ID is
+// a path component, and the common directory is private identity data.
+fn revision(head: &mut Vec<u8>, success: bool) -> Result<(String, Option<String>)> {
+    let invalid = || Error::blocked("invalid Git revision");
+    if !success {
+        // Keep unborn-branch diagnostics. A partial reply containing the
+        // absolute common directory must never reach git-head.txt.
+        if head.contains(&b'/') {
+            return Err(invalid());
+        }
+        return Ok(("no-git".to_owned(), None));
+    }
+    let text = std::str::from_utf8(head).map_err(|_| invalid())?;
+    let (full, rest) = text.split_once('\n').ok_or_else(invalid)?;
+    let (dir, short) = rest.split_once('\n').ok_or_else(invalid)?;
+    let short = short.strip_suffix('\n').unwrap_or(short);
+    if !matches!(full.len(), 40 | 64)
+        || !full.bytes().all(|b| b.is_ascii_hexdigit())
+        || short.len() < 12
+        || !full.starts_with(short)
+        || !Path::new(dir).is_absolute()
+        || dir.contains(['\r', '\0'])
+    {
+        return Err(invalid());
+    }
+    let parsed = (short.to_owned(), Some(dir.to_owned()));
+    head.truncate(full.len() + 1);
+    Ok(parsed)
 }
 
 fn slug_byte(c: u8) -> bool {
@@ -165,44 +201,49 @@ pub(super) struct Snapshot {
     pub dirty: bool,
     head: Vec<u8>,
     status: File,
+    diff: File,
 }
 
 impl Snapshot {
     pub fn capture(repo: &Path) -> Result<Self> {
-        let raw = origin(repo)?;
-        let scope = scope(repo, &raw)?;
+        // Independent, local reads. Stream large outputs to private files and
+        // reap every child before propagating any launch or read error.
+        let mut status = tempfile::tempfile()?;
+        let mut diff = tempfile::tempfile()?;
+        let mut changes = git(repo, &["status", "--porcelain=v1", "--branch"]);
+        changes.stdout(status.try_clone()?);
+        let mut stat = git(repo, &["diff", "--stat", "--no-ext-diff", "--no-textconv"]);
+        stat.stderr(diff.try_clone()?).stdout(diff.try_clone()?);
+        // Keep the original HEAD arguments first for unborn branches. Git
+        // emits the abbreviated ID last, after the common directory.
+        let revision_query = git(
+            repo,
+            &[
+                "rev-parse",
+                "HEAD",
+                "--short=12",
+                "HEAD",
+                "--path-format=absolute",
+                "--git-common-dir",
+            ],
+        );
+        let [remote, head, changes, stat] = [origin(repo), revision_query, changes, stat]
+            .map(|mut command| command.spawn())
+            .map(|child| child?.wait_with_output());
+        let raw = git_line(remote?)?;
+        let head_output = head?;
+        let snapshot = changes?;
+        stat?;
+        diff.rewind()?;
+
+        let mut head = head_output.stdout;
+        let (mut revision, common) = revision(&mut head, head_output.status.success())?;
+        head.extend(head_output.stderr);
+        let scope = scope(repo, &raw, common)?;
         let origin = report_origin(&raw);
         let slug = slug(repo, &origin)?;
-        // Request both forms at once. Only a genuine object ID can contribute
-        // a result path component, even if Git emits a diagnostic on stdout.
-        let head_output = git(repo, &["rev-parse", "HEAD", "--short=12", "HEAD"]).output()?;
-        let mut head = head_output.stdout;
-        let mut revision = if head_output.status.success() {
-            let text = std::str::from_utf8(&head).unwrap_or_default();
-            let Some((full, short)) = text.trim_end().split_once('\n') else {
-                return Err(Error::blocked("invalid Git revision"));
-            };
-            if !matches!(full.len(), 40 | 64)
-                || !full.bytes().all(|b| b.is_ascii_hexdigit())
-                || short.len() < 12
-                || !full.starts_with(short)
-            {
-                return Err(Error::blocked("invalid Git revision"));
-            }
-            let revision = short.to_owned();
-            head.truncate(full.len() + 1);
-            revision
-        } else {
-            "no-git".to_owned()
-        };
-        head.extend(head_output.stderr);
 
-        // A single status snapshot supplies both evidence and the dirty bit.
-        // Stream large working trees to disk. Warnings must not count as edits.
-        let mut status = tempfile::tempfile()?;
-        let snapshot = git(repo, &["status", "--porcelain=v1", "--branch"])
-            .stdout(status.try_clone()?)
-            .output()?;
+        // Warnings belong in the evidence but must not count as edits.
         let end = status.stream_position()?;
         status.write_all(&snapshot.stderr)?;
         status.rewind()?;
@@ -220,20 +261,18 @@ impl Snapshot {
             dirty,
             head,
             status,
+            diff,
         })
     }
 
-    pub fn save(mut self, repo: &Path, result: &Path) -> Result<()> {
-        std::io::copy(
-            &mut self.status,
-            &mut File::create_new(result.join("git-status.txt"))?,
-        )?;
+    pub fn save(self, result: &Path) -> Result<()> {
+        for (name, mut source) in [
+            ("git-status.txt", self.status),
+            ("git-diff-stat.txt", self.diff),
+        ] {
+            std::io::copy(&mut source, &mut File::create_new(result.join(name))?)?;
+        }
         File::create_new(result.join("git-head.txt"))?.write_all(&self.head)?;
-        let stat = File::create_new(result.join("git-diff-stat.txt"))?;
-        git(repo, &["diff", "--stat", "--no-ext-diff", "--no-textconv"])
-            .stderr(stat.try_clone()?)
-            .stdout(stat)
-            .status()?;
         Ok(())
     }
 }
@@ -241,6 +280,36 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revision_separates_scope_and_path_from_head_evidence() {
+        for n in [40, 64] {
+            let full = "a".repeat(n);
+            let short = &full[..13];
+            let mut output = format!("{full}\n/tmp/checkout name/.git\n{short}\n").into_bytes();
+            assert_eq!(
+                revision(&mut output, true).unwrap(),
+                (short.into(), Some("/tmp/checkout name/.git".into()))
+            );
+            assert_eq!(output, format!("{full}\n").as_bytes());
+            for other in ["relative", "/tmp/bad\nline", "/tmp/bad\r"] {
+                let mut bad = format!("{full}\n{other}\n{short}\n").into_bytes();
+                assert!(revision(&mut bad, true).is_err());
+            }
+            for other in ["../bad", "aaaaaaaaaaa", "bbbbbbbbbbbb"] {
+                let mut bad = format!("{full}\n/tmp/.git\n{other}\n").into_bytes();
+                assert!(revision(&mut bad, true).is_err());
+            }
+        }
+        let mut unborn = b"HEAD\n--short=12\n".to_vec();
+        assert_eq!(
+            revision(&mut unborn, false).unwrap(),
+            ("no-git".into(), None)
+        );
+        assert_eq!(unborn, b"HEAD\n--short=12\n");
+        let mut interrupted = b"abc\n/tmp/private/.git\n".to_vec();
+        assert!(revision(&mut interrupted, false).is_err());
+    }
 
     #[test]
     fn public_origins_omit_authentication_and_local_paths() {

@@ -24,16 +24,6 @@ update_state() {
   /bin/mv "$tmp" "$file"
 }
 
-prepare_mock_windows_vm() {
-  local id=$1 file vmx
-  file=$(state_path "$id")
-  vmx=$(/usr/bin/jq -r .vmx_path "$file")
-  mkdir -p "${vmx:h}" "$state/active/windows"
-  : > "$vmx"
-  print -r -- "$vmx" >> "$mock_root/vmcli-powered"
-  print -r -- "run:$id" > "$state/active/windows/owner"
-}
-
 # The VMX path and executable must both match, including spaces in either.
 # A failed ps cannot be mistaken for an empty inventory by a shell caller.
 (
@@ -213,9 +203,12 @@ exuvia cleanup --run-id "$stale_id" >/dev/null
 # was created. A known collision also contradicts a stale start timestamp.
 legacy_id=windows-old-clone-collision
 new_run_for windows "$legacy_id" >/dev/null
-update_state "$legacy_id" '.status = "cleanup_failed" | .finished_at = .started_at'
-prepare_mock_windows_vm "$legacy_id"
+update_state "$legacy_id" 'del(.state_schema, .recovery_only) | .status = "cleanup_failed" | .finished_at = .started_at'
 legacy_vmx=$(jq -er .vmx_path "$(state_path "$legacy_id")")
+mkdir -p "${legacy_vmx:h}"
+: > "$legacy_vmx"
+print -r -- "$legacy_vmx" >> "$mock_root/vmcli-powered"
+mock_platform_owner windows "$legacy_id"
 : > "$mock_root/vmcli-commands"
 expect_exit 2 exuvia cleanup --run-id "$legacy_id"
 update_state "$legacy_id" '.vm_start_at = .started_at |
@@ -346,14 +339,17 @@ faults=(
   MOCK_WINDOWS_TEMPLATE_IDENTITY_REUSED IP
   MOCK_WINDOWS_SSH_FAIL OpenSSH
   MOCK_WINDOWS_FAIL_BRIDGE InteractiveToken
+  MOCK_WINDOWS_EXPIRED_LOGON 'did not match the active admin console session'
   MOCK_WINDOWS_FAIL_SESSION InteractiveToken
   MOCK_WINDOWS_HELPER_UPLOAD_FAIL helpers
+  MOCK_WINDOWS_HELPER_PARTIAL helpers
   MOCK_WINDOWS_HELPER_STALL helpers
   MOCK_WINDOWS_HELPER_WRONG_PATH helpers
   MOCK_WINDOWS_FAIL_SYSTEM readiness
   MOCK_WINDOWS_UNSUPPORTED_GUEST_ARCH ARM64
   MOCK_WINDOWS_DROP_TYPED_TEXT per-clone
   MOCK_WINDOWS_FAIL_VARIANCE per-clone
+  MOCK_READINESS_SAMPLED_COLORS per-clone
   MOCK_WRONG_PNG_SIZE per-clone
   MOCK_INVALID_PNG_DATA per-clone
   MOCK_READINESS_BAD_PID per-clone
@@ -368,6 +364,7 @@ for fault expected in ${(kv)faults}; do
   new_run_for windows "$id" >/dev/null
   : > "$mock_root/windows-bridge-requests"
   : > "$mock_root/ssh-windows-commands"
+  : > "$mock_root/windows-argv-lines"
   expect_exit 2 env MACLAB_SESSION_TIMEOUT_SECONDS=1 "$fault=1" "$MACLAB_HOME/bin/exuvia" up --run-id "$id"
   file=$(state_path "$id")
   [[ $(/usr/bin/jq -r .status "$file") == deleted ]]
@@ -377,6 +374,9 @@ for fault expected in ${(kv)faults}; do
   elif [[ "$expected" == helpers ]]; then
     if [[ "$fault" == MOCK_WINDOWS_HELPER_STALL ]]; then
       [[ -s "$mock_root/helper-upload.pid" ]]
+      jq -e --arg dir "C:\\ProgramData\\maclab\\runs\\$id\\helpers\\" '
+        (.guest_paths // [.files[].guest_path]) == [$dir + "bridge-client.ps1", $dir + "install-artifact.ps1"]
+      ' "$(result_for "$id")/windows-helpers-blocked.json" >/dev/null
       if kill -0 "$(<"$mock_root/helper-upload.pid")" 2>/dev/null; then
         print -u2 'Helper upload survived an SCP timeout'
         exit 1
@@ -384,13 +384,29 @@ for fault expected in ${(kv)faults}; do
     fi
     [[ ! -s "$mock_root/windows-bridge-requests" && ! -e "$(result_for "$id")/windows-helpers-ready.json" ]]
     /usr/bin/jq -e '.windows_runtime_helpers == null' "$file" >/dev/null
-  elif [[ "$fault" == MOCK_WINDOWS_FAIL_BRIDGE ]]; then
+  elif [[ "$fault" == MOCK_WINDOWS_FAIL_BRIDGE || "$fault" == MOCK_WINDOWS_EXPIRED_LOGON ]]; then
     blocked=$(result_for "$id")
     assert_file_contains "$blocked/windows-bridge.log" 'InteractiveToken health exit 1'
     assert_file_contains "$blocked/windows-console.json" '"taskState":"Ready"'
+    # A one-second wait needs only the final diagnostic, even after several attempts.
+    [[ $(grep -cF 'Get-ScheduledTaskInfo' "$mock_root/windows-argv-lines") -eq 1 ]]
+    if [[ "$fault" == MOCK_WINDOWS_EXPIRED_LOGON ]]; then
+      # The final snapshot still records expiry. A second quick failure
+      # alone must never trigger the five-second early exit.
+      assert_file_contains "$blocked/windows-console.json" '"passwordExpired":true'
+    fi
     [[ -s "$blocked/evidence/windows-console.png" ]]
   elif [[ "$fault" == MOCK_READINESS_LAUNCH_FAIL ]]; then
     assert_file_contains "$(result_for "$id")/windows-ui-readiness.log" 'FAILED_STEP=launch-fixture'
+  elif [[ "$fault" == MOCK_WINDOWS_FAIL_VARIANCE || "$fault" == MOCK_READINESS_SAMPLED_COLORS ]]; then
+    blocked=$(result_for "$id")
+    [[ ! -e "$blocked/windows-capture-ready.json" && ! -e "$blocked/windows-ui-ready.json" ]]
+    if [[ "$fault" == MOCK_WINDOWS_FAIL_VARIANCE ]]; then
+      assert_file_contains "$blocked/windows-pixel-variance.stderr.log" 'Screenshot is visually blank.'
+      assert_file_contains "$blocked/windows-ui-readiness.log" 'FAILED_STEP=pixel-variance'
+    else
+      assert_file_contains "$blocked/windows-ui-readiness.log" 'FAILED_STEP=pixel-variance-schema'
+    fi
   fi
   clone_dir=$(/usr/bin/jq -r .vm_dir "$file")
   [[ ! -e "$clone_dir" ]]
@@ -428,6 +444,7 @@ exuvia down --run-id "$readonly_ok_id" >/dev/null
 # so clearing it is what makes an edit to the runner reach a run at all.
 : > "$mock_root/guest-readonly-cleared"
 : > "$mock_root/guest-helper-checks"
+: > "$mock_root/scp-commands"
 replace_id=windows-runner-replaced
 new_run_for windows "$replace_id" >/dev/null
 env MOCK_WINDOWS_RUNNER_STALE=1 MOCK_WINDOWS_RUNNER_READONLY=1 \
@@ -436,6 +453,8 @@ env MOCK_WINDOWS_RUNNER_STALE=1 MOCK_WINDOWS_RUNNER_READONLY=1 \
 assert_file_contains "$mock_root/guest-readonly-cleared" 'interactive-runner.ps1'
 assert_file_contains "$mock_root/scp-commands" \
   "$MACLAB_HOME/libexec/guest/windows/interactive-runner.ps1"
+[[ $(grep -cF -- '/libexec/guest/windows/' "$mock_root/scp-commands") -eq 2 ]]
+assert_file_contains "$mock_root/scp-commands" ':C:/ProgramData/maclab/interactive-runner.ps1'
 /usr/bin/jq -e '
   [.helpers[] | select(.source == "interactive-runner.ps1")] | length == 1
 ' "$(result_for "$replace_id")/windows-helpers-ready.json" >/dev/null
@@ -465,6 +484,9 @@ assert_file_contains "$mock_root/ssh-windows-commands" 'cmd.exe /d /c exit 0'
        == ["C:\\ProgramData\\maclab\\interactive-runner.ps1"])
 ' "$(result_for "$ready_id")/windows-helpers-ready.json" >/dev/null
 /usr/bin/jq -e '.windows_runtime_helpers | length == 3' "$(state_path "$ready_id")" >/dev/null
+[[ $(grep -cF -- ":C:/ProgramData/maclab/runs/$ready_id/helpers" "$mock_root/scp-commands") -eq 1 ]]
+assert_file_contains "$mock_root/scp-commands" \
+  " -- $MACLAB_HOME/libexec/guest/windows/bridge-client.ps1 $MACLAB_HOME/libexec/guest/windows/install-artifact.ps1 "
 for helper in bridge-client.ps1 install-artifact.ps1; do
   assert_file_contains "$mock_root/scp-commands" \
     "$MACLAB_HOME/libexec/guest/windows/$helper"
@@ -478,9 +500,10 @@ done
 expect_exit 1 /usr/bin/grep -Eq 'C:/ProgramData/maclab/[A-Za-z-]+\.ps1' "$mock_root/scp-commands"
 ready_file=$(state_path "$ready_id")
 ready_result=$(result_for "$ready_id")
-assert_file_contains "$mock_root/scp-commands" "$MACLAB_HOME/libexec/guest/windows/prove-image.ps1"
-proof_script="C:\\ProgramData\\maclab\\runs\\$ready_id\\prove-image.ps1"
-[[ $(<"$mock_root/windows-argv-lines") == *$'\n-File\n'"$proof_script"$'\n'* ]]
+# Sampling runs inside the verified interactive task. The host still pulls
+# and decodes the captured image, without pushing or running another script.
+expect_exit 1 /usr/bin/grep -Fq 'prove-image.ps1' "$mock_root/scp-commands" "$mock_root/windows-argv-lines"
+assert_file_contains "$mock_root/scp-commands" "C:/ProgramData/maclab/runs/$ready_id/readiness.png"
 [[ -f "$ready_result/windows-pixel-variance.stderr.log" ]]
 /usr/bin/jq -e '
   .status == "running" and .clone_type == "full" and .architecture == "arm64"
@@ -537,9 +560,14 @@ expect_exit 1 /usr/bin/grep -Eqv -- '^-T fusion list$' "$mock_root/vmrun-command
 # Replacing the clone directory with a same-named one does not transfer
 # ownership. Refuse even a power query until the original is restored.
 directory_id=$(jq -ce .fusion_directory "$ready_file")
+start_time=$(jq -ce .start_requested_at "$ready_file")
 update_state "$ready_id" 'del(.fusion_directory)'
 expect_exit 2 exuvia down --run-id "$ready_id"
-update_state "$ready_id" ".fusion_directory = $directory_id"
+# Removing the request timestamp must not downgrade a current clone to a
+# historical one, even if its other timestamps and full-clone marker remain.
+update_state "$ready_id" 'del(.start_requested_at)'
+expect_exit 2 exuvia down --run-id "$ready_id"
+update_state "$ready_id" ".fusion_directory = $directory_id | .start_requested_at = $start_time"
 mv "${ready_vmx:h}" "$temp/held-vm"
 mkdir "${ready_vmx:h}"
 print -r -- replacement > "$ready_vmx"
@@ -576,8 +604,7 @@ done
 
 install_id=windows-install
 new_run_for windows "$install_id" >/dev/null
-mock_platform_owner windows "$install_id"
-update_state "$install_id" '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at'
+exuvia up --run-id "$install_id" >/dev/null
 : > "$mock_root/scp-commands"
 : > "$mock_root/ssh-windows-commands"
 expect_exit 2 exuvia install --run-id "$install_id" --artifact "$exe" --app-name MaclabFixture
@@ -770,10 +797,9 @@ for fault in MOCK_WINDOWS_SECRET_TYPE_FAIL MOCK_WINDOWS_WRONG_SECRET_ACK; do
   unsafe_id="windows-$fault"
   : > "$mock_root/windows-secret-clear-argv"
   new_run_for windows "$unsafe_id" >/dev/null
-  update_state "$unsafe_id" '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at |
-    .windows_app = "MaclabFixture" | .windows_hwnd = "0x00123456" | .windows_window_title = "Maclab Fixture"'
+  exuvia up --run-id "$unsafe_id" >/dev/null
+  update_state "$unsafe_id" '.windows_app = "MaclabFixture" | .windows_hwnd = "0x00123456" | .windows_window_title = "Maclab Fixture"'
   unsafe_result=$(result_for "$unsafe_id")
-  prepare_mock_windows_vm "$unsafe_id"
   exuvia ui --run-id "$unsafe_id" -- see --app MaclabFixture --window-title 'Maclab Fixture' --path 'C:\Temp\fixture.png' --json > "$unsafe_result/evidence/login-form.json"
   expect_exit 2 env "$fault=1" \
     "$MACLAB_HOME/bin/exuvia" secret type --run-id "$unsafe_id" --name fixture.password \
@@ -788,9 +814,8 @@ done
 # Unprovable clearing still requires teardown and blocks a passing report.
 stale_id=windows-stale-secret
 new_run_for windows "$stale_id" >/dev/null
-update_state "$stale_id" '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at |
-  .windows_app = "MaclabFixture" | .windows_hwnd = "0x00123456" | .windows_window_title = "Maclab Fixture"'
-prepare_mock_windows_vm "$stale_id"
+exuvia up --run-id "$stale_id" >/dev/null
+update_state "$stale_id" '.windows_app = "MaclabFixture" | .windows_hwnd = "0x00123456" | .windows_window_title = "Maclab Fixture"'
 exuvia ui --run-id "$stale_id" -- see --app MaclabFixture --window-title 'Maclab Fixture' --path 'C:\Temp\fixture.png' --json > "$(result_for "$stale_id")/evidence/login-form.json"
 field=(--run-id "$stale_id" --app MaclabFixture --snapshot evidence/login-form.json --element-id PasswordInput)
 exuvia secret type --name fixture.password "${field[@]}" >/dev/null
@@ -804,8 +829,7 @@ expect_exit 2 exuvia finish --run-id "$stale_id" --status PASS --summary Unsafe
 # Non-secret collection retains the expected baseline Windows diagnostic set.
 diagnostic_id=windows-diagnostics
 new_run_for windows "$diagnostic_id" >/dev/null
-mock_platform_owner windows "$diagnostic_id"
-update_state "$diagnostic_id" '.ip = "192.0.2.20" | .status = "running"'
+exuvia up --run-id "$diagnostic_id" >/dev/null
 diagnostic_result=$(result_for "$diagnostic_id")
 exuvia collect --run-id "$diagnostic_id" --app MaclabFixture >/dev/null
 for relative in logs/windows-version.json logs/processes.json logs/listening-ports.txt \

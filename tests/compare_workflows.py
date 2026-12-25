@@ -36,15 +36,13 @@ def checkout(work, name, tree):
     return path
 
 
-def sample(tree, env, count=False, handoff=None):
+def sample(tree, env, count=False, retry_ssh=False):
     command = ["/bin/zsh", str(ROOT / "tests/benchmark_workflow.zsh"), "--include-x64"]
     if count:
         command.append("--count-jq")
-    if handoff:
-        stage, destination = handoff
-        command.extend(["--handoff-after", stage, str(tree), str(destination)])
-    else:
-        command.append(str(tree))
+    if retry_ssh:
+        command.append("--retry-ssh")
+    command.append(str(tree))
     data = subprocess.check_output(command, env=env, text=True)
     rows = list(csv.DictReader(data.splitlines(), delimiter="\t"))
     if [(row["platform"], row["stage"]) for row in rows] != [
@@ -63,22 +61,40 @@ def fixtures(work, baseline):
     return trees, env
 
 
-def check_handoffs(trees, env):
-    for (first, second), direction in ((trees, "baseline → current"), (trees[::-1], "current → baseline")):
-        for stage in ("create", "start", "timeline"):
-            sample(first, env, handoff=(stage, second))
-            print(f"PASS {direction} after {stage} on {len(PROFILES)} profiles", flush=True)
+def check_migration(trees, env):
+    baseline, current = trees
+    for stage in ("create", "start", "timeline"):
+        profiles = subprocess.check_output(
+            ["/bin/zsh", ROOT / "tests/benchmark_workflow.zsh", "--include-x64",
+             "--migrate-after", stage, baseline, current], env=env, text=True,
+        ).splitlines()
+        if tuple(profiles) != PROFILES:
+            raise ValueError(f"Incomplete migration after {stage}: {profiles}")
+        print(f"PASS shell → Rust after {stage} on {len(profiles)} profiles, including repeat cleanup",
+              flush=True)
 
 
-def compare(trees, env, samples):
+def compare(trees, env, samples, retry_ssh=False):
     # Instrumented runs count controller jq processes and warm the cache.
     # No counter, Git checkout or compilation is inside a timed interval.
     counts = {tree.name: sample(tree, env, count=True) for tree in trees}
+    if retry_ssh:
+        # Compare each controller with its own immediate-readiness control.
+        # Only the failed SSH probe may add work, once in start and its total.
+        for tree in trees:
+            retries = sample(tree, env, count=True, retry_ssh=True)
+            for row, control in zip(retries, counts[tree.name]):
+                expected = control.copy()
+                if row["stage"] in ("start", "total"):
+                    expected["ssh"] = str(int(control["ssh"]) + 1)
+                if row != expected:
+                    raise ValueError(f"Unexpected retry counts in {tree.name}: {row} vs {expected}")
+            counts[tree.name] = retries
     results = {tree.name: [] for tree in trees}
     for index in range(samples):
         print(f"Measuring pair {index + 1}/{samples}", file=sys.stderr)
         for tree in trees:
-            trial = sample(tree, env)
+            trial = sample(tree, env, retry_ssh=retry_ssh)
             for row, expected in zip(trial, counts[tree.name]):
                 if any(row[key] != expected[key] for key in ("ssh", "scp")):
                     raise ValueError(f"Unstable transport counts in {tree.name}: {row}")
@@ -87,6 +103,8 @@ def compare(trees, env, samples):
 
     for i, row in enumerate(counts["before"]):
         result = {"platform": row["platform"], "stage": row["stage"]}
+        if retry_ssh:
+            result["scenario"] = "first-ssh-probe-fails"
         for name, trials in results.items():
             times = [float(trial[i]["ms"]) for trial in trials]
             q1, median, q3 = statistics.quantiles(times, n=4, method="inclusive")
@@ -101,11 +119,13 @@ def main():
     parser.add_argument("baseline", type=Path, help="trusted, runnable previous checkout")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--samples", type=int, default=12, help="timed pairs, alternating order")
-    mode.add_argument("--handoffs", action="store_true", help="check both upgrade directions without timing")
+    mode.add_argument("--migration", action="store_true", help="check one-way recovery of shell runs")
+    parser.add_argument("--retry-ssh", action="store_true",
+                        help="fail only the first SSH readiness probe on every profile")
     parser.add_argument("--json", action="store_true", help="include all timings in milliseconds")
     args = parser.parse_args()
-    if args.handoffs and args.json:
-        parser.error("--json requires timed samples")
+    if args.migration and (args.json or args.retry_ssh):
+        parser.error("--json and --retry-ssh require timed samples")
     if args.samples < 2:
         parser.error("quartiles require at least two samples")
     for tree in (args.baseline, ROOT):
@@ -113,13 +133,15 @@ def main():
             parser.error(f"not an Exuvia checkout: {tree}")
     with tempfile.TemporaryDirectory(prefix="exuvia-compare-") as directory:
         trees, env = fixtures(Path(directory).resolve(), args.baseline.resolve())
-        if args.handoffs:
-            check_handoffs(trees, env)
+        if args.migration:
+            check_migration(trees, env)
             return
-        rows = list(compare(trees, env, args.samples))
+        rows = list(compare(trees, env, args.samples, retry_ssh=args.retry_ssh))
     if args.json:
         print(json.dumps(rows, indent=2))
         return
+    if args.retry_ssh:
+        print("First SSH readiness probe fails once per guest")
     print("profile      stage       old ms    new ms  speedup   jq old/new  ssh old/new  scp old/new")
     for row in rows:
         a, b = row["before"], row["after"]

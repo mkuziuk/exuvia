@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use super::{Deadline, poll};
+use crate::lifecycle::{Deadline, poll};
 use crate::{
     Error, Outcome, Result, Run, atomic_write, env_or, pins, safe_relative, timeline, workflow,
     write_json,
@@ -10,7 +10,7 @@ use crate::{
 
 const ID: &[&str] = &["/usr/bin/id", "-u", "admin"];
 
-pub fn linux_ui() -> String {
+pub fn ui_path() -> String {
     env_or("MACLAB_LINUX_UI", "/usr/local/bin/maclab-linux-ui")
 }
 
@@ -36,9 +36,9 @@ fn session_env(uid: u64) -> Vec<String> {
     ]
 }
 
-pub fn linux_env(run: &Run) -> Result<Vec<String>> {
-    let uid = match run.state()?.get("desktop_uid") {
-        Some(id) => checked_uid(id.as_u64())?,
+pub fn desktop_env(run: &Run) -> Result<Vec<String>> {
+    let uid = match run.state()?.desktop_uid {
+        Some(id) => checked_uid(Some(id))?,
         None => desktop_uid(run)?,
     };
     Ok(session_env(uid))
@@ -78,47 +78,58 @@ fn session_valid(properties: &str) -> bool {
     lines.len() == REQUIRED.len() && REQUIRED.iter().all(|field| lines.contains(field))
 }
 
-fn session(run: &Run, uid: u64) -> Result<()> {
+fn session(run: &Run) -> Result<u64> {
+    // One SSH connection per attempt. NUL separates the UID, GDM and raw
+    // listing, queried ID and properties. Recheck the selection on the host.
+    const PROBE: &str = concat!(
+        r#"uid=$(/usr/bin/id -u admin) || exit 10; printf '%s\000' "$uid"; "#,
+        "/usr/bin/systemctl is-active gdm3 || exit 11; ",
+        r#"list=$(/usr/bin/loginctl list-sessions --no-legend --no-pager); rc=$?; "#,
+        r#"printf '%s\000' "$list"; [ "$rc" = 0 ] || exit 12; "#,
+        r#"id=$(printf '%s\n' "$list" | /usr/bin/awk -v uid="$uid" '"#,
+        r#"$3=="admin" && $4=="seat0" { n++; if ($2==uid) id=$1 } "#,
+        r#"END { if (n==1 && id ~ /^[A-Za-z0-9]+$/) print id }') || exit 12; "#,
+        r#"[ -n "$id" ] || exit 12; printf '%s\000' "$id"; "#,
+        r#"exec /usr/bin/loginctl show-session "$id" --property=Name --property=Seat "#,
+        "--property=Active --property=Remote --property=State --property=Type",
+    );
     let seconds = run.config.session_timeout()?;
+    let mut uid = None;
     let mut probe = String::new();
+    let mut queried = String::new();
     let mut properties = String::new();
     let ready = poll(seconds, |deadline| {
-        let (code, output) = deadline.probe(run, &["/bin/sh", "-c",
-            "/usr/bin/systemctl is-active gdm3 && /usr/bin/loginctl list-sessions --no-legend --no-pager"])?;
-        probe = output;
-        properties.clear();
+        let (code, output) = deadline.probe(run, &["/bin/sh", "-c", PROBE])?;
+        if code == 255 && output.is_empty() && uid.is_some() {
+            // A dropped SSH connection supplies no newer session evidence.
+            return Ok(false);
+        }
+        let mut fields = output.splitn(4, '\0');
+        let observed = checked_uid(fields.next().and_then(|raw| raw.parse().ok()))?;
+        // Keep the first resolved identity through a slow autologin.
+        let expected = *uid.get_or_insert(observed);
+        probe = fields.next().unwrap_or_default().into();
+        queried = fields.next().unwrap_or_default().into();
+        properties = fields.next().unwrap_or_default().into();
         let Some(listing) = probe.strip_prefix("active\n").filter(|_| code == 0) else {
             return Ok(false);
         };
-        let Some(id) = admin_session(listing, uid) else {
-            return Ok(false);
-        };
-        let (code, output) = deadline.probe(
-            run,
-            &[
-                "/usr/bin/loginctl",
-                "show-session",
-                id,
-                "--property=Name",
-                "--property=Seat",
-                "--property=Active",
-                "--property=Remote",
-                "--property=State",
-                "--property=Type",
-            ],
-        )?;
-        properties = output;
-        Ok(code == 0 && session_valid(&properties))
+        Ok(observed == expected
+            && admin_session(listing, expected) == Some(queried.as_str())
+            && session_valid(&properties))
     })?;
 
-    let (gdm, listing) = probe.split_once('\n').unwrap_or((&probe, ""));
-    let id = admin_session(listing, uid);
     if !ready {
+        let (gdm, listing) = probe.split_once('\n').unwrap_or((&probe, ""));
         let note = format!(
             "waited {seconds}s for the admin seat0 X11 session\nsystemctl is-active gdm3: {}\nloginctl list-sessions:\n{}\nloginctl show-session {}:\n{}\n",
             or_none(gdm),
             or_none(listing),
-            id.unwrap_or("<none matched admin/seat0>"),
+            if queried.is_empty() {
+                "<none matched admin/seat0>"
+            } else {
+                &queried
+            },
             if properties.is_empty() {
                 "<not queried>"
             } else {
@@ -135,14 +146,16 @@ fn session(run: &Run, uid: u64) -> Result<()> {
             "GDM did not become active"
         }));
     }
+    let uid = checked_uid(uid)?;
     write_json(
         &run.results()?.join("linux-session-ready.json"),
         &json!({
-            "session_id":id, "user":"admin", "uid":uid, "seat":"seat0",
+            "session_id":queried, "user":"admin", "uid":uid, "seat":"seat0",
             "active":true, "remote":false, "state":"active", "type":"x11"
         }),
     )?;
-    run.update(json!({"desktop_uid":uid}))
+    run.edit(|s| s.desktop_uid = Some(uid))?;
+    Ok(uid)
 }
 
 fn or_none(text: &str) -> &str {
@@ -164,7 +177,7 @@ fn healthy(raw: &str) -> bool {
 }
 
 fn stack(run: &Run, env: &[String]) -> Result<()> {
-    let ui = linux_ui();
+    let ui = ui_path();
     // Keep the command outside the shell source. Its path may contain spaces.
     let argv = with_env(
         env,
@@ -294,7 +307,7 @@ fn os_version(raw: &str) -> String {
     }
 }
 
-pub fn linux_readiness(run: &Run) -> Result<String> {
+pub fn readiness(run: &Run) -> Result<crate::lifecycle::Guest> {
     if run.linux_x64 {
         let probe = Deadline::new(run.config.session_timeout()?)
             .output(run, &["/usr/local/libexec/maclab/check-linux-x64"])?;
@@ -307,9 +320,7 @@ pub fn linux_readiness(run: &Run) -> Result<String> {
             ));
         }
     }
-    let uid = desktop_uid(run)?;
-    let env = session_env(uid);
-    session(run, uid)?;
+    let env = session_env(session(run)?);
     stack(run, &env)?;
     capture(run, &env)?;
     let output = Deadline::new(run.config.session_timeout()?).output(
@@ -342,7 +353,13 @@ pub fn linux_readiness(run: &Run) -> Result<String> {
             "Linux guest architecture was not {expected}"
         )));
     }
-    Ok(os_version(release))
+    Ok(crate::lifecycle::Guest {
+        architecture: architecture.into(),
+        guest_version: os_version(release),
+        guest_session: Some("x11"),
+        ui_driver_version: None,
+        fusion: None,
+    })
 }
 
 pub fn blocked_evidence(run: &Run, index: u64) -> Result<()> {
@@ -351,7 +368,7 @@ pub fn blocked_evidence(run: &Run, index: u64) -> Result<()> {
             "post-launch evidence requires a non-secret run",
         ));
     }
-    let env = linux_env(run)?;
+    let env = desktop_env(run)?;
     let remote = format!("/tmp/maclab-post-launch-blocked-{index}.png");
     let screenshot = format!("evidence/post-launch-blocked-{index}.png");
     let windows = format!("evidence/post-launch-blocked-{index}-windows.json");
@@ -368,7 +385,7 @@ pub fn blocked_evidence(run: &Run, index: u64) -> Result<()> {
         && inspect(&["/usr/bin/scrot", "--overwrite", &remote]).is_some()
         && workflow::pull_png(run, &remote, &png, None).is_ok();
     let list_ok = !list.try_exists()?
-        && inspect(&[&linux_ui(), "windows", "--json"])
+        && inspect(&[&ui_path(), "windows", "--json"])
             .and_then(|output| serde_json::from_slice::<Value>(&output.stdout).ok())
             .filter(|value| value["success"] == true && value["data"]["applications"].is_array())
             .is_some_and(|value| write_json(&list, &value).is_ok());

@@ -2,43 +2,19 @@
 
 use std::path::Path;
 
-use serde_json::json;
-
 use crate::{
-    Backend, Error, Outcome, Platform, Result, Run, StagedArtifact, atomic_write, env_or, now,
+    Backend, Error, InstallReceipt, Platform, Result, Run, StagedArtifact, atomic_write, env_or,
     safe_name, safe_relative, transport, workflow,
 };
 
 const STAGING: &str = "/tmp/maclab-artifacts";
 
-pub fn install(run: &Run, artifact: StagedArtifact, app_name: &str) -> Result<String> {
+pub fn install(run: &Run, artifact: StagedArtifact, app_name: &str) -> Result<InstallReceipt> {
     match run.platform {
         Platform::Macos => macos(run, artifact, app_name),
         Platform::Linux => linux(run, artifact, app_name),
         Platform::Windows => Err(Error::blocked("unsupported installer target")),
     }
-}
-
-fn record_install(
-    run: &Run,
-    staged: StagedArtifact,
-    token: &str,
-    architecture: &str,
-) -> Result<()> {
-    let mut metadata = json!({
-        "artifact_architecture": architecture,
-        "installed_app": token,
-        "installed_at": now(),
-    });
-    if run.linux_x64 {
-        metadata["x64_emulated_smoke"] = true.into();
-    }
-    staged.publish(run, metadata)?;
-    run.event(
-        "Artifact installed",
-        "Transferred and installed the supplied application artifact in the guest.",
-        Outcome::Pass,
-    )
 }
 
 fn stage(run: &Run, staged: &mut StagedArtifact, extension: &str) -> Result<(String, String)> {
@@ -64,7 +40,7 @@ fn stage(run: &Run, staged: &mut StagedArtifact, extension: &str) -> Result<(Str
 }
 
 fn execute(run: &Run, staged: &StagedArtifact, args: &[&str]) -> Result<String> {
-    let output = staged.invoke(run, args)?;
+    let output = staged.invoke(run, || transport::output(run, args, None))?;
     let log_file = safe_relative(run.results()?, "install/install.txt")?;
     // Diagnostics are evidence, never a source of installation tokens.
     let mut log = output.stdout;
@@ -82,7 +58,7 @@ fn execute(run: &Run, staged: &StagedArtifact, args: &[&str]) -> Result<String> 
     String::from_utf8(log).map_err(|_| Error::blocked("installer returned invalid UTF-8"))
 }
 
-fn macos(run: &Run, mut staged: StagedArtifact, app_name: &str) -> Result<String> {
+fn macos(run: &Run, mut staged: StagedArtifact, app_name: &str) -> Result<InstallReceipt> {
     let extension = match staged
         .payload
         .extension()
@@ -126,8 +102,16 @@ fn macos(run: &Run, mut staged: StagedArtifact, app_name: &str) -> Result<String
             "macOS installer did not identify one installed application",
         ));
     }
-    record_install(run, staged, token, mach_architecture(&output))?;
-    Ok(output)
+    staged.publish(
+        run,
+        InstallReceipt {
+            token: token.to_owned(),
+            architecture: mach_architecture(&output).to_owned(),
+            artifact_type: None,
+            x64_emulated: None,
+            output,
+        },
+    )
 }
 
 fn mach_architecture(output: &str) -> &'static str {
@@ -195,7 +179,7 @@ impl LinuxPackage {
     }
 }
 
-fn linux(run: &Run, mut staged: StagedArtifact, app_name: &str) -> Result<String> {
+fn linux(run: &Run, mut staged: StagedArtifact, app_name: &str) -> Result<InstallReceipt> {
     let package = LinuxPackage::from_path(&staged.payload)?;
     let extension = match package {
         LinuxPackage::Deb => "deb",
@@ -227,8 +211,16 @@ fn linux(run: &Run, mut staged: StagedArtifact, app_name: &str) -> Result<String
             "Linux installer returned an incompatible artifact architecture",
         ));
     }
-    record_install(run, staged, token, architecture)?;
-    Ok(output)
+    staged.publish(
+        run,
+        InstallReceipt {
+            token: token.to_owned(),
+            architecture: architecture.to_owned(),
+            artifact_type: None,
+            x64_emulated: run.linux_x64.then_some(true),
+            output,
+        },
+    )
 }
 
 #[cfg(test)]

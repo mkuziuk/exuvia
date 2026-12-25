@@ -2,11 +2,14 @@
 //! vmcli power state and Fusion's list prove different facts during recovery.
 use super::{Fusion, append_log};
 use crate::{
-    Backend, Error, Platform, Result, Run, checked_path,
+    Backend, Error, Platform, Result, Run, Status, checked_path,
     run::{checked_identity, directory_id, legacy_clone_confirmation},
-    safe_relative, transport,
+    safe_relative,
+    state::RunState,
+    transport,
 };
-use serde_json::{Value, json};
+#[cfg(test)]
+use serde_json::json;
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
@@ -29,7 +32,7 @@ pub fn recorded_vmx(run: &Run, cleanup: bool) -> Result<PathBuf> {
     destination(run, cleanup).map(|(vmx, _)| vmx)
 }
 
-fn destination(run: &Run, cleanup: bool) -> Result<(PathBuf, Value)> {
+fn destination(run: &Run, cleanup: bool) -> Result<(PathBuf, RunState)> {
     run.config.validate_state_root()?;
     let state = run.state()?;
     let invalid = || {
@@ -44,21 +47,27 @@ fn destination(run: &Run, cleanup: bool) -> Result<(PathBuf, Value)> {
     let vm = checked_identity(&state, run.platform, &run.id, cleanup)?.vm;
     let dir = safe_relative(&run.config.state, &format!("vms/windows/{}", run.id))?;
     let vmx = safe_relative(&dir, &format!("{vm}.vmx"))?;
-    if state["vm_dir"] != checked_path(&dir)? || state["vmx_path"] != checked_path(&vmx)? {
+    if state.vm_dir.as_deref() != Some(checked_path(&dir)?)
+        || state.vmx_path.as_deref() != Some(checked_path(&vmx)?)
+    {
         return Err(invalid());
     }
     if dir.try_exists()? {
         let metadata = dir.symlink_metadata()?;
-        let matches = match state.get("fusion_directory") {
+        let matches = match state.fusion_directory.as_ref() {
             Some(id) => *id == directory_id(&metadata),
             // Older controllers did not persist device/inode pairs. A new
             // controller has to record one when it leaves preflight.
-            None => state["status"] == "created" || state.get("start_requested_at").is_none(),
+            None => {
+                state.status == Status::Created
+                    || (state.recovery_only && state.start_requested_at.is_none())
+            }
         };
         if !metadata.is_dir()
             || !matches
             || state
-                .get("fusion_delete_directory")
+                .fusion_delete_directory
+                .as_ref()
                 .is_some_and(|id| *id != directory_id(&metadata))
         {
             return Err(Error::blocked(
@@ -69,12 +78,12 @@ fn destination(run: &Run, cleanup: bool) -> Result<(PathBuf, Value)> {
     Ok((vmx, state))
 }
 
-fn clone_confirmed(state: &Value) -> bool {
+fn clone_confirmed(state: &RunState) -> bool {
     // A successful mkdir proves only that we reserved a directory. A failed
     // clone can leave a VMX created by somebody else inside it. The shell
     // wrote its VM start timestamp only after confirming the clone.
     if matches!(
-        state["blocked_reason"].as_str(),
+        state.blocked_reason.as_deref(),
         Some(
             "Fusion could not create the authorized full Windows clone"
                 | "Fusion clone did not produce the recorded run-owned VMX"
@@ -82,10 +91,10 @@ fn clone_confirmed(state: &Value) -> bool {
     ) {
         return false;
     }
-    if let Some(kind) = state.get("clone_type") {
+    if let Some(kind) = state.clone_type.as_deref() {
         return kind == "full";
     }
-    state.get("fusion_directory").is_none() && legacy_clone_confirmation(state)
+    state.fusion_directory.is_none() && legacy_clone_confirmation(state)
 }
 
 /// Exclusive mkdir wins the destination before any transition that could
@@ -102,10 +111,7 @@ pub(super) fn reserve(run: &Run, vmx: &Path, startup: crate::lifecycle::Startup)
         .mode(0o700)
         .create(parent)?;
     let (recorded, state) = destination(run, false)?;
-    if recorded != vmx
-        || state.get("clone_type").is_some()
-        || state.get("fusion_directory").is_some()
-    {
+    if recorded != vmx || state.clone_type.is_some() || state.fusion_directory.is_some() {
         return Err(Error::blocked(
             "Windows destination changed or already records a clone",
         ));
@@ -117,7 +123,7 @@ pub(super) fn reserve(run: &Run, vmx: &Path, startup: crate::lifecycle::Startup)
     })?;
     let handle = open_directory(dir)?;
     let id = directory_id(&handle.metadata()?);
-    if let Err(error) = run.begin_with(startup, json!({"fusion_directory": &id})) {
+    if let Err(error) = run.begin_with(startup, |s| s.fusion_directory = Some(id.clone())) {
         // No clone command was issued. Remove only our empty reservation.
         if dir
             .symlink_metadata()
@@ -188,7 +194,7 @@ impl Fusion<'_> {
 
     fn stop(&self, run: &Run, vmx: &Path, log: &Path) -> Result<()> {
         let limit = Duration::from_secs(run.config.vm_timeout().unwrap_or(30).min(30));
-        if run.state()?["ip"].as_str().is_some_and(|ip| !ip.is_empty()) && self.has_process(vmx)? {
+        if run.state()?.ip.is_some_and(|ip| !ip.is_empty()) && self.has_process(vmx)? {
             let _ = transport::output(
                 run,
                 &[
@@ -323,7 +329,7 @@ pub fn down(run: &Run, keep: bool) -> Result<()> {
         crate::lock::require_owner(run)?;
         // Recursive deletion can remove the VMX before the last disk file.
         // Only this exact directory has passed the power and process proofs.
-        run.update(json!({"fusion_delete_directory":original}))?;
+        run.edit(|s| s.fusion_delete_directory = Some(original.clone()))?;
         verify()?;
         fs::remove_dir_all(dir)?;
     } else if keep {
@@ -333,11 +339,11 @@ pub fn down(run: &Run, keep: bool) -> Result<()> {
         let original = directory_id(&directory.metadata()?);
         let (recorded, state) = destination(run, true)?;
         let resuming =
-            clone_confirmed(&state) && state.get("fusion_delete_directory") == Some(&original);
+            clone_confirmed(&state) && state.fusion_delete_directory.as_ref() == Some(&original);
         // Without proof of an interrupted deletion, only a fresh, empty
         // reservation that never acquired a VMX can be removed.
-        let unused = state.get("fusion_directory") == Some(&original)
-            && state.get("clone_type").is_none()
+        let unused = state.fusion_directory.as_ref() == Some(&original)
+            && state.clone_type.is_none()
             && fs::read_dir(dir)?.next().is_none();
         if recorded != vmx
             || !(resuming || unused)
@@ -373,21 +379,32 @@ mod tests {
     #[test]
     fn a_reserved_directory_is_not_clone_confirmation() {
         let at = "2026-01-01T00:00:00Z";
-        assert!(!clone_confirmed(
-            &json!({"identity_schema":2,"started_at":at})
-        ));
-        assert!(clone_confirmed(&json!({"vm_start_at":at})));
-        assert!(clone_confirmed(&json!({"ready_at":at})));
-        for mut state in [
-            json!({"start_requested_at":at,"vm_start_at":at}),
-            json!({"fusion_directory":{"dev":"1","ino":"2"},"vm_start_at":at}),
-        ] {
+        let mut old = RunState::for_test();
+        old.recovery_only = true;
+        assert!(!clone_confirmed(&old));
+        old.vm_start_at = Some(at.into());
+        assert!(clone_confirmed(&old));
+        old.vm_start_at = None;
+        old.ready_at = Some(at.into());
+        assert!(clone_confirmed(&old));
+        old.fusion_directory = Some(crate::state::DirectoryId {
+            dev: "1".into(),
+            ino: "2".into(),
+        });
+        let mut current = RunState::for_test();
+        current.vm_start_at = Some(at.into());
+        assert!(!clone_confirmed(&current));
+        current.start_requested_at = Some(at.into());
+        for mut state in [old, current] {
             assert!(!clone_confirmed(&state));
             for kind in [json!(null), json!(false), json!("linked"), json!("FULL")] {
-                state["clone_type"] = kind;
-                assert!(!clone_confirmed(&state));
+                let mut raw = json!(&state);
+                raw["clone_type"] = kind;
+                assert!(
+                    !serde_json::from_value::<RunState>(raw).is_ok_and(|s| clone_confirmed(&s))
+                );
             }
-            state["clone_type"] = json!("full");
+            state.clone_type = Some("full".into());
             assert!(clone_confirmed(&state));
         }
     }

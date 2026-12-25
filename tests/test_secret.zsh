@@ -11,25 +11,17 @@ export MACLAB_TARGETS_FILE="$MACLAB_HOME/config/targets.local.json"
 new_form() {
   platform=$1
   id=$(new_run_for "$platform" "$2")
-  mock_platform_owner "$platform" "$id"
   record=$(state_path "$id")
   result=$(result_for "$id")
-  jq '.status="running" | .ready_at=.started_at | .ip="192.0.2.20" |
-      if .platform=="windows" then .windows_app="Fixture" | .windows_hwnd="42" | .windows_window_title="Fixture" else . end' \
-    "$record" > "$record.tmp"
-  mv "$record.tmp" "$record"
   case "$platform" in
     macos) export MACLAB_SSH_BIN="$MACLAB_HOME/tests/mocks/ssh" ;;
     linux) export MACLAB_SSH_BIN="$MACLAB_HOME/tests/mocks/ssh-linux" ;;
     windows) export MACLAB_SSH_BIN="$MACLAB_HOME/tests/mocks/ssh-windows" ;;
   esac
+  exuvia up --run-id "$id" >/dev/null
   if [[ "$platform" == windows ]]; then
-    local vmx=$(jq -r .vmx_path "$record")
-    mkdir -p "${vmx:h}"
-    : > "$vmx"
-    print -r -- "$vmx" >> "$mock_root/vmcli-powered"
-  else
-    jq -r .vm_name "$record" >> "$mock_root/vms"
+    jq '.windows_app="Fixture" | .windows_hwnd="42" | .windows_window_title="Fixture"' "$record" > "$record.tmp"
+    mv "$record.tmp" "$record"
   fi
   snapshot="$result/evidence/form.json"
   jq -cj -n '
@@ -70,6 +62,21 @@ for platform in macos linux windows; do
   expect_exit 2 exuvia secret clear --run-id "$id" --app Other --snapshot evidence/form.json --element-id ControlA
   assert_unsafe_deletion
 done
+
+# An invalid snapshot receipt must enter the safety path even when normal
+# run decoding fails. Never capture again or send an unbound clear.
+new_form linux invalid-snapshot-receipt
+enter_field ControlA
+jq '.secure_snapshot_sha256=42' "$record" > "$record.tmp"
+mv "$record.tmp" "$record"
+: > "$mock_root/ssh-commands"
+: > "$mock_root/security-args"
+expect_exit 2 clear_field ControlA
+jq -e '.secret_bearing and .secret_cleanup == "unsafe" and .status == "deleted"
+  and .outcome == "BLOCKED" and .secure_snapshot_sha256 == 42' "$record" >/dev/null
+[[ ! -e "$state/active/$platform" ]]
+expect_exit 1 exuvia report --run-id "$id" --status PASS --summary Unsafe
+[[ ! -s "$mock_root/security-args" && ! -s "$mock_root/ssh-commands" ]]
 
 # A valid second password element cannot attest to clearing the first.
 new_form macos other-field

@@ -5,6 +5,19 @@ root=${MOCK_MACLAB_ROOT:?}
 joined="$*"
 print -r -- "$joined" >> "$root/ssh-commands"
 [[ ${MOCK_SSH_FAIL:-0} != 1 ]] || exit 255
+if [[ ${MOCK_SSH_MISS_ONCE:-0} == 1 && ${argv[-1]:-} == /usr/bin/true ]]; then
+  [[ -s "$root/ssh-probes" ]] || { print -r -- miss > "$root/ssh-probes"; exit 255; }
+  print -r -- ready >> "$root/ssh-probes"
+fi
+
+mock_gdm_state() {
+  if [[ ${MOCK_LINUX_FAIL_GDM:-0} == 1 || -f "$root/gdm-starting" ]]; then
+    /bin/rm -f "$root/gdm-starting"
+    print -r -- inactive
+    return 1
+  fi
+  print -r -- active
+}
 
 if [[ "$joined" == *'type-secret.sh type'* ]]; then
   /bin/cat > "$root/secret-stdin"
@@ -27,25 +40,40 @@ elif [[ "$joined" == *'sha256sum /tmp/maclab-artifacts/'*'artifact.'* ]]; then
   else
     /usr/bin/shasum -a 256 "$root/linux-upload"
   fi
-elif [[ "$joined" == *'/usr/bin/id'*'-u'*'admin'* ]]; then
-  print -r -- 1000
-elif [[ "$joined" == *'loginctl'* && "$joined" == *'list-sessions'* ]]; then
-  if [[ "$joined" == *'systemctl'*'is-active'*'gdm3'* ]]; then
-    if [[ ${MOCK_LINUX_FAIL_GDM:-0} == 1 || -f "$root/gdm-starting" ]]; then
-      /bin/rm -f "$root/gdm-starting"
-      print -r -- inactive
-      exit 3
+elif [[ "$joined" == *'loginctl'*'show-session'* ]]; then
+  # Readiness sends one fixed command. Collection still asks for properties
+  # separately. Record the actual lookup even when the script is retried.
+  if [[ "$joined" == *'loginctl'*'list-sessions'* ]]; then
+    [[ "$joined" == *'/usr/bin/id -u admin'*'systemctl is-active gdm3'* ]] || exit 64
+    [[ ${MOCK_LINUX_FAIL_UID:-0} != 1 ]] || exit 10
+    desktop_uid=1000
+    if [[ ${MOCK_LINUX_CHANGED_UID:-0} == 1 && ! -e "$root/gdm-starting" ]]; then desktop_uid=1001; fi
+    printf '%s\000' "$desktop_uid"
+    mock_gdm_state || exit 11
+    if [[ ${MOCK_LINUX_DUPLICATE_SESSION:-0} == 1 ]]; then
+      printf '2 1000 admin seat0 tty2\n3 1000 admin seat0 tty3\000'
+      exit 12
     fi
-    print -r -- active
+    selected=2
+    [[ ${MOCK_LINUX_WRONG_SESSION:-0} != 1 ]] || selected=3
+    printf '%s\000%s\000' "2 $desktop_uid admin seat0 tty2" "$selected"
+    print -r -- "$selected" >> "$root/session-queries"
   fi
-  print -r -- '2 1000 admin seat0 tty2'
-  [[ ${MOCK_LINUX_DUPLICATE_SESSION:-0} != 1 ]] || print -r -- '3 1000 admin seat0 tty3'
-elif [[ "$joined" == *'loginctl'* && "$joined" == *'show-session'* ]]; then
   if [[ ${MOCK_LINUX_FAIL_SESSION:-0} == 1 ]]; then
     print -r -- $'Name=admin\nSeat=seat0\nActive=no\nRemote=no\nState=inactive\nType=wayland'
   else
     print -r -- $'Name=admin\nSeat=seat0\nActive=yes\nRemote=no\nState=active\nType=x11'
   fi
+elif [[ "$joined" == *'/usr/bin/id'*'-u'*'admin'* ]]; then
+  print -r -- 1000
+elif [[ "$joined" == *'loginctl'*'list-sessions'* ]]; then
+  # Earlier controllers combined GDM and listing only. Collection asks
+  # for the bare listing on all revisions.
+  if [[ "$joined" == *'systemctl'*'is-active'*'gdm3'* ]]; then
+    mock_gdm_state || exit 3
+  fi
+  print -r -- '2 1000 admin seat0 tty2'
+  [[ ${MOCK_LINUX_DUPLICATE_SESSION:-0} != 1 ]] || print -r -- '3 1000 admin seat0 tty3'
 elif [[ "$joined" == *'maclab-linux-ui'*'health'* ]]; then
   if [[ "$joined" == *'/usr/bin/test'*'XDG_RUNTIME_DIR/bus'*'xdpyinfo'* ]]; then
     [[ ${MOCK_LINUX_FAIL_DBUS:-0} != 1 ]] || exit 13

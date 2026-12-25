@@ -189,11 +189,16 @@ jq -e '.artifact_architecture == "x86_64" and .x64_emulated_smoke and .app_launc
 exuvia down --run-id x64-image >/dev/null
 
 new_translated unavailable
+: > "$mock_root/ssh-commands"
 MOCK_X64_RUNTIME_RESULT=unproved expect_exit 2 exuvia up --run-id unavailable
+expect_exit 1 /usr/bin/grep -q 'list-sessions' "$mock_root/ssh-commands"
 jq -e '.status == "deleted" and (.ready_at == null)' "$(state_path unavailable)" >/dev/null
 [[ ! -e "$state/active/linux" ]]
 new_translated invalid-guest
+: > "$mock_root/ssh-commands"
 exuvia up --run-id invalid-guest >/dev/null
+[[ $(/usr/bin/wc -l < "$mock_root/ssh-commands") -le 6 ]]
+[[ $(/usr/bin/grep -c check-linux-x64 "$mock_root/ssh-commands") == 1 ]]
 : > "$mock_root/ssh-commands"
 : > "$mock_root/scp-commands"
 MOCK_X64_BAD_TRANSFER=1 expect_exit 2 exuvia install --run-id invalid-guest --artifact "$temp/amd64.deb"

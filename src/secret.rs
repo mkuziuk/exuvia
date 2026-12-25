@@ -2,7 +2,8 @@
 //! argument, environment variable, state file, log, or error message.
 use crate::{
     Config, Error, Outcome, Platform, Result, Run, check_interrupted, collect, create, env_or,
-    lifecycle, now, safe_name, safe_relative, signals, tart, transport, video, windows,
+    lifecycle, linux, safe_name, safe_relative, signals, state::RunState, transport, video,
+    windows,
 };
 use serde_json::{Value, json};
 use std::io::{self, IsTerminal, Read, Write};
@@ -143,7 +144,7 @@ struct Field<'a> {
 impl<'a> Field<'a> {
     fn select(
         platform: Platform,
-        state: &Value,
+        state: &RunState,
         snapshot: &'a Value,
         app: &'a str,
         id: &'a str,
@@ -153,7 +154,7 @@ impl<'a> Field<'a> {
             Platform::Macos => &data["application_name"],
             Platform::Linux | Platform::Windows => &data["app"],
         };
-        if recipient != app || (platform == Platform::Windows && state["windows_app"] != app) {
+        if recipient != app {
             return Err(invalid_field());
         }
         let snapshot_id = data["snapshot_id"].as_str().ok_or_else(invalid_field)?;
@@ -182,7 +183,12 @@ impl<'a> Field<'a> {
         }
         let bounds = &element["bounds"];
         let hwnd = if platform == Platform::Windows {
-            let hwnd = windows::hwnd(&state["windows_hwnd"])?;
+            let recorded = state
+                .windows_hwnd
+                .as_ref()
+                .and_then(|v| v.as_deref())
+                .ok_or_else(invalid_field)?;
+            let hwnd = windows::checked_hwnd(recorded)?;
             let [window] = data["windows"]
                 .as_array()
                 .ok_or_else(invalid_field)?
@@ -191,7 +197,12 @@ impl<'a> Field<'a> {
                 return Err(invalid_field());
             };
             if title.is_empty()
-                || state["windows_window_title"] != title
+                || state.windows_app.as_ref().and_then(|v| v.as_deref()) != Some(app)
+                || state
+                    .windows_window_title
+                    .as_ref()
+                    .and_then(|v| v.as_deref())
+                    != Some(title)
                 || window["title"] != title
                 || windows::hwnd(&window["hwnd"])? != hwnd
                 || windows::hwnd(&element["window_hwnd"])? != hwnd
@@ -267,7 +278,7 @@ impl<'a> Field<'a> {
                 )?
             }
             Platform::Linux => {
-                let env = tart::linux_env(run)?;
+                let env = linux::desktop_env(run)?;
                 let helper = env_or(
                     "MACLAB_LINUX_SECRET_HELPER",
                     "/usr/local/libexec/maclab/type-secret.sh",
@@ -314,7 +325,7 @@ impl<'a> Field<'a> {
 
 fn unsafe_credential(run: &Run, reason: &str) -> Result<()> {
     // Disk or timeline errors must never strand a VM containing a value.
-    let _ = run.update(json!({"secret_cleanup":"unsafe", "secret_failure":reason}));
+    let _ = run.edit(|s| s.fail_credential(reason));
     let _ = run.event("Credential safety blocked", reason, Outcome::Blocked);
     lifecycle::down(run, false)?;
     check_interrupted()?;
@@ -328,32 +339,10 @@ fn clear(run: &Run, target: Option<&Field<'_>>) -> Result<()> {
     let attempt = || -> Result<()> {
         let field = target.ok_or_else(invalid_field)?;
         let id = field.identity();
-        let state = run.state()?;
-        if !crate::run::secret_bearing(&state)?
-            || !state["secret_pending_fields"]
-                .as_array()
-                .is_some_and(|ids| ids.iter().any(|v| v == &id))
-        {
-            return Err(invalid_field());
-        }
         // A killed controller cannot know whether the guest cleared the field.
-        run.update(json!({"secret_cleanup":"unconfirmed"}))?;
+        run.modify(|s| s.begin_clear(&id))?;
         field.send(run, None)?;
-        run.modify(|s| {
-            let fields = s["secret_pending_fields"]
-                .as_array_mut()
-                .ok_or_else(invalid_field)?;
-            fields.retain(|v| v != &id);
-            if fields.is_empty() {
-                s["secret_field_cleared_at"] = json!(now());
-                s["secret_cleanup"] = json!("safe");
-            } else {
-                s.as_object_mut()
-                    .ok_or_else(invalid_field)?
-                    .remove("secret_cleanup");
-            }
-            Ok(())
-        })
+        run.modify(|s| s.confirm_clear(&id))
     };
     if signals::cleanup(attempt).is_err() {
         return unsafe_credential(run, "The verified secure field could not be cleared");
@@ -363,7 +352,7 @@ fn clear(run: &Run, target: Option<&Field<'_>>) -> Result<()> {
 
 fn read_snapshot(
     run: &Run,
-    state: &Value,
+    state: &RunState,
     app: &str,
     snapshot: &str,
     element_id: &str,
@@ -389,9 +378,9 @@ fn read_snapshot(
         return Err(Error::usage("secret snapshot does not exist"));
     }
     let bytes = std::fs::read(path).map_err(|_| invalid_field())?;
-    if state.get("install_pending").is_some()
-        || state.get("launch_token") == Some(&Value::Null)
-        || state["secure_snapshot_sha256"] != crate::sha256(bytes.trim_ascii_end())
+    if state.install_pending.is_some()
+        || state.launch_token == Some(None)
+        || state.secure_snapshot_sha256.as_deref() != Some(&crate::sha256(bytes.trim_ascii_end()))
     {
         return Err(Error::blocked(
             "capture a fresh secure form for the current application",
@@ -428,9 +417,10 @@ pub fn action(
     let snapshot = snapshot?;
     let field = Field::select(run.platform, &state, &snapshot, app, element_id)?;
     validate_name(name)?;
-    let service = service(state["secret_scope"].as_str().unwrap_or_default())?;
-    crate::run::secret_bearing(&state)?; // Fail closed on a malformed omission policy.
-    if crate::run::untracked_credential(&state) {
+    let scope = state.secret_scope.as_deref();
+    let service = service(scope.unwrap_or_default())?;
+    state.secret_bearing()?; // Fail closed on a malformed omission policy.
+    if state.untracked_credential() {
         return Err(Error::blocked(
             "earlier credential fields are unknown. Use cleanup to delete this guest",
         ));
@@ -442,31 +432,8 @@ pub fn action(
     // A previous clear cannot attest to a new entry. Persist this marker
     // before starting SSH so a crash permits only teardown, never a pass.
     check_interrupted()?;
-    run.modify(|state| {
-        state["secret_bearing"] = json!(true);
-        state["secret_cleanup"] = json!("unconfirmed");
-        if state.get("secret_pending_fields").is_none() {
-            state["secret_pending_fields"] = json!([]);
-        }
-        let fields = state["secret_pending_fields"]
-            .as_array_mut()
-            .ok_or_else(invalid_field)?;
-        let target = json!(field.identity());
-        if !fields.contains(&target) {
-            fields.push(target);
-        }
-        if let Some(record) = state.as_object_mut() {
-            record.remove("secret_field_cleared_at");
-        }
-        if state.get("secret_uses").is_none() {
-            state["secret_uses"] = json!([]);
-        }
-        state["secret_uses"]
-            .as_array_mut()
-            .ok_or_else(|| Error::blocked("invalid credential history"))?
-            .push(json!({"alias":name, "used_at":now()}));
-        Ok(())
-    })?;
+    let id = field.identity();
+    run.modify(|state| state.begin_entry(name, &id))?;
     // Discard all guest output, even on failure. If publishing the entry
     // confirmation fails, the caller cannot know it is safe to submit.
     let sent = field.send(run, Some(&value));
@@ -482,10 +449,7 @@ pub fn action(
             "Entered an explicitly authorized Keychain credential into a verified secure field; value omitted.",
             Outcome::Pass,
         )?;
-        run.modify(|s| {
-            s.as_object_mut().ok_or_else(invalid_field)?.remove("secret_cleanup");
-            Ok(())
-        })?;
+        run.modify(|s| s.confirm_entry(&id))?;
         check_interrupted()?;
         Ok(writeln!(io::stdout(), "PASS")?)
     });
@@ -534,8 +498,10 @@ mod tests {
 
     #[test]
     fn windows_field_must_still_belong_to_the_observed_window() {
-        let state =
-            json!({"windows_app":"App","windows_hwnd":"42", "windows_window_title":"Title"});
+        let mut state = RunState::for_test();
+        state.windows_app = Some(Some("App".into()));
+        state.windows_hwnd = Some(Some("42".into()));
+        state.windows_window_title = Some(Some("Title".into()));
         let mut snapshot = json!({"success": true, "exuvia_capture_id":"capture", "data": {
             "app":"App", "snapshot_id":"id", "window_title":"Title", "windows":[{"hwnd":42,"title":"Title"}],
             "ui_elements":[{
@@ -544,7 +510,7 @@ mod tests {
                 "bounds":{"x":1,"y":1,"width":243,"height":37}
             }]
         }});
-        fn valid(state: &Value, snapshot: &Value) -> bool {
+        fn valid(state: &RunState, snapshot: &Value) -> bool {
             Field::select(Platform::Windows, state, snapshot, "App", "Login").is_ok()
         }
         assert!(valid(&state, &snapshot));

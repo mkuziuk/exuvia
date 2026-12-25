@@ -66,13 +66,14 @@ SH
 MACLAB_STATE_DIR="${temp:A}/template state" zsh "$temp/activate.zsh" prepare >/dev/null
 : > "$mock_root/close-requests"
 
-# The shell wrote "starting" once it had actually cloned the guest.
+# Simulate a confirmed clone using the same evidence as the current adapter.
 # A platform lock by itself could predate the destination check.
 prepare_started_run() {
   local file
   new_run_for "$1" "$2" >/dev/null
   file=$(state_path "$2")
-  /usr/bin/jq '.status = "starting" | .vm_start_at = .started_at' "$file" > "$file.tmp"
+  /usr/bin/jq '.status = "starting" | .start_requested_at = .started_at | .vm_start_at = .started_at |
+    if .hypervisor == "tart" then .tart_clone_confirmed = true else . end' "$file" > "$file.tmp"
   /bin/mv "$file.tmp" "$file"
 }
 
@@ -83,6 +84,10 @@ prepare_windows_clone() {
   vmx=$(/usr/bin/jq -r .vmx_path "$file")
   mkdir -p "${vmx:h}" "$state/active/windows"
   : > "$vmx"
+  /usr/bin/jq --arg dev "$(/usr/bin/stat -f %d "${vmx:h}")" --arg ino "$(/usr/bin/stat -f %i "${vmx:h}")" '
+      .clone_type = "full" | .fusion_directory = {dev:$dev, ino:$ino}
+    ' "$file" > "$file.tmp"
+  /bin/mv "$file.tmp" "$file"
   print -r -- "$vmx" >> "$mock_root/vmcli-powered"
   print -r -- "run:$id" > "$state/active/windows/owner"
   print -r -- "$vmx"
@@ -94,7 +99,8 @@ prepare_legacy_macos_state() {
   file=$(state_path "$id")
   tmp="$file.tmp.legacy"
   /usr/bin/jq --arg vm "$vm" --arg label "com.maclab.vm.$id" '
-    del(.identity_schema) | .vm_name = $vm | .launch_label = $label
+    del(.state_schema, .recovery_only, .identity_schema, .start_requested_at, .tart_clone_confirmed)
+    | .vm_name = $vm | .launch_label = $label
   ' "$file" > "$tmp"
   /bin/mv "$tmp" "$file"
 }
@@ -283,7 +289,7 @@ legacy_windows_vm="maclab-windows-$legacy_windows_id"
 legacy_windows_vmx="$legacy_windows_dir/$legacy_windows_vm.vmx"
 legacy_windows_tmp="$legacy_windows_file.tmp"
 /usr/bin/jq --arg vm "$legacy_windows_vm" --arg vmx "$legacy_windows_vmx" '
-  del(.identity_schema) | .vm_name = $vm | .vmx_path = $vmx
+  del(.state_schema, .recovery_only, .identity_schema) | .vm_name = $vm | .vmx_path = $vmx
 ' "$legacy_windows_file" > "$legacy_windows_tmp"
 /bin/mv "$legacy_windows_tmp" "$legacy_windows_file"
 : > "$mock_root/vmrun-commands"
@@ -296,9 +302,11 @@ expect_exit 1 /usr/bin/grep -Fq -- ' Snapshot Clone ' "$mock_root/vmcli-commands
 mkdir -p "$legacy_windows_dir" "$state/active/windows"
 : > "$legacy_windows_vmx"
 print -r -- "$legacy_windows_id" > "$state/active/windows/owner"
+expect_exit 2 exuvia down --run-id "$legacy_windows_id" --keep-on-failure
+[[ -f "$legacy_windows_vmx" && ! -s "$mock_root/vmcli-commands" ]]
 exuvia cleanup --run-id "$legacy_windows_id" >/dev/null
 [[ ! -e "$legacy_windows_vmx" && ! -e "$legacy_windows_dir" ]]
-[[ $(/usr/bin/jq -r .status "$legacy_windows_file") == deleted ]]
+/usr/bin/jq -e '.state_schema == 1 and .recovery_only and .status == "deleted"' "$legacy_windows_file" >/dev/null
 [[ ! -e "$state/active/windows" ]]
 
 # Every path component in the harness-owned Windows VM root must be a real
@@ -513,7 +521,7 @@ for platform in macos linux; do
   id=$(new_run_for "$platform" "old-clone-race-$platform")
   record=$(state_path "$id")
   vm=$(jq -er .vm_name "$record")
-  jq '.status = "cleanup_failed" | .finished_at = .started_at |
+  jq 'del(.state_schema, .recovery_only) | .status = "cleanup_failed" | .finished_at = .started_at |
       .blocked_reason = ("Tart could not clone " + .template_name)' "$record" > "$record.tmp"
   mv "$record.tmp" "$record"
   mock_platform_owner "$platform" "$id"
@@ -523,7 +531,7 @@ for platform in macos linux; do
   : > "$mock_root/launchctl-commands"
   expect_exit 2 exuvia cleanup --run-id "$id"
   expect_exit 2 exuvia down --run-id "$id" --keep-on-failure
-  jq -e '.status == "cleanup_failed" and .vm_start_at == null' "$record" >/dev/null
+  jq -e '.recovery_only and .status == "cleanup_failed" and .vm_start_at == null' "$record" >/dev/null
   [[ $(<"$state/active/$platform/owner") == "run:$id" && ! -s "$mock_root/launchctl-commands" ]]
   /usr/bin/grep -Fxq "$vm" "$mock_root/vms"
   expect_exit 1 /usr/bin/grep -Eq '^(stop|delete) ' "$mock_root/tart-commands"

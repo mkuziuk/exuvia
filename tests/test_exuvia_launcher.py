@@ -117,7 +117,8 @@ class LauncherTests(unittest.TestCase):
                          (ROOT / 'tests/run-result.schema.json').read_bytes())
         home = self.root / 'empty home'
         home.mkdir()
-        env = dict(os.environ, HOME=str(home))
+        # macOS Python can otherwise create ~/Library/Caches in this empty home.
+        env = dict(os.environ, HOME=str(home), PYTHONDONTWRITEBYTECODE='1')
         env.pop('MACLAB_STATE_DIR', None)
         for scripts in (SCRIPTS, skill / 'scripts'):
             with self.subTest(scripts=scripts):
@@ -192,6 +193,48 @@ class LauncherTests(unittest.TestCase):
                 else:
                     self.assertEqual(list(link.iterdir()), [link / 'SKILL.md'])
                     self.assertEqual((link / 'SKILL.md').read_text(), 'keep')
+
+    def test_controller_launcher_preserves_checkout_cwd_and_arguments(self):
+        wrapper = self.harness / 'bin/exuvia'
+        shutil.copy2(ROOT / 'bin/exuvia', wrapper)
+        (self.harness / 'libexec').mkdir()
+        shutil.copy2(ROOT / 'libexec/state-dir.zsh', self.harness / 'libexec')
+        (wrapper.parent / 'maclab').symlink_to('exuvia')
+        link = self.repo / 'linked cli'
+        link.symlink_to(os.path.relpath(wrapper.parent / 'maclab', self.repo))
+        env = os.environ.copy()
+        for key in ('MACLAB_HOME', 'MACLAB_STATE_DIR'):
+            env.pop(key, None)
+
+        def invoke(*args, **overrides):
+            return subprocess.run(['./linked cli', *args], cwd=self.repo, text=True,
+                                  capture_output=True, env={**env, **overrides}, timeout=10)
+
+        self.assertEqual(invoke('state-dir').stdout, f'{self.harness}/.state\n')
+        missing = invoke('status')
+        self.assertEqual(missing.returncode, 2)
+        self.assertEqual(missing.stderr, f'BLOCKED: build the Exuvia controller in {self.harness} '
+                         'with cargo build --locked --release --target-dir target\n')
+
+        controller = self.harness / 'target/release/exuvia'
+        controller.parent.mkdir(parents=True)
+        controller.write_text('#!/bin/sh\nprintf "%s\\n" "$MACLAB_HOME" "$MACLAB_STATE_DIR" "$PWD" "$@"\nexit 17\n')
+        controller.chmod(0o755)
+        args = ['--', '', '*.deb', '$(touch unwanted)']
+        result = invoke(*args)
+        self.assertEqual(result.returncode, 17)
+        self.assertEqual(result.stdout.splitlines(),
+                         [str(self.harness), str(self.harness / '.state'), str(self.repo), *args])
+        self.assertFalse((self.repo / 'unwanted').exists())
+
+        # A dangling state pointer must never select fresh locks.
+        (self.harness / 'config').mkdir()
+        (self.harness / 'config/state-dir.local').symlink_to('missing')
+        self.assertEqual(invoke('status').returncode, 2)
+        alternate = self.root / 'other checkout'
+        alternate.symlink_to(self.harness, target_is_directory=True)
+        selected = invoke('status', MACLAB_HOME=str(alternate), MACLAB_STATE_DIR='chosen state')
+        self.assertEqual(selected.stdout.splitlines(), [str(alternate), 'chosen state', str(self.repo), 'status'])
 
     def test_existing_state_is_pinned_for_cli_and_launcher(self):
         env = dict(os.environ, MACLAB_HOME=str(self.harness))

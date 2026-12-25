@@ -4,7 +4,10 @@ typeset -gr MACLAB_TART_VERSION="2.34.0"
 typeset -gr MACLAB_TART_ARCHIVE_SHA256="c9f1609f4945258ef0ee277dd44dc9700d6f069789a11e43be7f35b0a64b3135"
 typeset -gr MACLAB_TART_RELEASE_URL="https://github.com/openai/tart/releases/download/2.34.0/tart.tar.gz"
 
-typeset -gr MACLAB_TAHOE_SOURCE="ghcr.io/cirruslabs/macos-tahoe-base@sha256:a8e1c8305758643f513fdccdd829c2243687c60791083dea42f73f0b7aeb435c"
+typeset -gr MACLAB_TAHOE_SOURCE="ghcr.io/cirruslabs/macos-tahoe-base@sha256:f747a1980f560701c3f91ea5559371df4d12d2ff78a4b0bf34ba2d48135bb51a"
+# A verified image with existing user grants remains usable until replacement.
+typeset -gr MACLAB_PREVIOUS_TAHOE_SOURCE="ghcr.io/cirruslabs/macos-tahoe-base@sha256:a8e1c8305758643f513fdccdd829c2243687c60791083dea42f73f0b7aeb435c"
+typeset -gr MACLAB_PREVIOUS_PEEKABOO_VERSION="3.9.8"
 typeset -gr MACLAB_TEMPLATE_NAME="maclab-tahoe-v1"
 typeset -gr MACLAB_TEMPLATE_STAGING_NAME="maclab-tahoe-staging-v1"
 
@@ -17,12 +20,12 @@ typeset -gr MACLAB_LINUX_X64_TEMPLATE_NAME="maclab-ubuntu-24.04-rosetta-v1"
 typeset -gr MACLAB_LINUX_X64_TEMPLATE_STAGING_NAME="maclab-ubuntu-24.04-rosetta-staging-v1"
 typeset -gr MACLAB_LINUX_DISPLAY="1440x900"
 
-typeset -gr MACLAB_PEEKABOO_VERSION="3.9.8"
-typeset -gr MACLAB_PEEKABOO_APP_SHA256="dc4c9e5cae77da61e496af680eaff66ff615ed2c67d9981c7eb9e53cc9398310"
-typeset -gr MACLAB_PEEKABOO_CLI_SHA256="0336348cb690ccd10834dfb571daf79381dbc06f9a1fc58b8642cbeb388993ed"
+typeset -gr MACLAB_PEEKABOO_VERSION="3.10.0"
+typeset -gr MACLAB_PEEKABOO_APP_SHA256="1ca3d5101a6ee47cecf0ee362c9550899fa16b0316419102cdab6a6545087261"
+typeset -gr MACLAB_PEEKABOO_CLI_SHA256="87af985e9617b9b6bc3f21036b5cc7d42c99293bd2df614b6d4e6872162787b3"
 typeset -gr MACLAB_PEEKABOO_TEAM_ID="FWJYW4S8P8"
-typeset -gr MACLAB_PEEKABOO_APP_URL="https://github.com/openclaw/Peekaboo/releases/download/v3.9.8/Peekaboo-3.9.8.app.zip"
-typeset -gr MACLAB_PEEKABOO_CLI_URL="https://github.com/openclaw/Peekaboo/releases/download/v3.9.8/peekaboo-macos-universal.tar.gz"
+typeset -gr MACLAB_PEEKABOO_APP_URL="https://github.com/openclaw/Peekaboo/releases/download/v3.10.0/Peekaboo-3.10.0.app.zip"
+typeset -gr MACLAB_PEEKABOO_CLI_URL="https://github.com/openclaw/Peekaboo/releases/download/v3.10.0/peekaboo-macos-universal.tar.gz"
 
 # Windows 11 ARM64 template inputs. Fusion itself is obtained from Broadcom's
 # authenticated distribution; bootstrap-host verifies the installed build.

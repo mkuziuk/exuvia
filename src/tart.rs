@@ -2,64 +2,69 @@
 //! The caller owns the persistent platform lock and startup rollback.
 
 mod doctor;
-mod install;
-mod linux;
 
 pub use doctor::{doctor, template};
-pub use install::{LinuxPackage, install};
-pub use linux::{blocked_evidence, linux_env, linux_readiness, linux_ui};
 
-use std::collections::HashSet;
+use crate::lifecycle::{Deadline, poll};
+use std::collections::HashMap;
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use serde::Deserialize;
+#[cfg(test)]
 use serde_json::{Value, json};
 
 use crate::{
-    Error, Outcome, Platform, Result, Run, atomic_write, check_interrupted, diagnostic_log,
-    safe_relative, transport,
+    Error, Identity, Platform, Result, Run, atomic_write, check_interrupted, diagnostic_log,
+    lifecycle::{self, Guest, Startup},
+    safe_relative,
+    state::RunState,
+    transport,
 };
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Power {
     Absent,
     Stopped,
     Running,
 }
 
-fn inventory_entry(bytes: &[u8], name: &str) -> Result<Power> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "PascalCase")]
-    struct Vm {
-        name: String,
-        running: bool,
-    }
+struct Inventory(HashMap<String, Power>);
 
-    let rows: Vec<Vm> =
-        serde_json::from_slice(bytes).map_err(|_| Error::blocked("invalid Tart inventory"))?;
-    let mut names = HashSet::new();
-    let mut power = Power::Absent;
-    for row in &rows {
-        if row.name.is_empty() || !names.insert(&row.name) {
-            return Err(Error::blocked("ambiguous Tart inventory"));
+impl Inventory {
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct Vm {
+            name: String,
+            running: bool,
         }
-        if row.name == name {
-            power = if row.running {
+
+        let rows: Vec<Vm> =
+            serde_json::from_slice(bytes).map_err(|_| Error::blocked("invalid Tart inventory"))?;
+        let mut vms = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let power = if row.running {
                 Power::Running
             } else {
                 Power::Stopped
             };
+            if row.name.is_empty() || vms.insert(row.name, power).is_some() {
+                return Err(Error::blocked("ambiguous Tart inventory"));
+            }
         }
+        Ok(Self(vms))
     }
-    Ok(power)
+
+    fn power(&self, name: &str) -> Power {
+        self.0.get(name).copied().unwrap_or(Power::Absent)
+    }
 }
 
-fn inventory(cfg: &crate::Config, binary: &Path, name: &str) -> Result<Power> {
+fn inventory(cfg: &crate::Config, binary: &Path) -> Result<Inventory> {
     let output = transport::vm_probe(
         cfg,
         Command::new(binary).args(["list", "--source", "local", "--format", "json"]),
@@ -67,12 +72,11 @@ fn inventory(cfg: &crate::Config, binary: &Path, name: &str) -> Result<Power> {
     if !output.status.success() {
         return Err(Error::blocked("Tart inventory could not be read"));
     }
-    inventory_entry(&output.stdout, name)
+    Inventory::parse(&output.stdout)
 }
 
-pub fn absent(run: &Run) -> Result<bool> {
-    let id = run.identity(true)?;
-    Ok(inventory(&run.config, &doctor::binary(&run.config)?, &id.vm)? == Power::Absent)
+pub fn absent(run: &Run, id: &Identity) -> Result<bool> {
+    Ok(inventory(&run.config, &doctor::binary(&run.config)?)?.power(&id.vm) == Power::Absent)
 }
 
 fn logged(run: &Run, command: &mut Command, path: &Path) -> Option<i32> {
@@ -91,12 +95,14 @@ fn domain_label(label: &str) -> String {
     format!("gui/{uid}/{label}")
 }
 
-pub fn up(run: &Run, startup: crate::lifecycle::Startup) -> Result<()> {
+pub fn up(run: &Run, startup: Startup, id: &Identity) -> Result<()> {
     let cfg = &run.config;
-    let binary = doctor::binary(cfg)?;
-    let (source, _) = template(run.platform, run.linux_x64)?;
-    let id = run.identity(false)?;
-    if inventory(cfg, &binary, &id.vm)? != Power::Absent {
+    let (binary, _) = doctor::host(cfg, run.platform)?;
+    // Both names must come from the same complete, fresh list under the
+    // platform lock. Never reuse this observation after attempting a clone.
+    let template = doctor::verified_template(cfg, run.platform, run.linux_x64, Some(run), &binary)?;
+    let source = template.name;
+    if template.inventory.power(&id.vm) != Power::Absent {
         return Err(Error::blocked(format!(
             "Tart destination VM {} already exists",
             id.vm
@@ -111,7 +117,7 @@ pub fn up(run: &Run, startup: crate::lifecycle::Startup) -> Result<()> {
 
     // A concurrent external clone can still win after the inventory check.
     // Never delete a destination on the strength of a failed clone command.
-    run.begin_with(startup, json!({"tart_clone_confirmed":false}))?;
+    run.begin_with(startup, |s| s.tart_clone_confirmed = Some(false))?;
     if logged(
         run,
         Command::new(&binary).args(["clone", source, &id.vm]),
@@ -120,7 +126,7 @@ pub fn up(run: &Run, startup: crate::lifecycle::Startup) -> Result<()> {
     {
         return Err(Error::blocked(format!("Tart could not clone {source}")));
     }
-    run.update(json!({"tart_clone_confirmed":true}))?;
+    run.edit(|s| s.tart_clone_confirmed = Some(true))?;
     run.results()?;
     check_interrupted()?;
     if logged(
@@ -173,46 +179,39 @@ pub fn up(run: &Run, startup: crate::lifecycle::Startup) -> Result<()> {
     if let Some(mut log) = diagnostic_log(&stderr) {
         let _ = log.write_all(&address.stderr);
     }
-    let ip = String::from_utf8_lossy(&address.stdout);
-    let ip = ip.trim();
-    if !address.status.success() || ip.parse::<IpAddr>().is_err() {
+    if !address.status.success() {
         return Err(no_address());
     }
-    run.update(json!({"ip":ip}))?;
-    transport::wait(run)?;
-    match run.platform {
-        Platform::Macos => macos_ready(run),
-        Platform::Linux => {
-            let version = linux_readiness(run)?;
-            run.ready(
-                json!({"architecture":"aarch64","guest_session":"x11","guest_version":version}),
-            )?;
-            run.event(
-                "Ubuntu VM ready",
-                "The fresh Linux clone passed SSH, GDM, local X11, D-Bus, AT-SPI, capture, and input checks.",
-                Outcome::Pass,
-            )
-        }
+    let ip = String::from_utf8_lossy(&address.stdout)
+        .trim()
+        .parse::<IpAddr>()
+        .map_err(|_| no_address())?;
+    lifecycle::verify_guest(run, ip, || match run.platform {
+        Platform::Macos => macos_ready(
+            run,
+            template
+                .peekaboo
+                .ok_or_else(|| Error::blocked("missing verified Peekaboo version"))?,
+        ),
+        Platform::Linux => crate::linux::readiness(run),
         Platform::Windows => Err(Error::blocked("invalid Tart platform")),
-    }
+    })
 }
 
-fn clone_confirmed(record: &Value) -> bool {
+fn clone_confirmed(record: &RunState) -> bool {
     // Neither an observed absence nor an uncertain delete permits a
     // subsequent cleanup to claim a VM that reused the same name.
-    if record
-        .get("tart_delete_pending")
-        .is_some_and(|v| v != false)
-    {
+    if record.tart_delete_pending == Some(true) {
         return false;
     }
-    if let Some(confirmed) = record.get("tart_clone_confirmed") {
-        return confirmed == true;
+    if let Some(confirmed) = record.tart_clone_confirmed {
+        return confirmed;
     }
     // Shell rollback could leave "cleanup_failed" and an owner even when
     // clone lost a race to somebody else's VM.
-    if record["blocked_reason"]
-        .as_str()
+    if record
+        .blocked_reason
+        .as_deref()
         .is_some_and(|reason| reason.starts_with("Tart could not clone "))
     {
         return false;
@@ -220,10 +219,9 @@ fn clone_confirmed(record: &Value) -> bool {
     crate::run::legacy_clone_confirmation(record)
 }
 
-pub fn down(run: &Run, keep: bool) -> Result<()> {
-    let id = run.identity(true)?;
+pub fn down(run: &Run, keep: bool, id: &Identity) -> Result<()> {
     let binary = doctor::binary(&run.config)?;
-    let initial = inventory(&run.config, &binary, &id.vm)?;
+    let initial = inventory(&run.config, &binary)?.power(&id.vm);
     if !clone_confirmed(&run.state()?) {
         if initial == Power::Absent && !keep {
             return Ok(());
@@ -233,7 +231,7 @@ pub fn down(run: &Run, keep: bool) -> Result<()> {
     let log_file = run.recovery_dir().join("cleanup.log");
     let launchctl = &run.config.launchctl;
     if initial == Power::Absent {
-        run.update(json!({"tart_delete_pending":true}))?;
+        run.edit(|s| s.tart_delete_pending = Some(true))?;
     } else {
         let _ = logged(
             run,
@@ -255,11 +253,11 @@ pub fn down(run: &Run, keep: bool) -> Result<()> {
 
     // Requery after launchctl removal. Neither a successful stop nor silence
     // from a failed inventory proves that a guest is safe to remove.
-    match inventory(&run.config, &binary, &id.vm)? {
+    match inventory(&run.config, &binary)?.power(&id.vm) {
         Power::Running => return Err(Error::blocked("Tart VM is still running after stop")),
         Power::Absent => {
             if initial != Power::Absent {
-                run.update(json!({"tart_delete_pending":true}))?;
+                run.edit(|s| s.tart_delete_pending = Some(true))?;
             }
             if keep {
                 return Err(Error::blocked("retained Tart VM is missing"));
@@ -273,74 +271,29 @@ pub fn down(run: &Run, keep: bool) -> Result<()> {
         Power::Stopped => (),
     }
     crate::lock::require_owner(run)?;
-    if run.identity(true)? != id || !clone_confirmed(&run.state()?) {
+    if run.identity(true)? != *id || !clone_confirmed(&run.state()?) {
         return Err(Error::blocked("Tart ownership changed during teardown"));
     }
-    run.update(json!({"tart_delete_pending":true}))?;
+    run.edit(|s| s.tart_delete_pending = Some(true))?;
     let delete_code = logged(
         run,
         Command::new(&binary).args(["delete", &id.vm]),
         &log_file,
     );
-    let after = inventory(&run.config, &binary, &id.vm)?;
+    let after = inventory(&run.config, &binary)?.power(&id.vm);
     if after != Power::Absent {
         // Only a normal rejection followed by stopped inventory permits
         // retry. A missing exit status or a shell's signal/exec failure
         // cannot tell us whether this name was already freed and reused.
         if matches!(delete_code, Some(1..=125)) && after == Power::Stopped {
-            run.update(json!({"tart_delete_pending":false}))?;
+            run.edit(|s| s.tart_delete_pending = Some(false))?;
         }
         return Err(Error::blocked("Tart VM still exists after deletion"));
     }
     Ok(())
 }
 
-// All SSH calls in a readiness gate share one deadline, including retries.
-struct Deadline(Instant);
-
-impl Deadline {
-    fn new(seconds: u64) -> Self {
-        Self(Instant::now() + Duration::from_secs(seconds))
-    }
-
-    fn remaining(&self) -> Duration {
-        self.0.saturating_duration_since(Instant::now())
-    }
-
-    fn output(&self, run: &Run, argv: &[&str]) -> Result<Output> {
-        transport::output_until(run, argv, Some(self.0), None)
-    }
-
-    fn probe(&self, run: &Run, argv: &[&str]) -> Result<(i32, String)> {
-        let output = self.output(run, argv)?;
-        let text = String::from_utf8_lossy(&output.stdout)
-            .trim_end_matches(['\n', '\r'])
-            .to_owned();
-        Ok((output.status.code().unwrap_or(1), text))
-    }
-}
-
-fn poll(seconds: u64, mut attempt: impl FnMut(&Deadline) -> Result<bool>) -> Result<bool> {
-    let deadline = Deadline::new(seconds);
-    while !deadline.remaining().is_zero() {
-        match attempt(&deadline) {
-            Ok(true) => return Ok(true),
-            Ok(false) => (),
-            // A timed-out SSH request has no fresh observation. Preserve
-            // the previous answer for the corresponding blocked evidence.
-            Err(error) if error.code == 124 => break,
-            Err(error) => return Err(error),
-        }
-        // Leave room for another probe after a slow autologin.
-        let left = deadline.remaining();
-        let pause = if left > Duration::from_secs(2) { 2 } else { 1 };
-        thread::sleep(left.min(Duration::from_secs(pause)));
-    }
-    check_interrupted()?;
-    Ok(false)
-}
-
-fn macos_ready(run: &Run) -> Result<()> {
+fn macos_ready(run: &Run, peekaboo: String) -> Result<Guest> {
     let cfg = &run.config;
     let bridge_timeout = cfg.bridge_timeout()?;
     let socket = format!("PEEKABOO_BRIDGE_SOCKET={}", cfg.bridge);
@@ -362,7 +315,7 @@ fn macos_ready(run: &Run) -> Result<()> {
             )?;
             let path = run.results()?.join(format!("peekaboo-{gate}-ready.json"));
             atomic_write(&path, response.as_bytes())?;
-            let Ok(proof) = serde_json::from_str::<Value>(&response) else {
+            let Ok(proof) = crate::json::parse(response.as_bytes()) else {
                 return Ok(false);
             };
             let data = &proof["data"];
@@ -371,6 +324,10 @@ fn macos_ready(run: &Run) -> Result<()> {
                 && if gate == "bridge" {
                     data["selected"]["source"] == "remote"
                         && data["selected"]["handshake"]["hostKind"] == "gui"
+                        && data["selected"]["handshake"]["build"]
+                            .as_str()
+                            .and_then(|build| build.split_whitespace().next())
+                            == Some(peekaboo.as_str())
                 } else {
                     data["permissions"].as_array().is_some_and(|permissions| {
                         permissions.len() >= 3 && permissions.iter().all(|p| p["isGranted"] == true)
@@ -408,12 +365,13 @@ fn macos_ready(run: &Run) -> Result<()> {
         .find_map(|line| line.strip_prefix("ProductVersion:"))
         .map(str::trim)
         .unwrap_or("unknown");
-    run.ready(json!({"guest_version":version,"architecture":architecture}))?;
-    run.event(
-        "Tahoe VM ready",
-        "The fresh clone booted and passed SSH, Peekaboo Bridge, and permission checks.",
-        Outcome::Pass,
-    )
+    Ok(Guest {
+        architecture: architecture.into(),
+        guest_version: version.into(),
+        guest_session: None,
+        ui_driver_version: Some(peekaboo),
+        fusion: None,
+    })
 }
 
 #[cfg(test)]
@@ -439,38 +397,50 @@ mod tests {
     #[test]
     fn historical_cleanup_needs_positive_post_clone_evidence() {
         let at = "2026-01-01T00:00:00Z";
-        let mut state = json!({"identity_schema":2,"status":"cleanup_failed","started_at":at});
+        let mut state = RunState::for_test();
+        state.recovery_only = true;
+        state.status = crate::Status::CleanupFailed;
         assert!(!clone_confirmed(&state));
         for invalid in [Value::Null, json!(true), json!("invalid"), json!(1)] {
-            state["vm_start_at"] = invalid;
-            assert!(!clone_confirmed(&state));
+            let mut raw = json!(&state);
+            raw["vm_start_at"] = invalid;
+            assert!(!serde_json::from_value::<RunState>(raw).is_ok_and(|s| clone_confirmed(&s)));
         }
-        state["vm_start_at"] = json!(at);
+        state.vm_start_at = Some(at.into());
         assert!(clone_confirmed(&state));
-        state["blocked_reason"] = json!("Tart could not clone a-template");
+        state.blocked_reason = Some("Tart could not clone a-template".into());
         assert!(!clone_confirmed(&state));
-        assert!(clone_confirmed(&json!({"status":"running","ready_at":at})));
+        state.blocked_reason = None;
+        state.vm_start_at = None;
+        state.ready_at = Some(at.into());
+        assert!(clone_confirmed(&state));
     }
 
     #[test]
     fn modern_start_timestamp_cannot_replace_clone_confirmation() {
         let at = "2026-01-01T00:00:00Z";
-        let mut state = json!({"start_requested_at":at,"vm_start_at":at,"ready_at":at});
+        let mut state = RunState::for_test();
+        state.vm_start_at = Some(at.into());
+        state.ready_at = Some(at.into());
+        assert!(!clone_confirmed(&state));
+        state.start_requested_at = Some(at.into());
         assert!(!clone_confirmed(&state));
         for invalid in [Value::Null, json!(false), json!("true"), json!(1)] {
-            state["tart_clone_confirmed"] = invalid;
-            assert!(!clone_confirmed(&state));
+            let mut raw = json!(&state);
+            raw["tart_clone_confirmed"] = invalid;
+            assert!(!serde_json::from_value::<RunState>(raw).is_ok_and(|s| clone_confirmed(&s)));
         }
-        state["tart_clone_confirmed"] = json!(true);
+        state.tart_clone_confirmed = Some(true);
         assert!(clone_confirmed(&state));
     }
 
     #[test]
     fn only_a_well_formed_unique_inventory_can_prove_vm_state() {
         let list = br#"[{"Name":"other","Running":false},{"Name":"owned","Running":true}]"#;
-        assert_eq!(inventory_entry(list, "owned").unwrap(), Power::Running);
-        assert_eq!(inventory_entry(list, "other").unwrap(), Power::Stopped);
-        assert_eq!(inventory_entry(list, "own").unwrap(), Power::Absent);
+        let listed = Inventory::parse(list).unwrap();
+        assert_eq!(listed.power("owned"), Power::Running);
+        assert_eq!(listed.power("other"), Power::Stopped);
+        assert_eq!(listed.power("own"), Power::Absent);
         for malformed in [
             "",
             "{}",
@@ -481,7 +451,7 @@ mod tests {
             r#"[{"Name":"other","Running":false},{"Name":"other","Running":false}]"#,
             r#"[{"Name":"owned","Running":true},{"Name":"owned","Running":false}]"#,
         ] {
-            assert!(inventory_entry(malformed.as_bytes(), "owned").is_err());
+            assert!(Inventory::parse(malformed.as_bytes()).is_err());
         }
     }
 }

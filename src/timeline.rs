@@ -97,27 +97,7 @@ fn markdown(id: &str, entries: &[Entry]) -> String {
     lines.join("\n\n") + "\n"
 }
 
-pub struct History(Vec<Entry>);
-
-impl History {
-    // The shell logged this event only after the driver was ready and,
-    // on macOS, the launched app was in front. A reinstall retires it.
-    pub fn legacy_start_completed(&self) -> bool {
-        const LAUNCH: &str =
-            "Launched the installed app and waited for the driver to report readiness.";
-        self.0
-            .iter()
-            .rev()
-            .take_while(|entry| entry.title != "Artifact installed")
-            .any(|entry| {
-                entry.status == Outcome::Pass
-                    && entry.title == "App launched"
-                    && entry.description == LAUNCH
-            })
-    }
-}
-
-fn refresh(id: &str, result: &Path, next: Option<Entry>) -> Result<History> {
+fn refresh(id: &str, result: &Path, next: Option<Entry>) -> Result<()> {
     let ledger = safe_relative(result, "timeline.jsonl")?;
     let output = safe_relative(result, "timeline.md")?;
     for path in [&ledger, &output] {
@@ -159,11 +139,10 @@ fn refresh(id: &str, result: &Path, next: Option<Entry>) -> Result<History> {
     } else if !ledger.exists() {
         atomic_write(&ledger, b"")?;
     }
-    atomic_write(&output, markdown(id, &entries).as_bytes())?;
-    Ok(History(entries))
+    atomic_write(&output, markdown(id, &entries).as_bytes())
 }
 
-pub fn render(id: &str, result: &Path) -> Result<History> {
+pub fn render(id: &str, result: &Path) -> Result<()> {
     refresh(id, result, None)
 }
 
@@ -189,7 +168,6 @@ pub fn add(
             accessibility: accessibility.into(),
         }),
     )
-    .map(|_| ())
 }
 
 #[cfg(test)]

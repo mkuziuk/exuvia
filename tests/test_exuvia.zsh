@@ -14,7 +14,14 @@ mkdir -p "$mock_root" "$state" "$results" "$config" "$repo"
 print -r -- maclab-tahoe-v1 > "$mock_root/vms"
 print -r -- test-key > "$config/id_ed25519"
 print -r -- test-key-pub > "$config/id_ed25519.pub"
-/usr/bin/jq -n '{template:"maclab-tahoe-v1",tart_version:"2.34.0",peekaboo_version:"3.9.8",vision_proof:"passed"}' > "$state/template-manifest.json"
+# The previously verified Tahoe guest keeps its existing privacy grants.
+source "$MACLAB_HOME/config/pins.zsh"
+export MOCK_PEEKABOO_VERSION="$MACLAB_PREVIOUS_PEEKABOO_VERSION"
+/usr/bin/jq -n --arg name "$MACLAB_TEMPLATE_NAME" --arg tart "$MACLAB_TART_VERSION" \
+  --arg source "$MACLAB_PREVIOUS_TAHOE_SOURCE" --arg version "$MOCK_PEEKABOO_VERSION" \
+  --arg team "$MACLAB_PEEKABOO_TEAM_ID" \
+  '{template:$name,source:$source,tart_version:$tart,peekaboo_version:$version,
+    peekaboo_team_id:$team,vision_proof:"passed"}' > "$state/template-manifest.json"
 
 git -C "$repo" init -q
 git -C "$repo" config user.email maclab@example.invalid
@@ -62,7 +69,7 @@ HOME="$temp/empty-home" exuvia doctor >/dev/null
 [[ ! -e "$temp/empty-home/.agents/skills/exuvia" ]]
 # --host-only is the documented preflight and is usually chained with &&, so a
 # passing check must exit 0 rather than inheriting a trailing conditional.
-exuvia doctor --host-only >/dev/null
+MOCK_TART_FAIL_LIST=1 exuvia doctor --host-only >/dev/null
 
 sentinel='-maclab snow-雪 spaces "quotes" $dollars \\n \\path'
 export MOCK_MACLAB_VALUE="$sentinel"
@@ -111,8 +118,29 @@ result_dir=$(/usr/bin/jq -r .result_dir "$state/runs/$run_id/state.json")
 [[ "$(/usr/bin/stat -f '%Lp' "$result_dir")" == 700 ]]
 [[ -f "$result_dir/timeline.md" ]]
 /usr/bin/grep -Fq '## 1. Run created' "$result_dir/timeline.md"
+# An invalid manifest or a failed, incomplete or ambiguous inventory cannot
+# authorize a clone. Each retry must take a fresh observation.
+: > "$mock_root/tart-commands"
+mv "$state/template-manifest.json" "$temp/verified"
+/usr/bin/jq '.vision_proof = "pending"' "$temp/verified" > "$state/template-manifest.json"
+expect_exit 2 exuvia up --run-id "$run_id"
+mv "$temp/verified" "$state/template-manifest.json"
+MOCK_TART_FAIL_LIST=1 expect_exit 2 exuvia up --run-id "$run_id"
+MOCK_TART_INVALID_JSON=1 expect_exit 2 exuvia up --run-id "$run_id"
+: > "$mock_root/vms"
+expect_exit 2 exuvia up --run-id "$run_id"
+print -rl -- maclab-tahoe-v1 unrelated unrelated > "$mock_root/vms"
+expect_exit 2 exuvia up --run-id "$run_id"
+expect_exit 1 /usr/bin/grep -q '^clone ' "$mock_root/tart-commands"
+print -r -- maclab-tahoe-v1 > "$mock_root/vms"
+: > "$mock_root/tart-commands"
 exuvia up --run-id "$run_id" >/dev/null
-/usr/bin/jq -e '.guest_version == "26.0" and .architecture == "arm64"' "$state/runs/$run_id/state.json" >/dev/null
+[[ $(/usr/bin/grep -c '^list --source local --format json$' "$mock_root/tart-commands") == 1 ]]
+# A standalone doctor still checks the template when this run's clone exists.
+[[ $(exuvia doctor --run-id "$run_id") == *$'\nTEMPLATE=maclab-tahoe-v1' ]]
+/usr/bin/jq -e --arg version "$MOCK_PEEKABOO_VERSION" \
+  '.guest_version == "26.0" and .architecture == "arm64" and .ui_driver_version == $version' \
+  "$state/runs/$run_id/state.json" >/dev/null
 [[ $(/usr/bin/grep -Ec 'sw_vers|uname' "$mock_root/ssh-commands") == 1 ]]
 [[ $(/usr/bin/head -1 "$result_dir/guest-sw-vers.txt") == 'ProductName: macOS' ]]
 expect_exit 124 env MOCK_SSH_SLEEP=2 "$MACLAB_HOME/bin/exuvia" ui --run-id "$run_id" --timeout 1 -- bridge status --json
@@ -140,7 +168,9 @@ expect_exit 64 exuvia timeline add --run-id "$run_id" --title invalid --descript
 exuvia collect --run-id "$run_id" --app 'Maclab Fixture' >/dev/null
 [[ -f "$result_dir/logs/app-unified.log" ]]
 [[ -f "$result_dir/logs/recent-crashes.txt" ]]
+: > "$mock_root/tart-commands"
 exuvia down --run-id "$run_id" >/dev/null
+[[ $(/usr/bin/awk '{print $1}' "$mock_root/tart-commands") == $'list\nstop\nlist\ndelete\nlist' ]]
 
 request="$temp/request.md"
 details="$temp/details.md"
@@ -309,6 +339,11 @@ expect_exit 2 env MOCK_SSH_FAIL=1 "$MACLAB_HOME/bin/exuvia" up --run-id "$ssh_id
 bridge_id=$(new_run)
 expect_exit 2 env MOCK_BRIDGE_FAIL=1 "$MACLAB_HOME/bin/exuvia" up --run-id "$bridge_id"
 [[ "$(/usr/bin/jq -r .blocked_reason "$state/runs/$bridge_id/state.json")" == *'app-owned Bridge'* ]]
+
+drift_id=$(new_run)
+expect_exit 2 env MOCK_PEEKABOO_VERSION="$MACLAB_PEEKABOO_VERSION" "$MACLAB_HOME/bin/exuvia" up --run-id "$drift_id"
+jq -e '.status == "deleted" and (.blocked_reason | contains("app-owned Bridge"))' \
+  "$state/runs/$drift_id/state.json" >/dev/null
 
 print -r -- personal-vm >> "$mock_root/vms"
 cleanup_id=$(new_run)

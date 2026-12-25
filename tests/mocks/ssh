@@ -5,6 +5,10 @@ joined="$*"
 [[ ${MOCK_SSH_FAIL:-0} != 1 ]] || exit 255
 [[ -z ${MOCK_SSH_SLEEP:-} ]] || /bin/sleep "$MOCK_SSH_SLEEP"
 print -r -- "$joined" >> "${MOCK_MACLAB_ROOT:?}/ssh-commands"
+if [[ ${MOCK_SSH_MISS_ONCE:-0} == 1 && ${argv[-1]:-} == /usr/bin/true ]]; then
+  [[ -s "$MOCK_MACLAB_ROOT/ssh-probes" ]] || { print -r -- miss > "$MOCK_MACLAB_ROOT/ssh-probes"; exit 255; }
+  print -r -- ready >> "$MOCK_MACLAB_ROOT/ssh-probes"
+fi
 
 if [[ "$joined" == *'maclab-type-secret.zsh type'* ]]; then
   /bin/cat > "$MOCK_MACLAB_ROOT/secret-stdin"
@@ -19,7 +23,8 @@ elif [[ "$joined" == *'bridge status --json'* ]]; then
   if [[ ${MOCK_BRIDGE_FAIL:-0} == 1 ]]; then
     print -r -- '{"success":true,"data":{"selected":{"source":"local"}}}'
   else
-    print -r -- '{"success":true,"data":{"selected":{"source":"remote","handshake":{"build":"3.9.8 (3.9.8)","hostKind":"gui"}}}}'
+    printf '{"success":true,"data":{"selected":{"source":"remote","handshake":{"build":"%s (mock)","hostKind":"gui"}}}}\n' \
+      "${MOCK_PEEKABOO_VERSION:-3.9.8}"
   fi
 elif [[ "$joined" == *'permissions status --json'* && "$joined" != *'--all-sources'* ]]; then
   print -r -- '{"success":true,"data":{"permissions":[{"name":"Screen Recording","isGranted":true},{"name":"Accessibility","isGranted":true},{"name":"Event Synthesizing","isGranted":true}]}}'

@@ -10,7 +10,7 @@ from __future__ import annotations
 import base64
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import subprocess
@@ -86,6 +86,19 @@ exit "$MOCK_BRIDGE_STATUS"
         record = json.loads(self.state.read_text())
         self.result = Path(record["result_dir"])
         record.update(ip="192.0.2.20", status="running")
+        # This fixture starts after the mock helper upload. The real upload
+        # and its guest-side hash failures are covered by test_windows_exuvia.
+        base = PureWindowsPath(r"C:\ProgramData\maclab")
+        record["windows_runtime_helpers"] = []
+        for name in ("bridge-client.ps1", "install-artifact.ps1", "interactive-runner.ps1"):
+            fixed = name == "interactive-runner.ps1"
+            directory = base if fixed else base / "runs" / record["run_id"] / "helpers"
+            record["windows_runtime_helpers"].append({
+                "source": name,
+                "placement": "fixed" if fixed else "run-owned",
+                "guest_path": str(directory / name),
+                "sha256": "a" * 64,
+            })
         self.state.write_text(json.dumps(record))
         slot = self.root / "state/active/windows"
         slot.mkdir(parents=True)
@@ -146,10 +159,9 @@ exit "$MOCK_BRIDGE_STATUS"
         return base64.b64decode(encoded).decode("utf-16le")
 
     def encoded_argv_from_payload(self, payload: str) -> list[str]:
-        match = re.search(r"\$encoded = @\((.*?)\)", payload)
+        match = re.search(r"FromBase64String\('([A-Za-z0-9+/=]+)'\)", payload)
         self.assertIsNotNone(match, payload)
-        encoded_values = re.findall(r"'([A-Za-z0-9+/=]*)'", match.group(1))
-        return [base64.b64decode(value).decode("utf-8") for value in encoded_values]
+        return base64.b64decode(match.group(1), validate=True).decode("utf-8").split("\0")
 
     def bridge_request(self) -> dict:
         args = self.encoded_argv_from_payload(self.powershell_payload())
@@ -184,6 +196,21 @@ exit "$MOCK_BRIDGE_STATUS"
         self.assertFalse(self.argv.exists())
         self.assertTrue(result.stderr)
         self.assertEqual(result.stdout, "")
+
+    def test_verified_helper_uses_one_interpreter_and_literal_named_arguments(self) -> None:
+        literal = "task 'name' $false – two words"
+        self.env["MACLAB_WINDOWS_BRIDGE_TASK_NAME"] = literal
+        reply = self.bridge_reply({"invoked": True})
+        result = self.cli("ui", "--", "invoke", reply=json.dumps(reply))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = self.powershell_payload()
+        args = self.encoded_argv_from_payload(payload)
+        self.assertEqual(args[0], r"C:\ProgramData\maclab\runs\fixture-run\helpers\bridge-client.ps1")
+        self.assertNotIn("powershell.exe", args)
+        self.assertNotIn(literal, payload)
+        self.assertEqual(args[args.index("-TaskName") + 1], literal)
+        self.assertIn("& $exe @named", payload)
+        self.assertNotIn("[ScriptBlock]::Create", payload)
 
     def test_inspect_normalizes_v05_nested_elements_without_losing_raw_shape(self) -> None:
         payload = {
@@ -578,6 +605,22 @@ class WindowsGuestContractTests(unittest.TestCase):
         self.assertIn("$window.processId -ne $process.Id", before_input)
         self.assertIn("$inspected[0].hwnd -cne $hwnd", before_input)
         self.assertRegex(after_input, r"finally\s*\{[\s\S]*\$process\.Kill\(\)[\s\S]*\$process\.Dispose\(\)")
+        sample = "Get-ReadinessVariance $imagePath $shape.width $shape.height"
+        self.assertLess(after_input.index("$process.Dispose()"), after_input.index(sample))
+        self.assertIn("variance = $variance", after_input)
+        image_proof = runner.split("function Get-ReadinessVariance(", 1)[1].split("\n}", 1)[0]
+        for required in (
+            "FileAttributes]::ReparsePoint",
+            "$item.Length -lt 1024",
+            "System.Drawing",
+            "$bitmap.Width -ne $ExpectedWidth",
+            "$bitmap.Height -ne $ExpectedHeight",
+            "$bitmap.GetPixel($x, $y).ToArgb()",
+            "$colors.Count -le 1",
+            "$bitmap.Dispose()",
+        ):
+            with self.subTest(image_proof=required):
+                self.assertIn(required, image_proof)
 
     def test_secret_helper_uses_in_memory_uia_value_pattern_only(self) -> None:
         client = WINDOWS_BRIDGE_CLIENT.read_text(encoding="utf-8")
@@ -857,18 +900,6 @@ class WindowsGuestContractTests(unittest.TestCase):
             "-File C:/Windows/Temp/maclab-verify-template.ps1",
             bootstrap,
         )
-        image_proof = (
-            ROOT / "libexec" / "guest" / "windows" / "prove-image.ps1"
-        ).read_text(encoding="utf-8")
-        for required in (
-            "FileAttributes]::ReparsePoint",
-            "System.Drawing",
-            "$bitmap.Width -ne $ExpectedWidth",
-            "$bitmap.Height -ne $ExpectedHeight",
-            "$colors.Count -le 1",
-        ):
-            with self.subTest(image_proof=required):
-                self.assertIn(required, image_proof)
         self.assertNotIn(
             "unlocked = ([int]$health.session.sessionId -eq [int]$health.session.activeConsoleSessionId)",
             source,

@@ -24,11 +24,13 @@ impl Window {
     }
 
     fn persist(&self, run: &Run, app: &str) -> Result<()> {
-        let mut patch = json!({"windows_hwnd": self.handle, "windows_window_title": self.title});
-        if !app.is_empty() {
-            patch["windows_app"] = json!(app);
-        }
-        run.update(patch)
+        run.edit(|s| {
+            s.windows_hwnd = Some(Some(self.handle.clone()));
+            s.windows_window_title = Some(Some(self.title.clone()));
+            if !app.is_empty() {
+                s.windows_app = Some(Some(app.into()));
+            }
+        })
     }
 }
 
@@ -89,8 +91,8 @@ fn see(run: &Run, timeout: u64, args: &[&str]) -> Result<Value> {
     let state = run.state()?;
     // A no-wait launch has no proven window. A name match alone could
     // resolve to the old process when both instances are still running.
-    if state.get("windows_hwnd") == Some(&Value::Null) {
-        let launched = state["launched_app"].as_str().ok_or_else(invalid)?;
+    if state.windows_hwnd == Some(None) {
+        let launched = state.launched_app.as_deref().ok_or_else(invalid)?;
         if pid.map(|n| n.to_string()).as_deref() != Some(launched) {
             return Err(invalid());
         }
@@ -221,12 +223,13 @@ fn launch(run: &Run, timeout: u64, args: &[&str]) -> Result<Value> {
     };
     let deadline = Instant::now() + Duration::from_secs(timeout);
     run.modify(|state| {
-        if state["installed_app"] != executable {
+        if state.installed_app.as_deref() != Some(executable) {
             return Err(Error::blocked(
                 "Windows launch requires the current installer token",
             ));
         }
-        run.retire_launch(state, true)
+        run.retire_launch(state, true);
+        Ok(())
     })?;
     let response = bridge(run, timeout, action, &[executable], None);
     if action == "launch" {
@@ -336,14 +339,15 @@ fn winapp(run: &Run, timeout: u64, command: &str, options: &[&str]) -> Result<Va
     }
     let state = run.state()?;
     let target = state
-        .get("windows_hwnd")
-        .filter(|h| !h.is_null())
-        .map(hwnd)
+        .windows_hwnd
+        .as_ref()
+        .and_then(|h| h.as_deref())
+        .map(super::checked_hwnd)
         .transpose()?;
     if !matches!(command, "status" | "list-windows") {
         if let Some(handle) = &target {
             bind_target(&mut args, handle)?;
-        } else if state.get("windows_hwnd").is_some() {
+        } else if state.windows_hwnd.is_some() {
             return Err(Error::blocked(
                 "observe the newly launched Windows app before targeting its window",
             ));
@@ -381,7 +385,7 @@ fn winapp(run: &Run, timeout: u64, command: &str, options: &[&str]) -> Result<Va
         }
         selected.persist(run, "")?;
     } else if command == "list-windows"
-        && state.get("windows_hwnd").is_none()
+        && state.windows_hwnd.is_none()
         && let Ok(one) = one_window(windows)
         && let Ok(window) = Window::parse(one)
     {
@@ -390,12 +394,14 @@ fn winapp(run: &Run, timeout: u64, command: &str, options: &[&str]) -> Result<Va
     Ok(response)
 }
 
-pub fn ui(run: &Run, timeout: u64, args: &[&str]) -> Result<Vec<u8>> {
+pub fn ui(run: &Run, timeout: u64, args: &[&str]) -> Result<(Vec<u8>, Option<Value>)> {
     let result = match args {
         ["see", rest @ ..] => see(run, timeout, rest)?,
         ["app", "launch", rest @ ..] => launch(run, timeout, rest)?,
         [command, rest @ ..] => winapp(run, timeout, command, rest)?,
         [] => return Err(Error::usage("Windows UI command is required")),
     };
-    line(&result)
+    let bytes = line(&result)?;
+    let checked = matches!(args, ["see", ..]) && crate::json::fits_ui(&result);
+    Ok((bytes, checked.then_some(result)))
 }

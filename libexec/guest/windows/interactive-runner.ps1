@@ -211,6 +211,46 @@ function Invoke-ObservationStep([string[]] $Arguments, [DateTime] $Deadline) {
     return $captured[0]
 }
 
+function Get-ReadinessVariance(
+    [string] $Path,
+    [ValidateRange(1, 16384)] [int] $ExpectedWidth,
+    [ValidateRange(1, 16384)] [int] $ExpectedHeight
+) {
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.PSIsContainer -or
+        (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) -or
+        $item.Length -lt 1024) {
+        throw 'Screenshot is not a safe nonempty regular file.'
+    }
+
+    Add-Type -AssemblyName System.Drawing
+    $bitmap = [Drawing.Bitmap]::new($item.FullName)
+    try {
+        if ($bitmap.Width -ne $ExpectedWidth -or $bitmap.Height -ne $ExpectedHeight) {
+            throw 'Screenshot dimensions differ from WinApp capture metadata.'
+        }
+        $colors = New-Object 'Collections.Generic.HashSet[int]'
+        $stepX = [Math]::Max(1, [int]($bitmap.Width / 100))
+        $stepY = [Math]::Max(1, [int]($bitmap.Height / 100))
+        for ($x = 0; $x -lt $bitmap.Width; $x += $stepX) {
+            for ($y = 0; $y -lt $bitmap.Height; $y += $stepY) {
+                [void]$colors.Add($bitmap.GetPixel($x, $y).ToArgb())
+                if ($colors.Count -gt 1) { break }
+            }
+            if ($colors.Count -gt 1) { break }
+        }
+        if ($colors.Count -le 1) { throw 'Screenshot is visually blank.' }
+        [ordered]@{
+            nonblank = $true
+            sampledColors = $colors.Count
+            width = $bitmap.Width
+            height = $bitmap.Height
+        }
+    } finally {
+        $bitmap.Dispose()
+    }
+}
+
 function Get-ObservationWindow(
     [string] $App, [string] $WantedTitle, [DateTime] $Deadline,
     [switch] $WaitForWindow, [Collections.ArrayList] $Probes
@@ -592,7 +632,19 @@ try {
                 try { if (-not $process.HasExited) { $process.Kill() } }
                 finally { $process.Dispose() }
             }
-            $output = @{ launch = $launch; window = $window; inspect = $tree; wait = $wait; value = $value; screenshot = $capture }
+            # Sample only the fixed run-owned image, after releasing the fixture.
+            $output.error.message = 'pixel-variance'
+            try {
+                $shape = $capture | ConvertFrom-Json
+                $variance = Get-ReadinessVariance $imagePath $shape.width $shape.height
+            } catch {
+                $output.error['detail'] = $_.Exception.Message
+                throw
+            }
+            $output = @{
+                launch = $launch; window = $window; inspect = $tree; wait = $wait
+                value = $value; screenshot = $capture; variance = $variance
+            }
         }
         'see' {
             # One task and one console session for the entire observation.

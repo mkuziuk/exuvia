@@ -3,7 +3,7 @@
 use crate::{Error, Result, check_interrupted};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use std::cell::Cell;
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::AsFd;
@@ -32,6 +32,11 @@ pub(crate) fn with_timeout<T>(limit: Duration, action: impl FnOnce() -> Result<T
     let end = Instant::now() + limit;
     DEADLINE.set(Some(previous.map_or(end, |old| old.min(end))));
     action()
+}
+
+enum Completion {
+    Stream(Result<()>),
+    Exit(io::Result<()>),
 }
 
 enum Mode<'a> {
@@ -188,44 +193,65 @@ fn execute(
         // thread could not be created and the child is waiting on a pipe.
         let mut guard = ChildGuard {
             child: command.spawn()?,
+            observer: None,
             owns_group,
             reaped: false,
             cancelled: &cancelled,
         };
         let (done, completion) = mpsc::channel();
-        let mut pending = 0;
+        let mut pending = 1; // One exit notification plus each independent stream.
         if let Some(out) = guard.child.stdout.take() {
             let mut out = Pipe::new(out, &cancelled)?;
             let tx = done.clone();
             thread::Builder::new().spawn_scoped(scope, move || {
-                let _ = tx.send(read(&mut out));
+                let _ = tx.send(Completion::Stream(read(&mut out)));
             })?;
             pending += 1;
         }
-        if let Some(err) = guard.child.stderr.take() {
-            let mut err = Pipe::new(err, &cancelled)?;
-            let buffer = &mut stderr;
-            let tx = done.clone();
-            thread::Builder::new().spawn_scoped(scope, move || {
-                let _ = tx.send(err.read_to_end(buffer).map(drop).map_err(Error::from));
-            })?;
-            pending += 1;
-        }
+
         if let Some(bytes) = input {
             let mut pipe = Pipe::new(guard.child.stdin.take().expect("piped stdin"), &cancelled)?;
             let tx = done.clone();
             thread::Builder::new().spawn_scoped(scope, move || {
-                let _ = tx.send(pipe.write_all(bytes).map_err(Error::from));
+                let _ = tx.send(Completion::Stream(
+                    pipe.write_all(bytes).map_err(Error::from),
+                ));
             })?;
             pending += 1;
         }
-        drop(done);
+        // The stderr pump can wait for exit once it reaches EOF. File-backed
+        // commands also need an immediate wakeup when their child exits.
+        let err = guard
+            .child
+            .stderr
+            .take()
+            .map(|fd| Pipe::new(fd, &cancelled))
+            .transpose()?;
+        let buffer = &mut stderr;
+        let pid = Pid::from_child(&guard.child);
+        guard.observer = Some(thread::Builder::new().spawn_scoped(scope, move || {
+            let result = observe_exit(pid, err, buffer);
+            let _ = done.send(Completion::Exit(result));
+        })?);
         guard.wait(&completion, pending, start, timeout)
     })?;
     Ok((status, stderr))
 }
 
+// Observe exit without reaping: an exited leader can have a live descendant
+// holding one of our pipes. The group must remain ours until the last EOF.
+fn observe_exit(pid: Pid, stderr: Option<impl Read>, buffer: &mut Vec<u8>) -> io::Result<()> {
+    if let Some(mut stream) = stderr {
+        stream.read_to_end(buffer)?;
+    }
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
+    rustix::io::retry_on_intr(|| waitid(WaitId::Pid(pid), options))?
+        .map(drop)
+        .ok_or_else(|| io::Error::other("missing child exit status"))
+}
+
 struct ChildGuard<'a> {
+    observer: Option<thread::ScopedJoinHandle<'a, ()>>,
     child: Child,
     owns_group: bool,
     reaped: bool,
@@ -240,8 +266,13 @@ impl Drop for ChildGuard<'_> {
                 // process_group(0) made this child the leader. Terminate proxy
                 // processes too, while the unreaped PID still belongs to us.
                 let _ = kill_process_group(Pid::from_child(&self.child), Signal::KILL);
-            } else {
-                let _ = self.child.kill();
+            }
+            // A proxy can move itself out of its original group. Always
+            // terminate the leader before joining its blocking exit observer.
+            let _ = self.child.kill();
+            // No observer may be waiting on this PID once it can be reused.
+            if let Some(worker) = self.observer.take() {
+                let _ = worker.join();
             }
             let _ = self.child.wait();
         }
@@ -251,12 +282,11 @@ impl Drop for ChildGuard<'_> {
 impl ChildGuard<'_> {
     fn wait(
         &mut self,
-        completion: &Receiver<Result<()>>,
+        completion: &Receiver<Completion>,
         mut pending: usize,
         start: Instant,
         timeout: Option<Duration>,
     ) -> Result<ExitStatus> {
-        let mut poll = Duration::from_millis(1);
         loop {
             check_interrupted()?;
             let mut pause = Duration::from_millis(100);
@@ -266,36 +296,29 @@ impl ChildGuard<'_> {
                     return Err(Error::new(124, "guest command timed out"));
                 }
             }
-            // Keep the leader unreaped until all pipes have closed. A shell
-            // can exit while its child still has one of the writers open.
-            if pending > 0 {
-                match completion.recv_timeout(pause) {
-                    Ok(result) => {
-                        result?;
-                        pending -= 1;
-                    }
-                    Err(RecvTimeoutError::Disconnected) => {
-                        return Err(Error::blocked("child stream closed unexpectedly"));
-                    }
-                    Err(RecvTimeoutError::Timeout) => (),
-                }
-            } else {
-                match self.child.try_wait() {
-                    Ok(Some(status)) => {
-                        self.reaped = true;
-                        return Ok(status);
-                    }
-                    Err(e) => {
-                        self.reaped = e.raw_os_error() == Some(libc::ECHILD);
-                        return Err(e.into());
-                    }
-                    Ok(None) => {
-                        thread::sleep(pause.min(poll));
-                        poll = (poll * 2).min(Duration::from_millis(16));
-                    }
-                }
+            if pending == 0 {
+                break;
             }
+            match completion.recv_timeout(pause) {
+                Ok(Completion::Stream(result)) => result?,
+                Ok(Completion::Exit(Ok(()))) => (),
+                Ok(Completion::Exit(Err(e))) => {
+                    self.reaped = e.raw_os_error() == Some(libc::ECHILD);
+                    return Err(e.into());
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(Error::blocked("child stream closed unexpectedly"));
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+            }
+            pending -= 1;
         }
+        let status = self.child.wait();
+        self.reaped = status.is_ok()
+            || status
+                .as_ref()
+                .is_err_and(|e| e.raw_os_error() == Some(libc::ECHILD));
+        Ok(status?)
     }
 }
 
@@ -349,6 +372,14 @@ mod tests {
     }
 
     #[test]
+    fn observing_an_exit_preserves_ownership_until_the_final_wait() {
+        let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = Pid::from_child(&child);
+        observe_exit(pid, None::<io::Empty>, &mut Vec::new()).unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
     fn a_detached_descendant_cannot_hold_any_pipe_past_the_deadline() {
         let dir = tempfile::tempdir().unwrap();
         let ready = dir.path().join("detached");
@@ -374,6 +405,42 @@ if os.fork() == 0:
         assert!(ready.is_file());
         assert_eq!(error.code, 124);
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn closing_both_output_pipes_does_not_hide_the_termination_signal() {
+        use std::os::unix::process::ExitStatusExt;
+        let output = exchange(
+            Command::new("/bin/sh").args(["-c", "exec 1>&- 2>&-; kill -KILL $$"]),
+            None,
+            Some(Duration::from_secs(5)),
+        )
+        .unwrap();
+        assert_eq!(output.status.signal(), Some(libc::SIGKILL));
+    }
+
+    #[test]
+    fn a_wait_without_pipes_cancels_the_leader_even_if_it_changes_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("moved");
+        let helper = r#"
+import os, sys, time
+os.setpgid(0, os.getpgid(os.getppid()))
+open(sys.argv[1], 'w').close()
+time.sleep(10)
+"#;
+        let start = Instant::now();
+        let error = status(
+            Command::new("python3")
+                .args(["-IS", "-c", helper])
+                .arg(&marker),
+            None,
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(marker.is_file());
+        assert_eq!(error.code, 124);
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

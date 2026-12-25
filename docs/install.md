@@ -49,7 +49,7 @@ The first build downloads the dependencies pinned in `Cargo.lock`. The launcher 
 
 If the checkout's template pins change, the binary refuses to create or start a run until you rebuild. You can still inspect an existing run and use `cleanup` with its original state directory.
 
-An existing checkout keeps its state, verified templates and `bin/maclab` compatibility link. Finish any active work before updating. For an interrupted run, use the same state directory and follow the [recovery procedure](runner-reference.md#ownership-and-concurrency).
+An existing checkout keeps its state, verified templates and `bin/maclab` compatibility link. Finish any active work before updating. If a shell or early Rust run was interrupted, use the same state directory and follow the [one-time recovery procedure](runner-reference.md#ownership-and-concurrency). Unversioned records support inspection and cleanup only. Start a fresh run for a new verdict.
 
 ### Use the skill in other projects
 

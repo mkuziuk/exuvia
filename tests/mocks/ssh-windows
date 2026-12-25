@@ -5,25 +5,28 @@ root=${MOCK_MACLAB_ROOT:?}
 joined="$*"
 print -r -- "$joined" >> "$root/ssh-windows-commands"
 [[ ${MOCK_WINDOWS_SSH_FAIL:-0} != 1 ]] || exit 255
-
-encoded=$(print -rn -- "$joined" | /usr/bin/perl -ne 'print $1 if /(?:-EncodedCommand|-enc)(?:=|\s+)([A-Za-z0-9+\/=]+)/i')
-decoded=""
-if [[ -n "$encoded" ]]; then
-  decoded=$(print -rn -- "$encoded" | /usr/bin/base64 -D 2>/dev/null | /usr/bin/iconv -f UTF-16LE -t UTF-8 2>/dev/null || true)
+if [[ ${MOCK_SSH_MISS_ONCE:-0} == 1 && ${argv[-1]:-} == 'cmd.exe /d /c exit 0' ]]; then
+  [[ -s "$root/ssh-probes" ]] || { print -r -- miss > "$root/ssh-probes"; exit 255; }
+  print -r -- ready >> "$root/ssh-probes"
 fi
-print -r -- "$decoded" >> "$root/powershell-decoded"
 
-# Recover the independently encoded argv solely for mock dispatch and
-# round-trip assertions. The SSH argv and decoded wrapper contain no raw args.
+# Decode the shell/early Rust array and the current packed argv in the same
+# process. A final NUL protects trailing newlines from command substitution.
+packet=$(/usr/bin/perl -MMIME::Base64=decode_base64 -MEncode=decode -e '
+  my ($encoded) = $ARGV[0] =~ /(?:-EncodedCommand|-enc)(?:=|\s+)([A-Za-z0-9+\/=]+)/i;
+  my $script = decode("UTF-16LE", decode_base64($encoded // ""));
+  print $script, "\0";
+  if ($script =~ /FromBase64String\(\x27([A-Za-z0-9+\/=]+)\x27\)/) {
+    print decode_base64($1), "\0";
+  } elsif ($script =~ /\$encoded\s*=\s*\@\((.*?)\)/s) {
+    my $words = $1;
+    while ($words =~ /\x27([A-Za-z0-9+\/=]*)\x27/g) { print decode_base64($1), "\0" }
+  }
+' -- "$joined")
 typeset -a remote_argv
-remote_argv=()
-tokens=$(print -rn -- "$decoded" | /usr/bin/perl -ne 'if (/\$encoded\s*=\s*\@\((.*?)\)/s) { $x=$1; while ($x =~ /'\''([A-Za-z0-9+\/=]*)'\''/g) { print "X$1\n" } }')
-if [[ -n "$tokens" ]]; then
-  for token in ${(f)tokens}; do
-    token=${token#X}
-    remote_argv+=("$(print -rn -- "$token" | /usr/bin/base64 -D 2>/dev/null || true)")
-  done
-fi
+remote_argv=("${(@0)packet}")
+print -r -- "$remote_argv[1]" >> "$root/powershell-decoded"
+remote_argv=("${(@)remote_argv[2,-2]}")
 semantic="${(j: :)remote_argv}"
 if (( ${#remote_argv} )); then
   printf '%s\n' "${remote_argv[@]}" >> "$root/windows-argv-lines"
@@ -53,6 +56,7 @@ if [[ -n "$request_base64" ]]; then
 
   case "$action" in
     health)
+      [[ ${MOCK_WINDOWS_EXPIRED_LOGON:-0} != 1 ]] || exit 1
       interactive=true
       explorer=true
       capture=true
@@ -108,12 +112,18 @@ if [[ -n "$request_base64" ]]; then
       [[ ${MOCK_READINESS_BAD_VALUE:-0} != 1 ]] || value='{"text":"stale marker"}'
       shot=$("$winapp" screenshot -w "$hwnd" --output "$image" --json \
         | jq -c --arg image "$image" --argjson pid "${MOCK_READINESS_BAD_PID:-5150}" '.filePath = $image | .processId = $pid')
+      if [[ ${MOCK_WINDOWS_FAIL_VARIANCE:-0} == 1 ]]; then
+        print -r -- '{"success":false,"error":{"code":"readiness_failed","message":"pixel-variance","detail":"Screenshot is visually blank."}}'
+        exit 1
+      fi
       jq -cn --argjson session "$session_id" --argjson active "$active_session" --arg user "$user" \
+        --argjson colors "${MOCK_READINESS_SAMPLED_COLORS:-2}" \
         --arg fixture "$fixture" --argjson pid "${MOCK_READINESS_LAUNCH_PID:-5150}" \
         --argjson window "$window" --arg tree "$tree" --arg waited "$waited" --arg value "$value" --arg shot "$shot" \
         '{success:true,exitCode:0,session:{pid:4242,sessionId:$session,activeConsoleSessionId:$active,user:$user},
           output:{launch:{filePath:$fixture,processId:$pid,hwnd:null,windowTitle:null},
-            window:$window,inspect:$tree,wait:$waited,value:$value,screenshot:$shot}}'
+            window:$window,inspect:$tree,wait:$waited,value:$value,screenshot:$shot,
+            variance:{nonblank:true,sampledColors:$colors,width:1426,height:893}}}'
       ;;
     see)
       print -r -- "$request" >> "$root/see-requests"
@@ -184,9 +194,12 @@ fi
 # Run-owned helpers do not exist before SCP. The image may already carry the
 # right runner, or its read-only copy may need replacing.
 if [[ "$semantic" == *'Get-ScheduledTaskInfo'* && "$semantic" == *'ParseFile('* ]]; then
-  print -r -- '{"taskState":"Ready","lastTaskResult":1,"explorerSessions":[],"logonUI":true,"passwordExpired":false,"scripts":[]}'
+  expired=false
+  [[ ${MOCK_WINDOWS_EXPIRED_LOGON:-0} != 1 ]] || expired=true
+  printf '{"taskState":"Ready","lastTaskResult":1,"explorerSessions":[],"logonUI":true,"passwordExpired":%s,"scripts":[]}\n' "$expired"
 elif [[ "$semantic" == *'Get-FileHash'* && "$semantic" == *'New-Item -ItemType Directory'* ]]; then
   print -r -- prepare >> "$root/guest-helper-checks"
+  : > "$root/guest-helper-uploads"
   [[ "$semantic" == *'Test-Path -LiteralPath $dir -PathType Container'* ]]
   [[ ${remote_argv[-3]} == *'\helpers' && ${remote_argv[-2]} == 'C:\ProgramData\maclab\interactive-runner.ps1' ]]
   hash=$(/usr/bin/shasum -a 256 -- "$MACLAB_HOME/libexec/guest/windows/interactive-runner.ps1" | /usr/bin/awk '{print $1}')
@@ -201,7 +214,7 @@ elif [[ "$semantic" == *'Get-FileHash'* && "$semantic" == *'ConvertTo-Json'* ]];
   for guest_path in "${remote_argv[@]:6}"; do
     helper=${guest_path##*\\}
     if [[ "$helper" != interactive-runner.ps1 || ${MOCK_WINDOWS_RUNNER_STALE:-0} == 1 ]]; then
-      /usr/bin/grep -Fq -- "${guest_path//\\//}" "$root/scp-commands" || exit 1
+      /usr/bin/grep -Fxq -- "${guest_path//\\//}" "$root/guest-helper-uploads" || exit 1
     fi
     hash=$(/usr/bin/shasum -a 256 -- "$MACLAB_HOME/libexec/guest/windows/$helper" | /usr/bin/awk '{print $1}')
     [[ ${MOCK_WINDOWS_HELPER_STALE:-} != "$helper" ]] || hash=$(printf '%064d' 0)
@@ -241,6 +254,7 @@ elif [[ "$semantic" == *'Win32_OperatingSystem'* && "$semantic" == *'Win32_Proce
   /usr/bin/jq -cn --arg architecture "$architecture" --arg tools "$tools" \
     '{caption:"Microsoft Windows 11 Pro",version:"10.0.26100",build:"26100.1742",updateLevel:"",architecture:$architecture,toolsStatus:$tools,toolsVersion:"13.0.0",displayWidth:1440,displayHeight:900}'
 elif [[ "$semantic" == *'prove-image.ps1'* ]]; then
+  # Earlier controllers still run the standalone variance probe in comparisons.
   if [[ ${MOCK_WINDOWS_FAIL_VARIANCE:-0} == 1 ]]; then
     print -r -- '{"nonblank":false,"sampledColors":1,"width":1426,"height":893}'
   else

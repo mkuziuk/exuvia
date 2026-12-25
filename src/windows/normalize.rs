@@ -68,12 +68,14 @@ fn flatten(nodes: &Value, window: &Value, controls: &mut Vec<Value>) {
             && matches!(element["isOffscreen"], Value::Null | Value::Bool(false))
             && rect["width"].as_f64().is_some_and(|n| n > 0.0)
             && rect["height"].as_f64().is_some_and(|n| n > 0.0);
-        controls.push(json!({
+        let mut control = json!({
             "id":selector, "selector":selector, "automation_id":automation,
             "name":element["name"].as_str().unwrap_or_default(),
             "role_description":role,"is_actionable":actionable,
-            "bounds":rect,"raw":element,"window_hwnd":window["hwnd"],"window_title":window["title"]
-        }));
+            "bounds":rect,"window_hwnd":window["hwnd"],"window_title":window["title"]
+        });
+        control["raw"] = element.clone();
+        controls.push(control);
         flatten(&element["children"], window, controls);
     }
 }

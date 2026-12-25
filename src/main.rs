@@ -8,12 +8,14 @@ mod fusion;
 mod json;
 mod kvm;
 mod lifecycle;
+mod linux;
 mod lock;
 mod model;
 mod report;
 mod run;
 mod secret;
 mod signals;
+mod state;
 mod support;
 mod tart;
 mod template;
@@ -34,19 +36,12 @@ use model::{Backend, Identity, Outcome, Platform, Status, Target, identity};
 use run::Run;
 use signals::check_interrupted;
 use support::*;
+use workflow::install;
 
 use std::{
     io::{self, Write},
     process::ExitCode,
 };
-
-fn install(run: &Run, artifact: StagedArtifact, app: &str) -> Result<String> {
-    run.check_guest()?;
-    match run.platform {
-        Platform::Windows => windows::install(run, artifact, app),
-        Platform::Macos | Platform::Linux => tart::install(run, artifact, app),
-    }
-}
 
 fn main() -> ExitCode {
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));

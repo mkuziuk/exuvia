@@ -65,8 +65,9 @@ for platform in macos linux windows; do
   esac
   id=$(new_run_for "$platform" "collect-$platform")
   mock_platform_owner "$platform" "$id"
+  [[ $platform != windows ]] || mock_windows_helpers "$id"
   export record=$(state_path "$id")
-  jq '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at' "$record" > "$record.tmp"
+  jq '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at | .architecture = .expected_architecture' "$record" > "$record.tmp"
   mv "$record.tmp" "$record"
   result=$(result_for "$id")
   logs="$result/logs"
@@ -100,7 +101,7 @@ for swap in link directory; do
   id=$(new_run_for linux "moved-logs-$swap")
   mock_platform_owner linux "$id"
   export bank="$temp/$id" record=$(state_path "$id") mock=ssh-linux
-  jq '.status="running" | .ready_at=.started_at | .ip="192.0.2.10"' "$record" > "$record.tmp"
+  jq '.status="running" | .ready_at = .started_at | .architecture = .expected_architecture | .ip="192.0.2.10"' "$record" > "$record.tmp"
   mv "$record.tmp" "$record"
   mkdir -p "$bank/other"
   print original > "$bank/other/app-unit.log"
@@ -120,7 +121,7 @@ for problem in first-setup retry-setup archive-ssh archive-scp optional-archive 
   mock_platform_owner "$platform" "$id"
   export record=$(state_path "$id") bank="$temp/$problem"
   mkdir "$bank"
-  jq '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at' "$record" > "$record.tmp"
+  jq '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at | .architecture = .expected_architecture' "$record" > "$record.tmp"
   mv "$record.tmp" "$record"
   result=$(result_for "$id")
   finish=(finish --run-id "$id" --status PASS --summary Done)
@@ -153,9 +154,10 @@ done
 # certify collection, even when an earlier attempt had completed.
 id=$(new_run_for windows lost-transport)
 mock_platform_owner windows "$id"
+mock_windows_helpers "$id"
 export record=$(state_path "$id") bank="$temp/disconnected" mock=ssh-windows
 mkdir "$bank"
-jq '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at | .collected_at = .started_at' \
+jq '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at | .architecture = .expected_architecture | .collected_at = .started_at' \
   "$record" > "$record.tmp"
 mv "$record.tmp" "$record"
 MOCK_WINDOWS_SSH_FAIL=1 expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Done
@@ -165,7 +167,7 @@ expect_exit 1 /usr/bin/grep -Fq 'Diagnostics collected' "$(result_for "$id")/tim
 
 # A malformed flag or a contradiction with other credential evidence must
 # block collection without guest calls. Finish still owns teardown.
-for problem in malformed missing reset omitted; do
+for problem in malformed missing reset omitted missing-policy missing-uses; do
   id=$(new_run_for linux "invalid-omissions-$problem")
   mock_platform_owner linux "$id"
   export record=$(state_path "$id") bank="$temp/$problem"
@@ -173,6 +175,8 @@ for problem in malformed missing reset omitted; do
   jq --arg problem "$problem" '
       .ip = "192.0.2.20" | .status = "running" |
       if $problem == "malformed" then .secret_bearing = "false"
+      elif $problem == "missing-policy" then del(.secret_bearing,.secret_uses)
+      elif $problem == "missing-uses" then del(.secret_uses)
       elif $problem == "omitted" then .video = {status:"omitted"}
       else .secret_uses = [{alias:"fixture.password",used_at:.started_at}] |
         if $problem == "missing" then del(.secret_bearing) else .secret_bearing = false end
@@ -219,7 +223,7 @@ id=$(new_run_for linux stalled-collection)
 mock_platform_owner linux "$id"
 export record=$(state_path "$id") bank="$temp/stalled" mock=held
 mkdir "$bank"
-jq '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at' "$record" > "$record.tmp"
+jq '.ip = "192.0.2.20" | .status = "running" | .ready_at = .started_at | .architecture = .expected_architecture' "$record" > "$record.tmp"
 mv "$record.tmp" "$record"
 MACLAB_SSH_TIMEOUT_SECONDS=1 expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Stalled
 for child in "$bank"/child.*; do
@@ -269,7 +273,7 @@ for mode in kvm legacy; do
   record=$(state_path "$id")
   jq '.ip = "192.0.2.10" | .status = "running" |
       if .hypervisor == "kvm" then .runner_lease_at = 0
-      else del(.hypervisor,.execution_host,.secret_bearing,.secret_uses) end' "$record" > "$record.tmp"
+      else del(.hypervisor,.execution_host) end' "$record" > "$record.tmp"
   mv "$record.tmp" "$record"
   exuvia collect --run-id "$id" <<< 'must not reach a guest' >/dev/null
   [[ ! -e "$bank/parallel" && ! -e "$bank/in-flight" && ! -e "$bank/read-stdin" ]]

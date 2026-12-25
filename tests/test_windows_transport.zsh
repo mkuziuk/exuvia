@@ -10,15 +10,13 @@ platform_test_setup
 export MACLAB_SSH_BIN="$MACLAB_HOME/tests/mocks/ssh-windows"
 
 new_run_for windows windows-transport >/dev/null
-mock_platform_owner windows windows-transport
+exuvia up --run-id windows-transport >/dev/null
 state_file=$(state_path windows-transport)
 tmp_state="$state_file.tmp.test"
 /usr/bin/jq '
-  .ip = "192.0.2.20"
-  | .status = "running"
-  | .ready_at = .started_at
-  | .secret_bearing = true
+  .secret_bearing = true
   | .secret_uses = [{alias:"fixture.password",used_at:.started_at}]
+  | .secret_pending_fields = ["a" * 64]
   | .guest_version = "Windows 11 Pro"
   | .guest_build = "26100.1742"
   | .architecture = "arm64"
@@ -27,23 +25,23 @@ tmp_state="$state_file.tmp.test"
 ' "$state_file" > "$tmp_state"
 /bin/mv "$tmp_state" "$state_file"
 
-# Every argv item is independently Base64 encoded before entering PowerShell.
-# Metacharacters and Unicode must round-trip as data and never appear in the
-# SSH command or PowerShell source.
+# The packed arguments must preserve empty values, metacharacters, Unicode
+# and embedded line breaks without exposing them as shell or PowerShell code.
 sentinel='semi;$(touch NEVER)-雪-"quotes"-$env:USERPROFILE'
-exuvia exec --run-id windows-transport -- \
-  'C:\Program Files\Maclab\fixture.exe' '' "$sentinel" 'plain value' >/dev/null
-assert_file_contains "$mock_root/windows-argv-lines" 'C:\Program Files\Maclab\fixture.exe'
-assert_file_contains "$mock_root/windows-argv-lines" "$sentinel"
-assert_file_contains "$mock_root/windows-argv-lines" 'plain value'
+words=('C:\Program Files\Maclab\fixture.exe' '' '' "$sentinel" 'plain value' $'two\nlines\n' '')
+: > "$mock_root/windows-argv-lines"
+exuvia exec --run-id windows-transport -- "${words[@]}" >/dev/null
+printf '%s\n' "${words[@]}" '--' > "$temp/expected-argv"
+cmp "$temp/expected-argv" "$mock_root/windows-argv-lines"
 if /usr/bin/grep -Fq -- "$sentinel" "$mock_root/ssh-windows-commands" "$mock_root/powershell-decoded"; then
   print -u2 -r -- 'Raw arguments appeared in a transport command'
   exit 1
 fi
 assert_file_contains "$mock_root/powershell-decoded" '[Convert]::FromBase64String'
 assert_file_contains "$mock_root/powershell-decoded" '[ScriptBlock]::Create($source)'
-assert_file_contains "$mock_root/powershell-decoded" '$rest = @(); if ($argv.Count -gt 1)'
-assert_file_contains "$mock_root/powershell-decoded" '$scriptArgs = @(); if ($commandIndex + 2 -lt $rest.Count)'
+assert_file_contains "$mock_root/powershell-decoded" '.Split([char]0)'
+assert_file_contains "$mock_root/powershell-decoded" 'if ($null -eq $rest) { $rest = @() }'
+assert_file_contains "$mock_root/powershell-decoded" 'if ($null -eq $scriptArgs) { $scriptArgs = @() }'
 assert_file_contains "$mock_root/ssh-windows-commands" 'powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand'
 
 # Every call resolves a fresh, complete connection record before using

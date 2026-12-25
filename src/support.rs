@@ -1,7 +1,7 @@
 use std::{
     env,
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
@@ -21,8 +21,17 @@ pub fn epoch() -> u64 {
     Utc::now().timestamp() as u64
 }
 
+fn digest_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut value = String::with_capacity(64);
+    for byte in bytes {
+        write!(value, "{byte:02x}").expect("writing to a String is infallible");
+    }
+    value
+}
+
 pub fn sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    digest_hex(&Sha256::digest(bytes))
 }
 
 pub fn sha256_hex(text: &str) -> bool {
@@ -35,8 +44,35 @@ pub fn lowercase_sha256(text: &str) -> bool {
 
 pub fn sha256_file(path: &Path) -> Result<String> {
     let mut digest = Sha256::new();
-    io::copy(&mut File::open(path)?, &mut digest)?;
-    Ok(format!("{:x}", digest.finalize()))
+    let mut file = File::open(path)?;
+    let mut buffer = vec![0u8; 128 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => digest.update(&buffer[..n]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(digest_hex(&digest.finalize()))
+}
+
+// The archive makes one trip to a local Tart guest. Fast deflate avoids
+// spending seconds recompressing a large bundle before the guest can boot.
+fn package_app(source: &Path, zip: &Path) -> Result<()> {
+    let output = crate::transport::exchange(
+        std::process::Command::new("/usr/bin/ditto")
+            .args(["-c", "-k", "--sequesterRsrc", "--keepParent"])
+            .args(["--zlibCompressionLevel", "1"])
+            .arg(source)
+            .arg(zip),
+        None,
+        None,
+    )?;
+    if !output.status.success() {
+        return Err(Error::blocked("failed to package app bundle for transfer"));
+    }
+    Ok(())
 }
 
 /// A staging attempt must never replace a previous installation's provenance.
@@ -51,14 +87,24 @@ pub struct StagedArtifact {
     guest_path: Option<String>,
 }
 
+/// Only an adapter that has verified the guest reply can identify the
+/// launch token. Keep the command's display output separate from it.
+pub struct InstallReceipt {
+    pub token: String,
+    pub output: String,
+    pub architecture: String,
+    pub artifact_type: Option<String>,
+    pub x64_emulated: Option<bool>,
+}
+
 impl StagedArtifact {
     pub fn new(run: &Run, source: &Path) -> Result<Self> {
         // A disconnected SSH client cannot cancel an installer that is
         // already running in the guest. Do not even replace its input file.
         if run
             .state()?
-            .get("install_pending")
-            .is_some_and(|attempt| attempt["installer_exited"] != true)
+            .install_pending
+            .is_some_and(|attempt| !attempt.installer_exited)
         {
             return Err(Error::blocked(
                 "an earlier installer may still be running. Clean up and use a fresh guest",
@@ -89,17 +135,7 @@ impl StagedArtifact {
         // replace it while the VM is booting or SSH is preparing a transfer.
         let payload = if bundle {
             let zip = staging.path().join("artifact.zip");
-            let result = crate::transport::exchange(
-                std::process::Command::new("/usr/bin/ditto")
-                    .args(["-c", "-k", "--sequesterRsrc", "--keepParent"])
-                    .arg(&source)
-                    .arg(&zip),
-                None,
-                None,
-            )?;
-            if !result.status.success() {
-                return Err(Error::blocked("failed to package app bundle for transfer"));
-            }
+            package_app(&source, &zip)?;
             zip
         } else {
             let copy = staging.path().join(source.file_name().unwrap());
@@ -129,27 +165,38 @@ impl StagedArtifact {
     /// Once the installer can change the guest, a lost SSH reply cannot
     /// prove the previously launched build is still installed. Keep its
     /// checksum as history, but retire its launch and window before sending.
-    pub fn invoke(&self, run: &Run, args: &[&str]) -> Result<std::process::Output> {
-        run.modify(|state| {
-            run.retire_launch(state, false)?;
-            state["install_pending"] = json!({"started_at":self.started_at});
-            Ok(())
+    pub fn invoke(
+        &self,
+        run: &Run,
+        install: impl FnOnce() -> Result<std::process::Output>,
+    ) -> Result<std::process::Output> {
+        run.edit(|state| {
+            run.retire_launch(state, false);
+            state.install_pending = Some(crate::state::PendingInstall {
+                started_at: self.started_at.clone(),
+                installer_exited: false,
+            });
         })?;
-        let output = crate::transport::output(run, args, None)?;
+        let output = install()?;
         // Once the remote command has returned, an invalid receipt still
         // prevents a pass but a verified reinstall is safe. OpenSSH reserves
         // exit 255 for transport failures, including a lost reply.
         if matches!(output.status.code(), Some(0..=254)) {
-            run.update(json!({"install_pending": {
-                "started_at":self.started_at, "installer_exited":true
-            }}))?;
+            run.modify(|state| {
+                let pending = state
+                    .install_pending
+                    .as_mut()
+                    .filter(|attempt| attempt.started_at == self.started_at)
+                    .ok_or_else(|| Error::blocked("guest installation changed during execution"))?;
+                pending.installer_exited = true;
+                Ok(())
+            })?;
         }
         Ok(output)
     }
 
-    pub fn publish(self, run: &Run, mut metadata: Value) -> Result<()> {
+    pub fn publish(self, run: &Run, receipt: InstallReceipt) -> Result<InstallReceipt> {
         let artifact = checked_path(&self.source)?;
-        metadata["artifact"] = json!(artifact);
         let source = if artifact.ends_with(".app") {
             "artifact.zip"
         } else {
@@ -166,31 +213,41 @@ impl StagedArtifact {
         }
         atomic_file(&checksum, |file| {
             writeln!(file, "{}  {source}", self.digest)?;
-            if let Some(remote) = self.guest_path {
+            if let Some(remote) = &self.guest_path {
                 write_json(
                     &safe_relative(run.results()?, "install/transfer-proof.json")?,
                     &json!({
                         "verified": "guest-sha256-readback", "sha256": self.digest, "guest_path": remote,
                     }),
                 )?;
-                metadata["artifact_transferred_sha256"] = json!(self.digest);
             }
             Ok(())
         })?;
         // The atomic state replacement is authoritative for reports.
-        metadata["artifact_sha256"] = self.digest.into();
-        metadata["install_start_at"] = self.started_at.into();
-        run.modify(|state| {
-            let record = state
-                .as_object_mut()
-                .ok_or_else(|| Error::blocked("invalid run state"))?;
-            record.remove("install_pending");
-            let Value::Object(fields) = metadata else {
-                return Err(Error::blocked("invalid installation metadata"));
-            };
-            record.extend(fields);
-            Ok(())
-        })
+        run.edit(|state| {
+            state.install_pending = None;
+            state.install_start_at = Some(self.started_at);
+            state.installed_at = Some(now());
+            state.installed_app = Some(receipt.token.clone());
+            state.artifact = Some(artifact.to_owned());
+            state.artifact_transferred_sha256 = self.guest_path.map(|_| self.digest.clone());
+            state.artifact_sha256 = Some(self.digest);
+            state.artifact_architecture = Some(receipt.architecture.clone());
+            state.artifact_type = receipt.artifact_type.clone();
+            state.x64_emulated_smoke = receipt.x64_emulated;
+        })?;
+        run.event(
+            "Artifact installed",
+            "Transferred and installed the supplied application artifact in the guest.",
+            crate::Outcome::Pass,
+        )?;
+        Ok(receipt)
+    }
+}
+
+pub fn append_log(path: &Path, bytes: &[u8]) {
+    if let Some(mut file) = diagnostic_log(path) {
+        let _ = file.write_all(bytes);
     }
 }
 
@@ -297,7 +354,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     atomic_file(path, |file| Ok(file.write_all(bytes)?))
 }
 
-pub fn write_json(path: &Path, data: &Value) -> Result<()> {
+pub fn write_json(path: &Path, data: &impl serde::Serialize) -> Result<()> {
     let mut bytes = serde_json::to_vec_pretty(data)?;
     bytes.push(b'\n');
     atomic_write(path, &bytes)
@@ -307,4 +364,48 @@ pub fn read_json(path: &Path) -> Result<Value> {
     let bytes = fs::read(path)
         .map_err(|e| Error::blocked(format!("cannot read {}: {e}", path.display())))?;
     Ok(crate::json::parse(&bytes)?)
+}
+
+#[test]
+fn both_checksum_paths_match_the_million_a_test_vector() -> Result<()> {
+    let source = vec![b'a'; 1_000_000];
+    let expected = "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0";
+    let mut file = NamedTempFile::new()?;
+    file.write_all(&source)?;
+    assert_eq!(sha256(&source), expected);
+    assert_eq!(sha256_file(file.path())?, expected);
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn packaging_preserves_the_original_app_contents_and_layout() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let bundle = "Sample App.app/Contents/MacOS";
+    let source = dir.path().join(bundle);
+    fs::create_dir_all(&source)?;
+    let binary = source.join("Sample");
+    fs::write(&binary, b"before\0")?;
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
+    std::os::unix::fs::symlink("Sample", source.join("Current"))?;
+
+    let zip = dir.path().join("artifact.zip");
+    package_app(&dir.path().join("Sample App.app"), &zip)?;
+    fs::write(&binary, b"replaced during boot")?;
+    let unpack = dir.path().join("unpacked");
+    let status = std::process::Command::new("/usr/bin/ditto")
+        .args(["-x", "-k"])
+        .arg(&zip)
+        .arg(&unpack)
+        .status()?;
+    assert!(status.success());
+    let restored = unpack.join(bundle);
+    assert_eq!(
+        fs::read_link(restored.join("Current"))?,
+        Path::new("Sample")
+    );
+    let file = restored.join("Sample");
+    assert_eq!(fs::read(&file)?, b"before\0");
+    assert_eq!(file.metadata()?.mode() & 0o777, 0o755);
+    Ok(())
 }

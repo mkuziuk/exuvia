@@ -12,6 +12,20 @@ export MACLAB_JQ_BIN=/usr/bin/false
 [[ $("$MACLAB_HOME/bin/maclab" state-dir) == "$state" ]]
 [[ $("$MACLAB_HOME/target/release/exuvia" state-dir) == "$state" ]]
 
+# The release build must resolve installed roots without a second shell.
+# This checkout deliberately has no libexec/state-dir.zsh fallback.
+mkdir -p "$temp/installed/"{config,target/release}
+ln -s "$MACLAB_HOME/target/release/exuvia" "$temp/installed/target/release/exuvia"
+configured=(env -u MACLAB_STATE_DIR MACLAB_HOME="$temp/installed" "$MACLAB_HOME/bin/exuvia")
+pointer="$temp/installed/config/state-dir.local"
+print -r -- "${state:A}" > "$pointer"
+[[ $("${configured[@]}" state-dir) == "${state:A}" ]]
+ln -s "$state" "$temp/alias"
+for invalid in relative / "${temp:A}/alias" $'broken\npath' $'\xff'; do
+  print -r -- "$invalid" > "$pointer"
+  expect_exit 2 "${configured[@]}" state-dir
+done
+
 # A build from another set of pins must not select a template. Existing
 # state and cleanup stay available while the new binary is being built.
 mkdir -p "$temp/changed/config"
@@ -201,17 +215,81 @@ exuvia cleanup --run-id "$id" >/dev/null
 jq -e '.status == "deleted" and .video.status == "failed"' "$record" >/dev/null
 [[ ! -e "$state/active/linux" && ! -e "$destination" ]]
 
+# A corrupt receipt blocks guest actions and reports, including retention.
+# It still belongs in the record after teardown for diagnosis.
+for command in finish cleanup; do
+  id=$(new_run_for linux "broken-receipt-$command")
+  exuvia up --run-id "$id" >/dev/null
+  record=$(state_path "$id")
+  destination=$(result_for "$id")
+  jq '.artifact_sha256 = ["damaged"] | .install_pending = null | .extra_proof = {future:1}' \
+    "$record" > "$record.tmp"
+  mv "$record.tmp" "$record"
+  : > "$mock_root/ssh-commands"
+  expect_exit 2 exuvia exec --run-id "$id" -- hostname
+  expect_exit 2 exuvia down --run-id "$id" --keep-on-failure
+  if [[ $command == finish ]]; then
+    expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Done
+  else
+    exuvia cleanup --run-id "$id" >/dev/null
+  fi
+  jq -e '.status == "deleted" and .artifact_sha256 == ["damaged"] and has("install_pending")
+    and .install_pending == null and .extra_proof.future == 1 and .outcome != "PASS"' "$record" >/dev/null
+  [[ ! -s "$mock_root/ssh-commands" && ! -e "$state/active/linux" && ! -e "$destination/report.md" ]]
+done
+
+# Only proofs for the recorded hypervisor authorize teardown. Preserve all
+# other data without trusting it, including a previous malformed end time.
+id=$(new_run_for linux damaged-foreign-proof)
+exuvia up --run-id "$id" >/dev/null
+record=$(state_path "$id")
+jq 'del(.hypervisor) | .finished_at = [] | .fusion_directory = false | .runner_owner = 42 |
+    .vm_start_at = 17 | .ready_at = false | .blocked_reason = {}' \
+  "$record" > "$temp/owned-tart"
+jq '.tart_clone_confirmed = "true"' "$temp/owned-tart" > "$record"
+: > "$mock_root/tart-commands"
+expect_exit 2 exuvia cleanup --run-id "$id"
+[[ ! -s "$mock_root/tart-commands" && -e "$state/active/linux" ]]
+cp "$temp/owned-tart" "$record"
+expect_exit 2 exuvia exec --run-id "$id" -- hostname
+exuvia cleanup --run-id "$id" >/dev/null
+jq -e '.status == "deleted" and (.finished_at | type) == "string" and
+    .fusion_directory == false and .runner_owner == 42 and
+    .vm_start_at == 17 and .ready_at == false and .blocked_reason == {}' "$record" >/dev/null
+[[ ! -e "$state/active/linux" ]]
+
+# Unknown versions and invalid routing fields are never migration candidates.
+id=$(new_run_for linux unknown-schema)
+record=$(state_path "$id")
+cp "$record" "$temp/valid-state"
+for patch in '.state_schema = 2' '.state_schema = null' '.hypervisor = null' \
+             '.linux_x64 = null' '.execution_host = []' '.status = {"deleted":null}'; do
+  jq "$patch" "$temp/valid-state" > "$record"
+  cp "$record" "$temp/bad-state"
+  : > "$mock_root/tart-commands"
+  expect_exit 2 exuvia up --run-id "$id"
+  expect_exit 2 exuvia cleanup --run-id "$id"
+  cmp "$temp/bad-state" "$record"
+  [[ ! -s "$mock_root/tart-commands" && ! -e "$state/active/linux" ]]
+done
+mv "$temp/valid-state" "$record"
+exuvia cleanup --run-id "$id" >/dev/null
+
 # The shell did not pin the results inode. If it is already gone on the
 # first Rust update, the next report must not adopt a foreign directory.
 id=$(new_run_for linux missing-on-upgrade)
 exuvia up --run-id "$id" >/dev/null
 record=$(state_path "$id")
 destination=$(result_for "$id")
-jq 'del(.result_directory)' "$record" > "$record.tmp"
+jq 'del(.state_schema, .recovery_only, .result_directory)' "$record" > "$record.tmp"
 mv "$record.tmp" "$record"
+cp "$record" "$temp/shell-state"
+expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Legacy
+cmp "$temp/shell-state" "$record"
 mv "$destination" "$temp/before-upgrade"
 exuvia down --run-id "$id" >/dev/null
 jq -e '.status == "deleted" and has("result_directory") and .result_directory == null' "$record" >/dev/null
+expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Legacy
 mkdir "$destination"
 touch "$destination/foreign"
 expect_exit 1 exuvia report --run-id "$id" --status PASS --summary Legacy
@@ -222,7 +300,7 @@ expect_exit 1 exuvia report --run-id "$id" --status PASS --summary Legacy
 id=$(new_run_for linux old-unlocked)
 exuvia up --run-id "$id" >/dev/null
 record=$(state_path "$id")
-jq 'del(.start_requested_at, .tart_clone_confirmed)' "$record" > "$record.tmp"
+jq 'del(.state_schema, .recovery_only, .start_requested_at, .tart_clone_confirmed)' "$record" > "$record.tmp"
 mv "$record.tmp" "$record"
 mv "$state/active/linux" "$temp/old-slot"
 : > "$mock_root/ssh-commands"
@@ -527,7 +605,7 @@ for platform in macos linux; do
   fi
   new_run_for "$platform" "$id" >/dev/null
   record=$(state_path "$id")
-  jq --arg vm "$vm" 'del(.identity_schema) | .status="running" | .ready_at=.started_at |
+  jq --arg vm "$vm" 'del(.state_schema,.recovery_only,.identity_schema) | .status="running" | .ready_at=.started_at |
       .vm_name=$vm | .launch_label="com.maclab.vm.linux.job"' "$record" > "$record.tmp"
   mv "$record.tmp" "$record"
   mock_platform_owner "$platform" "$id"
@@ -551,7 +629,7 @@ for platform in macos linux; do
   fi
   new_run_for "$platform" "$id" >/dev/null
   record=$(state_path "$id")
-  jq --arg vm "$vm" --arg label "$label" 'del(.identity_schema) | .status="running" |
+  jq --arg vm "$vm" --arg label "$label" 'del(.state_schema,.recovery_only,.identity_schema) | .status="running" |
       .ready_at=.started_at | .vm_name=$vm | .launch_label=$label' "$record" > "$record.tmp"
   mv "$record.tmp" "$record"
   mock_platform_owner "$platform" "$id"

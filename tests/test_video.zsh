@@ -132,6 +132,17 @@ jq 'del(.video)' "$MOCK_VIDEO_RECORD" > "$temp/lost.json"
 mv "$temp/lost.json" "$MOCK_VIDEO_RECORD"
 assert_report_blocked PASS_WITH_RETRY
 
+# A damaged capture receipt still has a live worker and a guest to remove.
+new_case linux broken-receipt --record-video
+start_capture
+jq '.video.console = {"id":"bad","pid":1.25}' "$MOCK_VIDEO_RECORD" > "$temp/broken.json"
+mv "$temp/broken.json" "$MOCK_VIDEO_RECORD"
+expect_exit 2 exuvia finish --run-id "$id" --status PASS --summary Mock
+assert_deleted
+assert_no_media
+[[ -f "$result/.video/stopped" ]]
+jq -e '.outcome == "BLOCKED" and .video.status == "failed"' "$MOCK_VIDEO_RECORD" >/dev/null
+
 # A stale completion entry must never block cleanup waiting for a writer.
 new_case linux broken-complete --record-video
 start_capture

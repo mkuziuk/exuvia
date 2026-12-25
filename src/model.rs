@@ -7,10 +7,17 @@ use crate::{Error, Result};
 // Keep the CLI, state file and adapter spellings in one place. In particular
 // "macos", "cleanup_failed" and "PASS_WITH_RETRY" are wire values.
 macro_rules! string_enum {
-    ($name:ident, $($variant:ident => $wire:literal),+ $(,)?) => {
-        #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+    ($(#[$meta:meta])* $name:ident, $($(#[$attr:meta])* $variant:ident => $wire:literal),+ $(,)?) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
         pub enum $name {
-            $(#[serde(rename = $wire)] $variant),+
+            $($(#[$attr])* #[serde(rename = $wire)] $variant),+
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+                String::deserialize(d)?.parse().map_err(serde::de::Error::custom)
+            }
         }
 
         impl $name {
@@ -39,14 +46,15 @@ macro_rules! string_enum {
 
 string_enum!(Platform, Macos => "macos", Linux => "linux", Windows => "windows");
 string_enum!(Backend, Tart => "tart", Fusion => "fusion", Kvm => "kvm");
-string_enum!(Status,
-    Created => "created", Starting => "starting", Running => "running", Stopping => "stopping",
+string_enum!(#[derive(Default)] Status,
+    #[default] Created => "created", Starting => "starting", Running => "running", Stopping => "stopping",
     Blocked => "blocked", CleanupFailed => "cleanup_failed", Deleted => "deleted", Kept => "kept",
 );
 string_enum!(Outcome,
     Pass => "PASS", PassWithRetry => "PASS_WITH_RETRY", Fail => "FAIL",
     Blocked => "BLOCKED", Skipped => "SKIPPED",
 );
+string_enum!(CredentialCleanup, Safe => "safe", Unsafe => "unsafe", Unconfirmed => "unconfirmed");
 
 impl Platform {
     pub fn local_backend(self) -> Backend {

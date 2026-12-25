@@ -5,19 +5,58 @@ use super::Fusion;
 use crate::{Error, Result, checked_path, env_or, transport};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
 use std::time::Duration;
 
 pub(super) const DEFAULT_APP: &str = "/Applications/VMware Fusion.app";
+const VMX_EXECUTABLE: &str = "Contents/Library/vmware-vmx";
 
-fn listing(column: &str) -> Result<Vec<u8>> {
+fn ps(column: &str, selection: &[&str]) -> Result<Vec<u8>> {
     let output = Command::new("/bin/ps")
-        .args(["-axww", "-o", column])
+        .args(selection)
+        .args(["-ww", "-o", column])
         .output()?;
-    if !output.status.success() {
+    if !output.status.success() || !output.stderr.is_empty() || !output.stdout.ends_with(b"\n") {
         return Err(Error::blocked("cannot query the Fusion process inventory"));
     }
     Ok(output.stdout)
+}
+
+// Darwin's -a includes ancestors and -f searches the full argv, including
+// aliases. Use fixed fragments only. Require launchd as a positive control
+// so that an empty or failed query cannot prove a VM absent.
+fn candidates(fragment: &str) -> std::io::Result<Output> {
+    Command::new("/usr/bin/pgrep")
+        .args(["-af", "-d", ",", &format!("^/sbin/launchd|{fragment}")])
+        .env("LC_ALL", "C")
+        .output()
+}
+
+fn candidate_pids(output: &Output) -> Option<&str> {
+    if !output.status.success() || !output.stderr.is_empty() {
+        return None;
+    }
+    let pids = std::str::from_utf8(&output.stdout)
+        .ok()?
+        .strip_suffix('\n')?;
+    let valid = pids.split(',').all(|pid| {
+        pid.bytes().all(|b| b.is_ascii_digit()) && pid.parse::<u32>().is_ok_and(|n| n > 0)
+    });
+    (valid && pids.split(',').any(|pid| pid == "1")).then_some(pids)
+}
+
+// Keep ps authoritative for both executable and argument formatting. If a
+// process disappeared between the two queries, take a fresh full inventory.
+fn listing(column: &str, fragment: &str) -> Result<Vec<u8>> {
+    if cfg!(target_os = "macos")
+        && let Ok(output) = candidates(fragment)
+        && let Some(pids) = candidate_pids(&output)
+        && let Ok(rows) = ps(column, &["-p", pids])
+        && rows.iter().filter(|&&b| b == b'\n').count() == pids.split(',').count()
+    {
+        return Ok(rows);
+    }
+    ps(column, &["-ax"])
 }
 
 fn service_running(listing: &[u8]) -> bool {
@@ -32,7 +71,7 @@ fn service_running(listing: &[u8]) -> bool {
 pub(super) fn vmx_pids(listing: &[u8], app: &Path, vmx: &Path) -> Result<Vec<u32>> {
     let invalid = || Error::blocked("incomplete Fusion process inventory");
     let rows = listing.strip_suffix(b"\n").ok_or_else(invalid)?;
-    let executables = [app, Path::new(DEFAULT_APP)].map(|p| p.join("Contents/Library/vmware-vmx"));
+    let executables = [app, Path::new(DEFAULT_APP)].map(|p| p.join(VMX_EXECUTABLE));
     let suffix = format!(" {}", checked_path(vmx)?);
     let mut pids = Vec::new();
     for line in rows.split(|b| *b == b'\n') {
@@ -64,7 +103,7 @@ pub(super) fn vmx_pids(listing: &[u8], app: &Path, vmx: &Path) -> Result<Vec<u32
 impl Fusion<'_> {
     // When the service is closed, both Fusion tools can claim a live VM is off.
     pub(super) fn require_service(&self) -> Result<()> {
-        if !self.external && !service_running(&listing("comm=")?) {
+        if !self.external && !service_running(&listing("comm=", "/Contents/MacOS/VMware Fusion")?) {
             return Err(Error::blocked(
                 "the VMware Fusion application must be running",
             ));
@@ -73,7 +112,7 @@ impl Fusion<'_> {
     }
 
     pub(super) fn has_process(&self, vmx: &Path) -> Result<bool> {
-        Ok(!vmx_pids(&listing("pid=,command=")?, &self.app, vmx)?.is_empty())
+        Ok(!vmx_pids(&listing("pid=,command=", VMX_EXECUTABLE)?, &self.app, vmx)?.is_empty())
     }
 
     // The guest is already off. A permission prompt or a stuck UI must
@@ -93,6 +132,59 @@ impl Fusion<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn incomplete_candidate_queries_require_a_full_inventory() {
+        let mut output = Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: b"1,23\n".to_vec(),
+            stderr: vec![],
+        };
+        assert_eq!(candidate_pids(&output), Some("1,23"));
+        for invalid in [
+            "", "\n", "23\n", "1,23", "1,0\n", "1,+2\n", "1,\n", "1,2\n3\n",
+        ] {
+            output.stdout = invalid.as_bytes().to_vec();
+            assert_eq!(candidate_pids(&output), None);
+        }
+        output.stdout = b"1\n".to_vec();
+        output.stderr = b"warning".to_vec();
+        assert_eq!(candidate_pids(&output), None);
+        output.stderr.clear();
+        output.status = std::process::ExitStatus::from_raw(1 << 8);
+        assert_eq!(candidate_pids(&output), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn candidate_search_includes_renamed_apps_and_untruncated_argv() {
+        use std::{os::unix::process::CommandExt, process::Stdio};
+
+        let app = Path::new("/Volumes/External SSD/Renamed [App].app");
+        let vmx = Path::new("/path with spaces/guest (+).vmx");
+        let mut child = Command::new("/bin/sh")
+            .env_clear()
+            .arg0(app.join(VMX_EXECUTABLE))
+            .args(["-c", "read -r line", "test"])
+            .arg("x".repeat(120_000))
+            .arg(vmx)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let query = candidates(VMX_EXECUTABLE);
+        let rows = listing("pid=,command=", VMX_EXECUTABLE);
+        child.wait().unwrap(); // closes stdin, letting the shell exit
+        let output = query.unwrap();
+        assert!(
+            candidate_pids(&output)
+                .unwrap()
+                .split(',')
+                .any(|p| p == pid.to_string())
+        );
+        assert!(vmx_pids(&rows.unwrap(), app, vmx).unwrap().contains(&pid));
+    }
 
     #[test]
     fn use_executable_paths_for_the_service() {

@@ -3,8 +3,29 @@ set -euo pipefail
 typeset -gr MACLAB_HOME=${0:A:h:h}
 temp=$(mktemp -d /tmp/maclab-kvm-controller.XXXXXX)
 trap 'rm -rf "$temp"' EXIT
+trap 'if [[ -o errexit ]]; then print -ru2 -- "failed at $0:$LINENO"; fi' ZERR
 source "$MACLAB_HOME/tests/platform_test_helpers.zsh"
 platform_test_setup
+
+# Terminate only after the mock has accepted the request. Reap the controller
+# even if setup fails before the mock can publish its marker.
+interrupt_after_marker() {
+  local controller=$1 marker=$2 attempt
+  for attempt in {1..400}; do
+    if [[ -s "$marker" ]]; then
+      kill -TERM "$controller"
+      expect_exit 143 wait "$controller"
+      return
+    fi
+    kill -0 "$controller" 2>/dev/null || break
+    /bin/sleep 0.02
+  done
+  kill -TERM "$controller" 2>/dev/null || true
+  wait "$controller" 2>/dev/null || true
+  print -ru2 -- "Controller did not reach ${marker:t} before interruption"
+  return 1
+}
+
 export MACLAB_TARGETS_FILE="$temp/targets.json"
 # Use a test-only target. All runner and guest traffic is intercepted below.
 cat > "$MACLAB_TARGETS_FILE" <<'JSON'
@@ -101,6 +122,7 @@ cp "$MACLAB_HOME/config/targets.json" "$MACLAB_TARGETS_FILE"
 for platform in linux windows; do
   id="remote-$platform"
   mock_platform_owner "$platform" "$id"
+  [[ $platform != windows ]] || mock_windows_helpers "$id"
   file=$(state_path "$id")
   owner=$(jq -r '.runner_owner' "$file")
   jq '.ip = "192.0.2.10" | .runner_lease_at = 0 | .status = "running" | .architecture = "x86_64"' "$file" > "$file.tmp"
@@ -184,15 +206,10 @@ jq -e '.status == "deleted" and .ip == null' "$(state_path kvm-mismatch)" >/dev/
 
 # Terminate the controller after SSH accepted the entire up request. Let the
 # real worker with fake libvirt process down first, then deliver that same up.
-MOCK_RUNNER_FAULT=delayed "$MACLAB_HOME/bin/exuvia" up --run-id kvm-delayed >"$temp/late.log" 2>&1 &
-controller=$!
-for attempt in {1..200}; do
-  [[ ! -s "$mock_root/worker/pending.json" ]] || break
-  /bin/sleep 0.02
-done
-[[ -s "$mock_root/worker/pending.json" ]]
-kill -TERM "$controller"
-expect_exit 143 wait "$controller"
+# This fixture imports the worker on each call. Give it startup time on a busy
+# Mac while keeping the deliberate stalled-call tests below at one second.
+MACLAB_VM_TIMEOUT_SECONDS=5 MOCK_RUNNER_FAULT=delayed "$MACLAB_HOME/bin/exuvia" up --run-id kvm-delayed >"$temp/late.log" 2>&1 &
+interrupt_after_marker "$!" "$mock_root/worker/pending.json"
 jq -e '.status == "deleted" and .runner_start_fence_required == true' "$(state_path kvm-delayed)" >/dev/null
 jq -e '.cleanup_proof | .never_created and .start_fenced' "$(result_for kvm-delayed)/runner-cleanup.json" >/dev/null
 [[ ! -e "$state/active/linux" ]]
@@ -232,7 +249,7 @@ jq -e '.status == "cleanup_failed" and .runner_start_fence_required == true' "$(
 MOCK_RUNNER_FAULT=bad-fence expect_exit 2 exuvia cleanup --run-id kvm-unconfirmed
 jq -e '.status == "cleanup_failed"' "$(state_path kvm-unconfirmed)" >/dev/null
 [[ $(<"$state/active/linux/owner") == run:kvm-unconfirmed ]]
-MOCK_RUNNER_FAULT=delayed exuvia cleanup --run-id kvm-unconfirmed >/dev/null
+MACLAB_VM_TIMEOUT_SECONDS=5 MOCK_RUNNER_FAULT=delayed exuvia cleanup --run-id kvm-unconfirmed >/dev/null
 jq -e '.status == "deleted"' "$(state_path kvm-unconfirmed)" >/dev/null
 [[ ! -e "$state/active/linux" ]]
 
@@ -277,14 +294,7 @@ SH
     chmod +x "$temp/held-ssh"
     MACLAB_SSH_BIN="$temp/held-ssh" "$MACLAB_HOME/bin/exuvia" exec --run-id "$id" -- cat \
       <<< 'guest input' >"$temp/exec.log" 2>&1 &
-    controller=$!
-    for attempt in {1..100}; do
-      [[ ! -s "$mock_root/exec.pid" ]] || break
-      /bin/sleep 0.02
-    done
-    [[ -s "$mock_root/exec.pid" ]]
-    kill -TERM "$controller"
-    expect_exit 143 wait "$controller"
+    interrupt_after_marker "$!" "$mock_root/exec.pid"
     if kill -0 "$(<"$mock_root/exec.pid")" 2>/dev/null; then
       print -u2 'Guest SSH survived an interrupted exec'
       exit 1
@@ -310,6 +320,11 @@ SH
       exit 1
     fi
   else
+    # Each remote helper keeps its own lease-checked transfer and exact filename.
+    for helper in bridge-client.ps1 install-artifact.ps1; do
+      assert_file_contains "$mock_root/scp-commands" ":C:/ProgramData/maclab/runs/$id/helpers/$helper"
+    done
+    [[ $(grep -cF -- ":C:/ProgramData/maclab/runs/$id/helpers/" "$mock_root/scp-commands") -eq 2 ]]
     exuvia down --run-id "$id" --keep-on-failure >/dev/null
     jq -e '.status == "kept"' "$file" >/dev/null
     [[ ! -e "$state/active/$platform" ]]

@@ -151,13 +151,19 @@ The paired benchmark takes a trusted previous checkout as its argument. Both ver
   cargo build --locked --release --target-dir target
   baseline=$(mktemp -d)
   trap 'rm -rf "$baseline"' EXIT
-  git archive cc9a6ff788a86c97a94d7f6a02789ac702675e01 | tar -xf - -C "$baseline"
-  python3 tests/compare_workflows.py "$baseline" --handoffs
-  python3 tests/compare_workflows.py "$baseline" --samples 20
+  mkdir "$baseline/shell" "$baseline/rust"
+  git archive cc9a6ff788a86c97a94d7f6a02789ac702675e01 | tar -xf - -C "$baseline/shell"
+  python3 tests/compare_workflows.py "$baseline/shell" --migration
+  git archive 7219900fb9429751fb553846cd6de9b47fdd184f | tar -xf - -C "$baseline/rust"
+  (cd "$baseline/rust" && cargo build --locked --release --target-dir target)
+  python3 tests/compare_workflows.py "$baseline/rust" --samples 20
+  python3 tests/compare_workflows.py "$baseline/rust" --samples 5 --retry-ssh
 )
 ```
 
-The `--handoffs` check switches controllers after run creation, startup or the timeline entry. It checks both directions on all five profiles, for 30 mock workflows. Keep one controller throughout a live run.
+The `--migration` check imports unversioned runs after creation, startup or the timeline entry on each of five profiles. All 15 cases require read-only inspection, refusal of guest work and new verdicts, one-way cleanup and a safe repeat cleanup. Use one controller throughout a live run.
+
+The default timing case has an immediately available SSH server. `--retry-ssh` makes the first readiness probe fail once, then requires a successful retry and exactly one additional SSH call. The mock adds no delay. Report this case separately because it measures the controller’s retry schedule.
 
 Add `--json` to the timing command for the individual times and quartiles. Each total sums the elapsed time for `new-run`, `start`, `observe`, `timeline add` and `finish`. That includes Git, the command launcher, mock hypervisors and guest tools, collection, cleanup and reporting. The independent report rerender appears separately. A sample must produce the checkpoint files, a report, a passing outcome, verified deletion and a released platform lock. Both x64 cases must preserve the separate guest and app architectures.
 

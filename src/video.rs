@@ -1,11 +1,60 @@
 //! The media worker owns the guest stream and the capture lifetime lock.
 //! Only the controller can publish its result or authorize credential entry.
 use crate::{
-    Backend, Config, Error, Platform, Result, Run, env_or, fusion, need_command, safe_relative,
-    transport, windows,
+    Backend, Config, Error, Platform, Result, Run, Status, env_or, fusion, need_command,
+    safe_relative, state::RunState, transport, windows,
 };
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use std::num::NonZeroU64;
 use std::process::Command;
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Console {
+    pub id: String,
+    pub pid: u32,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "status", rename_all = "lowercase", deny_unknown_fields)]
+pub enum Video {
+    Requested {},
+    Recording {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        console: Option<Console>,
+    },
+    Saved {
+        path: String,
+        bytes: NonZeroU64,
+        sha256: String,
+        frames: NonZeroU64,
+        duration_seconds: f64,
+        width: NonZeroU64,
+        height: NonZeroU64,
+    },
+    Omitted {},
+    Failed {},
+}
+
+impl Video {
+    fn verified(&self, omitted: bool) -> bool {
+        match self {
+            Self::Omitted {} => omitted,
+            Self::Saved {
+                path,
+                sha256,
+                duration_seconds,
+                ..
+            } => {
+                !omitted
+                    && path == "evidence/recording.mp4"
+                    && *duration_seconds > 0.0
+                    && crate::sha256_hex(sha256)
+            }
+            _ => false,
+        }
+    }
+}
 
 pub fn preflight(cfg: &Config) -> Result<()> {
     need_command("python3")?;
@@ -26,7 +75,7 @@ pub fn preflight(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-fn worker(run: &Run, action: &str, args: &[String]) -> Result<Value> {
+fn worker(run: &Run, action: &str, args: &[String]) -> Result<Video> {
     // The worker touches these two control files even on interrupted retries.
     for marker in [".video/stop", ".video/discard"] {
         safe_relative(run.results()?, marker)?;
@@ -45,14 +94,14 @@ fn worker(run: &Run, action: &str, args: &[String]) -> Result<Value> {
     if !output.status.success() {
         return Err(Error::blocked("could not verify guest recording"));
     }
-    Ok(crate::json::parse(&output.stdout)?)
+    Ok(serde_json::from_value(crate::json::parse(&output.stdout)?)?)
 }
 
 pub fn start(run: &Run) -> Result<()> {
     let state = run.state()?;
-    if state["video"] != json!({"status": "requested"})
-        || state["secret_bearing"] != false
-        || state["status"] != "running"
+    if !matches!(state.video, Some(Video::Requested {}))
+        || !state.confirmed_nonsecret()
+        || state.status != Status::Running
         || run.host != "local"
     {
         return Err(Error::blocked(
@@ -89,49 +138,39 @@ pub fn start(run: &Run) -> Result<()> {
         }
     }
     let metadata = worker(run, "start", &args)?;
-    if metadata["status"] != "recording" {
+    if !matches!(&metadata, Video::Recording { console } if console.is_some() == (run.platform == Platform::Windows))
+    {
         return Err(Error::blocked("guest recorder did not acknowledge startup"));
     }
-    run.update(json!({"video": metadata}))
+    run.edit(|s| s.video = Some(metadata))
 }
 
-fn verified(metadata: &Value, omitted: bool) -> bool {
-    if omitted {
-        return metadata == &json!({"status": "omitted"});
-    }
-    metadata["status"] == "saved"
-        && metadata["path"] == "evidence/recording.mp4"
-        && metadata["duration_seconds"]
-            .as_f64()
-            .is_some_and(|s| s > 0.0)
-        && ["bytes", "width", "height", "frames"]
-            .iter()
-            .all(|&key| metadata[key].as_u64().is_some_and(|n| n > 0))
-        && metadata["sha256"].as_str().is_some_and(crate::sha256_hex)
+fn mark_failed(state: &mut RunState) {
+    state.extra.remove("video");
+    state.video = Some(Video::Failed {});
 }
 
 /// A lost or malformed record can hide a live stream. Preserve the failure
 /// and use the worker's lifetime lock to stop it without publishing a movie.
-pub fn shutdown(run: &Run, state: &Value) -> Result<()> {
+pub fn shutdown(run: &Run, state: &RunState) -> Result<()> {
+    let damaged = state.extra.contains_key("video");
     if !run.has_results() {
-        if state.get("video").is_some() {
-            run.update(json!({"video": {"status": "failed"}}))?;
+        if damaged || state.video.is_some() {
+            run.edit(mark_failed)?;
         }
         return Ok(());
     }
-    if state.get("video").is_none() && check_absent(run).is_ok() {
+    if state.video.is_some() {
+        return stop(run, false);
+    }
+    if !damaged && check_absent(run).is_ok() {
         return Ok(());
     }
-    match state["video"]["status"].as_str() {
-        Some("requested" | "recording" | "saved" | "omitted" | "failed") => stop(run, false),
-        _ => {
-            run.update(json!({"video": {"status": "failed"}}))?;
-            let _ = worker(run, "discard", &[]);
-            Err(Error::blocked(
-                "guest recording metadata is missing or invalid",
-            ))
-        }
-    }
+    run.edit(mark_failed)?;
+    let _ = worker(run, "discard", &[]);
+    Err(Error::blocked(
+        "guest recording metadata is missing or invalid",
+    ))
 }
 
 fn stop(run: &Run, discard: bool) -> Result<()> {
@@ -139,24 +178,24 @@ fn stop(run: &Run, discard: bool) -> Result<()> {
     let metadata = worker(run, action, &[]);
     let omitted = discard || run.secret_bearing()?;
     match metadata {
-        Ok(meta) if verified(&meta, omitted) => {
+        Ok(meta) if meta.verified(omitted) => {
             // Omission and the sensitive-evidence policy take effect together,
             // before a caller is allowed to query the Keychain.
             if omitted {
-                run.update(json!({"video": meta, "secret_bearing": true}))
+                run.edit(RunState::omit_video)
             } else {
-                run.update(json!({"video": meta}))
+                run.edit(|s| s.video = Some(meta))
             }
         }
         _ => {
-            run.update(json!({"video": {"status": "failed"}}))?;
+            run.edit(mark_failed)?;
             Err(Error::blocked("could not verify guest recording shutdown"))
         }
     }
 }
 
 pub fn before_credential(run: &Run) -> Result<()> {
-    if run.state()?.get("video").is_some() {
+    if run.state()?.video.is_some() {
         stop(run, true)?;
         // Verify the persisted omission and absence of files before allowing
         // a lookup. This also covers a second credential on the same form.
@@ -182,13 +221,18 @@ pub fn check(run: &Run) -> bool {
     // The worker rechecks the digest on every report, including rerenders.
     worker(run, "check", &[]).is_ok_and(|meta| {
         run.secret_bearing()
-            .is_ok_and(|secret| verified(&meta, secret))
+            .is_ok_and(|secret| meta.verified(secret))
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
+
+    fn verified(value: &Value, omitted: bool) -> bool {
+        Video::deserialize(value).is_ok_and(|r| r.verified(omitted))
+    }
 
     #[test]
     fn only_a_complete_recording_or_explicit_omission_can_pass() {

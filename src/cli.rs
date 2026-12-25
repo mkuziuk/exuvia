@@ -279,7 +279,11 @@ impl Secret {
         };
         // A missing snapshot, even a missing result directory, must enter
         // the safety handler if the caller is trying to clear a field.
-        let run = Run::recover(cfg, &field.run_id)?;
+        let run = if name.is_none() {
+            Run::for_clear(cfg, &field.run_id)?
+        } else {
+            Run::recover(cfg, &field.run_id)?
+        };
         run.check_guest()?;
         secret::action(
             &run,
@@ -303,8 +307,7 @@ impl Report {
     }
 
     fn finish(mut self, cfg: &Config, logs: Logs) -> Result<()> {
-        let run = Run::recover(cfg, &self.run_id)?;
-        let stage = run.status()?;
+        let (run, stage) = Run::for_finish(cfg, &self.run_id)?;
         let mut problems = Vec::new();
         if !run.has_results() {
             problems.push("The evidence directory is unavailable or unsafe.");
@@ -345,7 +348,7 @@ impl Report {
         if run.has_results() {
             self.write(&run)?;
         } else {
-            run.update(serde_json::json!({"outcome": Outcome::Blocked}))?;
+            run.edit(|s| s.outcome = Some(Outcome::Blocked))?;
         }
         check_interrupted()?;
         if problems.is_empty() {
@@ -519,8 +522,8 @@ impl Command {
             Self::Install(arg) => {
                 let run = guest(&arg.run_id)?;
                 let artifact = crate::StagedArtifact::new(&run, &arg.artifact)?;
-                let output = install(&run, artifact, &arg.app_name)?;
-                io::stdout().write_all(output.as_bytes())?;
+                let receipt = install(&run, artifact, &arg.app_name)?;
+                io::stdout().write_all(receipt.output.as_bytes())?;
             }
             Self::Exec { run_id, command } => {
                 let run = guest(&run_id)?;
@@ -617,7 +620,12 @@ impl Command {
                 run_id,
                 keep_on_failure,
             } => {
-                lifecycle::down(&Run::recover(&cfg, &run_id)?, keep_on_failure)?;
+                let run = if keep_on_failure {
+                    Run::recover(&cfg, &run_id)?
+                } else {
+                    Run::for_cleanup(&cfg, &run_id)?
+                };
+                lifecycle::down(&run, keep_on_failure)?;
                 writeln!(
                     io::stdout(),
                     "CLEANUP={}",
@@ -625,7 +633,7 @@ impl Command {
                 )?;
             }
             Self::Cleanup(arg) => {
-                lifecycle::down(&Run::recover(&cfg, &arg.run_id)?, false)?;
+                lifecycle::down(&Run::for_cleanup(&cfg, &arg.run_id)?, false)?;
                 writeln!(io::stdout(), "CLEANUP=deleted")?;
             }
         }

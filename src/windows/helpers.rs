@@ -1,23 +1,23 @@
 //! Runtime helpers are independent of template provisioning. Only the runner
 //! named by the registered scheduled task has a fixed destination.
 use super::{BRIDGE, GUEST_ROOT, INSTALLER, RUNNER, scp_path};
-use crate::{Error, Result, Run, env_or, safe_relative, sha256_file, transport, write_json};
+use crate::{Backend, Error, Result, Run, safe_relative, sha256_file, transport, write_json};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const HELPERS: [&str; 3] = [BRIDGE, INSTALLER, RUNNER];
 
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct FileProof {
     guest_path: String,
     sha256: String,
 }
 
-#[derive(Serialize)]
-struct Helper {
-    source: &'static str,
-    placement: &'static str,
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Helper {
+    source: String,
+    placement: String,
     #[serde(flatten)]
     file: FileProof,
 }
@@ -34,38 +34,28 @@ fn destination(id: &str, name: &str) -> (String, &'static str) {
 }
 
 pub fn helper(run: &Run, name: &str) -> Result<String> {
-    resolve(&run.id, &run.state()?, name)
+    resolve(
+        &run.id,
+        run.state()?.windows_runtime_helpers.as_deref(),
+        name,
+    )
 }
 
-pub(super) fn resolve(id: &str, state: &Value, name: &str) -> Result<String> {
-    let legacy_var = match name {
-        BRIDGE => "MACLAB_WINDOWS_BRIDGE_CLIENT",
-        INSTALLER => "MACLAB_WINDOWS_INSTALLER",
-        _ => return Err(Error::blocked("unknown Windows guest helper")),
-    };
-    let Some(helpers) = state.get("windows_runtime_helpers") else {
-        // Only records predating helper uploads use the baked paths. An
-        // incomplete or ambiguous upload record must never fall back.
-        if state.get("start_requested_at").is_some() {
-            return Err(Error::blocked("missing verified Windows run-time helpers"));
-        }
-        let root = env_or("MACLAB_WINDOWS_GUEST_ROOT", GUEST_ROOT);
-        let path = env_or(legacy_var, &format!(r"{root}\{name}"));
-        scp_path(&path)?;
-        return Ok(path);
-    };
+pub(super) fn resolve(id: &str, helpers: Option<&[Helper]>, name: &str) -> Result<String> {
+    if !matches!(name, BRIDGE | INSTALLER) {
+        return Err(Error::blocked("unknown Windows guest helper"));
+    }
     let invalid = || Error::blocked("unverified Windows guest helper identity");
     let records = helpers
-        .as_array()
         .filter(|v| v.len() == HELPERS.len())
         .ok_or_else(invalid)?;
     for expected in HELPERS {
         let (path, placement) = destination(id, expected);
         if !records.iter().any(|entry| {
-            entry["source"] == expected
-                && entry["guest_path"] == path
-                && entry["placement"] == placement
-                && entry["sha256"].as_str().is_some_and(crate::sha256_hex)
+            entry.source == expected
+                && entry.file.guest_path == path
+                && entry.placement == placement
+                && crate::sha256_hex(&entry.file.sha256)
         }) {
             return Err(invalid());
         }
@@ -79,6 +69,7 @@ const PREPARE: &str = r#"
     $dir, $runner, $expected = $args
     [void](New-Item -ItemType Directory -Path $dir -Force)
     if (-not (Test-Path -LiteralPath $dir -PathType Container)) { exit 1 }
+    if ((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 1 }
     if (Test-Path -LiteralPath $runner -PathType Leaf) {
         $hash = (Get-FileHash -LiteralPath $runner -Algorithm SHA256).Hash
         if ($hash -ne $expected) {
@@ -112,11 +103,10 @@ pub(super) fn powershell(run: &Run, script: &str, args: &[&str]) -> Result<Strin
     transport::remote(run, &command)
 }
 
-fn diagnose(run: &Run, path: &str) {
+fn diagnose(run: &Run, paths: &[&str]) {
     const DIAGNOSE: &str = r#"
         $ProgressPreference = "SilentlyContinue"
-        $f = $args[0]
-        $d = Split-Path -Parent $f
+        $d = Split-Path -Parent $args[0]
         $probe = Join-Path $d ('write-probe-' + [Guid]::NewGuid().ToString('N') + '.tmp')
         $canWrite = $false; $writeError = ''
         try {
@@ -124,19 +114,31 @@ fn diagnose(run: &Run, path: &str) {
             $canWrite = $true
             Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
         } catch { $writeError = $_.Exception.Message }
-        [ordered]@{
+        $files = foreach ($f in $args) {
+            [ordered]@{
+                guest_path = $f; fileExists = (Test-Path -LiteralPath $f -PathType Leaf)
+                fileReadOnly = [bool](Get-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue).IsReadOnly
+            }
+        }
+        $report = [ordered]@{
             directory = $d; directoryExists = (Test-Path -LiteralPath $d -PathType Container)
-            fileExists = (Test-Path -LiteralPath $f -PathType Leaf)
-            fileReadOnly = [bool](Get-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue).IsReadOnly
             directoryWritable = $canWrite; writeError = $writeError; whoami = (whoami)
             elevated = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-        } | ConvertTo-Json -Compress
+        }
+        if ($args.Count -eq 1) {
+            $report.fileExists = $files.fileExists
+            $report.fileReadOnly = $files.fileReadOnly
+        } else { $report.files = $files }
+        $report | ConvertTo-Json -Compress
     "#;
-    let report = powershell(run, DIAGNOSE, &[path])
+    let report = powershell(run, DIAGNOSE, paths)
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .filter(Value::is_object)
-        .unwrap_or_else(|| json!({"error":"guest diagnostics unavailable", "guest_path":path}));
+        .unwrap_or_else(|| match paths {
+            [path] => json!({"error":"guest diagnostics unavailable", "guest_path":path}),
+            _ => json!({"error":"guest diagnostics unavailable", "guest_paths":paths}),
+        });
     let _ = write_json(
         &run.recovery_dir().join("windows-helpers-blocked.json"),
         &report,
@@ -156,8 +158,8 @@ pub fn ship_helpers(run: &Run) -> Result<()> {
         let (guest_path, placement) = destination(&run.id, source);
         scp_path(&guest_path)?;
         helpers.push(Helper {
-            source,
-            placement,
+            source: source.into(),
+            placement: placement.into(),
             file: FileProof {
                 guest_path,
                 sha256: sha256_file(&local)?,
@@ -168,33 +170,46 @@ pub fn ship_helpers(run: &Run) -> Result<()> {
     // The pinned runner may match the image. Clear the inherited read-only
     // attribute only when it needs replacement, then verify every path again.
     let directory = format!(r"{GUEST_ROOT}\runs\{}\helpers", run.id);
-    let runner = &helpers
-        .iter()
-        .find(|h| h.source == RUNNER)
-        .ok_or_else(|| Error::blocked("missing Windows scheduled-task runner"))?
-        .file;
+    let (runner, owned) = helpers
+        .split_last()
+        .filter(|(runner, _)| runner.source == RUNNER)
+        .ok_or_else(|| Error::blocked("missing Windows scheduled-task runner"))?;
     let current = powershell(
         run,
         PREPARE,
-        &[&directory, &runner.guest_path, &runner.sha256],
+        &[&directory, &runner.file.guest_path, &runner.file.sha256],
     )?;
     if current != "absent" && !crate::sha256_hex(&current) {
         return Err(Error::blocked(
             "invalid Windows scheduled-task runner hash response",
         ));
     }
-    for helper in &helpers {
-        if helper.source == RUNNER && current.eq_ignore_ascii_case(&runner.sha256) {
-            continue;
-        }
-        if let Err(error) = transport::push(run, &root.join(helper.source), &helper.file.guest_path)
-        {
-            diagnose(run, &helper.file.guest_path);
-            return Err(Error::blocked(format!(
+    let upload = |batch: &[Helper]| {
+        let result = if let [helper] = batch {
+            transport::push(run, &root.join(&helper.source), &helper.file.guest_path)
+        } else {
+            let sources: Vec<_> = batch.iter().map(|h| root.join(&h.source)).collect();
+            transport::push_files(run, &sources, &directory)
+        };
+        result.map_err(|error| {
+            let paths: Vec<_> = batch.iter().map(|h| h.file.guest_path.as_str()).collect();
+            diagnose(run, &paths);
+            Error::blocked(format!(
                 "Windows helper upload failed for {} ({error}), see windows-helpers-blocked.json",
-                helper.source
-            )));
+                paths.join(", ")
+            ))
+        })
+    };
+    if run.backend == Backend::Fusion {
+        upload(owned)?;
+    } else {
+        // KVM checks its lease and opens a separate tunnel for each file.
+        for helper in owned {
+            upload(std::slice::from_ref(helper))?;
         }
+    }
+    if !current.eq_ignore_ascii_case(&runner.file.sha256) {
+        upload(std::slice::from_ref(runner))?;
     }
 
     let paths: Vec<_> = helpers.iter().map(|h| h.file.guest_path.as_str()).collect();
@@ -208,7 +223,7 @@ pub fn ship_helpers(run: &Run) -> Result<()> {
         &run.results()?.join("windows-helpers-ready.json"),
         &json!({"schema": 2, "verified":"guest-sha256-readback", "helpers":helpers}),
     )?;
-    run.update(json!({"windows_runtime_helpers": helpers}))
+    run.edit(|s| s.windows_runtime_helpers = Some(helpers))
 }
 
 #[cfg(test)]
@@ -221,13 +236,17 @@ mod tests {
             let (path, placement) = destination("run-a", source);
             json!({"source":source, "guest_path":path, "placement":placement, "sha256":"a".repeat(64)})
         });
-        let resolve_bridge =
-            |entries: Value| resolve("run-a", &json!({"windows_runtime_helpers":entries}), BRIDGE);
+        let resolve_for = |id: &str, entries: Value| {
+            let helpers: Vec<Helper> = serde_json::from_value(entries)?;
+            resolve(id, Some(&helpers), BRIDGE)
+        };
+        let resolve_bridge = |entries| resolve_for("run-a", entries);
         assert_eq!(
             resolve_bridge(json!(records)).unwrap(),
             r"C:\ProgramData\maclab\runs\run-a\helpers\bridge-client.ps1"
         );
-        assert!(resolve("run-b", &json!({"windows_runtime_helpers":records}), BRIDGE).is_err());
+        assert!(resolve_for("run-b", json!(records)).is_err());
+        assert!(resolve("run-a", None, BRIDGE).is_err());
         assert!(resolve_bridge(Value::Null).is_err());
         assert!(resolve_bridge(json!(&records[..2])).is_err());
         let mut entries = json!(records);

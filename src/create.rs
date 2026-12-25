@@ -10,13 +10,14 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{CWD, RenameFlags, renameat_with};
-use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 use crate::{
     Backend, Config, Error, NewRun, Outcome, Platform, Result, Status, Target, check_interrupted,
-    checked_path, fusion, identity, now, pins, safe_relative, tart, timeline,
+    checked_path, fusion, identity, now, pins, safe_relative,
+    state::{self, RunState},
+    tart, timeline,
 };
 pub use repo::{report_origin, secret_scope};
 
@@ -152,7 +153,7 @@ fn initial_record(
     options: &NewRun,
     repo: &repo::Snapshot,
     result: &Path,
-) -> Result<Value> {
+) -> Result<RunState> {
     let platform = target.platform;
     let id = &options.id;
     let guest = identity(platform, id);
@@ -161,47 +162,72 @@ fn initial_record(
         Platform::Linux => ("posix", "maclab-linux-ui"),
         Platform::Windows => ("powershell.exe", "winapp"),
     };
-    let mut record = json!({
-        "run_id": id, "identity_schema": 2, "status": Status::Created,
-        "repo": checked_path(&options.repo)?, "repo_slug": repo.slug,
-        "origin": repo.origin, "revision": repo.revision, "dirty": repo.dirty,
-        "result_dir": checked_path(result)?, "started_at": now(),
-        "platform": platform, "hypervisor": target.backend, "execution_host": target.host,
-        "expected_architecture": target.architecture, "runner_lease_seconds": options.lease_seconds,
-        "known_hosts": result.join("known_hosts"), "ssh_user": cfg.ssh_user,
-        "ssh_authentication": "public-key-only", "remote_shell": shell, "ui_driver": driver,
-        "vm_name": guest.vm, "launch_label": guest.label,
-        "secret_scope": repo.scope, "secret_bearing": false, "secret_uses": [],
-    });
-    if platform == Platform::Linux {
-        record["linux_x64"] = json!(options.linux_x64);
-    }
-    if options.record_video {
-        record["video"] = json!({"status":"requested"});
-    }
-    match target.backend {
+    let (name, manifest) = match target.backend {
         Backend::Tart => {
-            let (name, manifest) = tart::template(platform, options.linux_x64)?;
-            record["template_name"] = json!(name);
-            record["template_manifest"] = json!(cfg.state.join(manifest));
+            let (name, file) = tart::template(platform, options.linux_x64)?;
+            (name.to_owned(), cfg.state.join(file))
         }
-        Backend::Fusion => {
-            let dir = cfg.state.join("vms/windows").join(id);
-            record["vm_dir"] = json!(dir);
-            record["vmx_path"] = json!(dir.join(format!("{}.vmx", guest.vm)));
-            record["template_name"] = json!(pins::WINDOWS_TEMPLATE_NAME);
-            record["template_manifest"] = json!(cfg.state.join("template-manifest-windows.json"));
-            record["template_vmx"] = json!(fusion::template_vmx(cfg)?);
-            record["fusion_snapshot"] = json!(fusion::snapshot_name()?);
-        }
+        Backend::Fusion => (
+            pins::WINDOWS_TEMPLATE_NAME.to_owned(),
+            cfg.state.join("template-manifest-windows.json"),
+        ),
         Backend::Kvm => {
             let name = format!("{platform}-x64-v1");
-            record["runner_protocol"] = json!(1);
-            record["runner_owner"] = json!(Uuid::new_v4().to_string());
-            record["template_name"] = json!(name);
-            record["template_manifest"] =
-                json!(format!("/var/lib/maclab/templates/{name}/manifest.json"));
-            record["vm_dir"] = json!(format!("/var/lib/maclab/vms/{id}"));
+            let path = PathBuf::from("/var/lib/maclab/templates")
+                .join(&name)
+                .join("manifest.json");
+            (name, path)
+        }
+    };
+    let mut record = RunState {
+        state_schema: state::SCHEMA,
+        identity_schema: Some(2),
+        run_id: id.clone(),
+        status: Status::Created,
+        result_dir: result.to_owned(),
+        started_at: Some(now()),
+        platform: Some(platform),
+        hypervisor: Some(target.backend),
+        execution_host: Some(target.host.clone()),
+        expected_architecture: Some(target.architecture.clone()),
+        linux_x64: (platform == Platform::Linux).then_some(options.linux_x64),
+        known_hosts: Some(checked_path(&result.join("known_hosts"))?.to_owned()),
+        ssh_user: Some(cfg.ssh_user.clone()),
+        remote_shell: Some(shell.into()),
+        vm_name: guest.vm,
+        launch_label: Some(guest.label),
+        template_name: Some(name),
+        template_manifest: Some(checked_path(&manifest)?.to_owned()),
+        video: options
+            .record_video
+            .then_some(crate::video::Video::Requested {}),
+        repo: Some(checked_path(&options.repo)?.into()),
+        repo_slug: Some(repo.slug.clone()),
+        origin: Some(repo.origin.clone()),
+        revision: Some(repo.revision.clone()),
+        dirty: Some(repo.dirty),
+        runner_lease_seconds: Some(options.lease_seconds),
+        ssh_authentication: Some("public-key-only".into()),
+        ui_driver: Some(driver.into()),
+        secret_scope: Some(repo.scope.clone()),
+        secret_bearing: Some(false),
+        secret_uses: Some(Vec::new()),
+        ..RunState::default()
+    };
+    match target.backend {
+        Backend::Tart => {}
+        Backend::Fusion => {
+            let dir = cfg.state.join("vms/windows").join(id);
+            let vmx = dir.join(format!("{}.vmx", record.vm_name));
+            record.vm_dir = Some(checked_path(&dir)?.into());
+            record.vmx_path = Some(checked_path(&vmx)?.into());
+            record.template_vmx = Some(checked_path(&fusion::template_vmx(cfg)?)?.into());
+            record.fusion_snapshot = Some(fusion::snapshot_name()?);
+        }
+        Backend::Kvm => {
+            record.runner_protocol = Some(crate::kvm::PROTOCOL);
+            record.runner_owner = Some(Uuid::new_v4().to_string());
+            record.vm_dir = Some(format!("/var/lib/maclab/vms/{id}"));
         }
     }
     Ok(record)
@@ -233,12 +259,12 @@ pub fn new_run(cfg: &Config, target: Target, options: NewRun) -> Result<()> {
             "",
             "",
         )?;
-        repo.save(&options.repo, stage)
+        repo.save(stage)
     })?;
 
     run.verify()?;
     result.verify()?;
-    record["result_directory"] = crate::run::directory_id(&result.directory.metadata()?);
+    record.result_directory = Some(crate::run::directory_id(&result.directory.metadata()?));
     let mut pending = NamedTempFile::new_in(&run.path)?;
     let mut bytes = serde_json::to_vec_pretty(&record)?;
     bytes.push(b'\n');

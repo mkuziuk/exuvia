@@ -16,7 +16,22 @@ pub fn parse(input: &[u8]) -> serde_json::Result<Value> {
 /// Real desktop trees can exceed serde_json's default 127-container limit.
 /// The UI visitor still enforces a finite budget on every branch.
 pub fn parse_ui(input: &[u8]) -> serde_json::Result<Value> {
-    parse_document(input, 256)
+    parse_document(input, UI_DEPTH)
+}
+
+const UI_DEPTH: u16 = 256;
+
+/// The normalized envelope can be deeper than its validated driver inputs.
+/// Reuse its in-memory tree only if it passes the same limit as the wire format.
+pub fn fits_ui(value: &Value) -> bool {
+    fn fits(value: &Value, remaining: u16) -> bool {
+        match value {
+            Value::Object(map) => remaining > 0 && map.values().all(|v| fits(v, remaining - 1)),
+            Value::Array(items) => remaining > 0 && items.iter().all(|v| fits(v, remaining - 1)),
+            _ => true,
+        }
+    }
+    fits(value, UI_DEPTH)
 }
 
 fn parse_document(input: &[u8], depth: u16) -> serde_json::Result<Value> {
@@ -124,7 +139,9 @@ mod tests {
         let nested = |n: usize, item: &str| format!("{}{item}{}", "[".repeat(n), "]".repeat(n));
         assert!(parse(nested(127, "1").as_bytes()).is_ok());
         assert!(parse(nested(128, "1").as_bytes()).is_err());
-        assert!(parse_ui(nested(256, "1").as_bytes()).is_ok());
+        let deepest = parse_ui(nested(256, "1").as_bytes()).unwrap();
+        assert!(fits_ui(&deepest));
+        assert!(!fits_ui(&Value::Array(vec![deepest])));
         assert!(parse_ui(nested(257, "1").as_bytes()).is_err());
         assert!(parse_ui(nested(140, r#"{"id":1,"\u0069d":2}"#).as_bytes()).is_err());
         let excessive = format!("{}0{}", r#"{"key":"#.repeat(10_000), "}".repeat(10_000));

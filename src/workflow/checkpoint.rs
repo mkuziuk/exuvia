@@ -22,13 +22,14 @@ pub fn observe(run: &Run, name: &str, app: &str, title: &str, window: &str) -> R
     // Reject a reused or unsafe destination before a focus check could
     // trigger a permission renewal or otherwise change the guest desktop.
     let checkpoint = Checkpoint::new(run, name)?;
-    if run.status()? != Status::Running {
+    let state = run.state()?;
+    if state.status != Status::Running {
         return Err(Error::blocked("observe requires a running guest"));
     }
-    let state = run.state()?;
     let app = if app.is_empty() {
-        state["launched_app"]
-            .as_str()
+        state
+            .launched_app
+            .as_deref()
             .filter(|s| !s.is_empty())
             .ok_or_else(|| Error::usage("supply --app or use start first"))?
     } else {
@@ -74,10 +75,7 @@ pub fn observe(run: &Run, name: &str, app: &str, title: &str, window: &str) -> R
 /// Drivers can reuse snapshot IDs or even return identical trees across
 /// launches. Give each accepted form a fresh identity and keep only its
 /// digest in run state. The caller publishes that digest after verification.
-pub(super) fn prepare_form(bytes: &mut Vec<u8>) -> Result<Option<String>> {
-    let Ok(mut reply) = crate::json::parse_ui(bytes) else {
-        return Ok(None); // Plain driver output cannot authorize a field.
-    };
+pub(super) fn prepare_form(reply: &mut Value) -> Result<Option<(Vec<u8>, String)>> {
     if reply["success"] != true
         || reply.get("checkpoint_rejected").is_some()
         || !reply["data"]["ui_elements"]
@@ -91,10 +89,10 @@ pub(super) fn prepare_form(bytes: &mut Vec<u8>) -> Result<Option<String>> {
         return Ok(None);
     }
     reply["exuvia_capture_id"] = json!(uuid::Uuid::new_v4().to_string());
-    *bytes = serde_json::to_vec(&reply)?;
-    let digest = crate::sha256(bytes);
+    let mut bytes = serde_json::to_vec(reply)?;
+    let digest = crate::sha256(&bytes);
     bytes.push(b'\n');
-    Ok(Some(digest))
+    Ok(Some((bytes, digest)))
 }
 
 pub(super) fn rejected(bytes: &[u8]) -> Value {
@@ -201,17 +199,30 @@ impl<'a> Checkpoint<'a> {
         // The raw driver's success alone must never authorize a credential.
         // Until the target and the downloaded image agree, the reserved
         // file stays empty, including across an interrupted transfer.
-        let response = send_ui(run, run.config.ui_timeout()?, &args, None);
-        let bytes = match &response {
-            Ok(output) => &output.bytes,
-            Err(error) => &error.stdout,
+        let mut response = send_ui(run, run.config.ui_timeout()?, &args, None);
+        let (bytes, cached, failed) = match &mut response {
+            Ok(output) => (&output.bytes, output.document.take(), None),
+            Err(error) => (&error.stdout, None, Some(&error.message)),
         };
         let result = (|| {
             check_interrupted()?;
-            if let Err(error) = &response {
-                return Err(Error::blocked(&error.message));
+            if let Some(message) = failed {
+                return Err(Error::blocked(message));
             }
-            let reply: Reply<Snapshot> = serde_json::from_value(crate::json::parse_ui(bytes)?)?;
+            let mut document = cached.map_or_else(|| crate::json::parse_ui(bytes), Ok)?;
+            let form = prepare_form(&mut document)?;
+            // The controls are already JSON values. Move a valid array through
+            // the typed conversion without rebuilding every nested raw subtree.
+            // Leave a malformed field in place so deserialization still rejects it.
+            let elements = document
+                .get_mut("data")
+                .and_then(|data| data.get_mut("ui_elements"))
+                .and_then(Value::as_array_mut)
+                .map(std::mem::take);
+            let mut reply: Reply<Snapshot> = serde_json::from_value(document)?;
+            if let (Some(data), Some(elements)) = (&mut reply.data, elements) {
+                data.ui_elements = elements;
+            }
             let data = reply
                 .data
                 .filter(|d| {
@@ -232,14 +243,12 @@ impl<'a> Checkpoint<'a> {
                 )
             });
             receive_png(directory, &remote, png, expected)?;
-            Ok(data)
+            Ok((data, form))
         })();
         directory.verify(&receipt, &file)?;
         match result {
-            Ok(data) => {
-                let mut bytes = response?.bytes;
-                let form = prepare_form(&mut bytes)?;
-                file.write_all(&bytes)?;
+            Ok((data, form)) => {
+                file.write_all(form.as_ref().map_or(bytes, |(prepared, _)| prepared))?;
                 directory.verify(&receipt, &file)?;
                 if run.platform == Platform::Windows {
                     let app = data
@@ -248,8 +257,8 @@ impl<'a> Checkpoint<'a> {
                         .ok_or_else(|| Error::blocked("missing Windows app"))?;
                     crate::windows::confirm_observation(run, app, &data.windows)?;
                 }
-                if let Some(digest) = form {
-                    run.update(json!({"secure_snapshot_sha256":digest}))?;
+                if let Some((_, digest)) = form {
+                    run.edit(|s| s.secure_snapshot_sha256 = Some(digest))?;
                 }
                 Ok(data)
             }

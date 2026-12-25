@@ -1,14 +1,19 @@
 //! Local Tart prerequisites. A run selects its template from the persisted
 //! profile. The target map is never consulted while operating on a run.
 
-use std::{path::PathBuf, process::Command};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    thread,
+    time::Duration,
+};
 
 use serde_json::Value;
 
-use super::{Power, inventory};
+use super::{Inventory, Power, inventory};
 use crate::{
     Config, Error, Platform, Result, Run, checked_path, command_path, env_or, need_command, pins,
-    read_json,
+    read_json, transport,
 };
 
 pub fn template(platform: Platform, linux_x64: bool) -> Result<(&'static str, &'static str)> {
@@ -56,8 +61,20 @@ fn verified(manifest: &Value, platform: Platform, x64: bool, name: &str) -> bool
     }
     match platform {
         Platform::Macos => {
-            manifest["peekaboo_version"] == pins::PEEKABOO_VERSION
-                && manifest["vision_proof"] == "passed"
+            let pair = (
+                manifest["source"].as_str(),
+                manifest["peekaboo_version"].as_str(),
+            );
+            manifest["vision_proof"] == "passed"
+                && manifest["peekaboo_team_id"] == pins::PEEKABOO_TEAM_ID
+                && matches!(
+                    pair,
+                    (Some(pins::TAHOE_SOURCE), Some(pins::PEEKABOO_VERSION))
+                        | (
+                            Some(pins::PREVIOUS_TAHOE_SOURCE),
+                            Some(pins::PREVIOUS_PEEKABOO_VERSION)
+                        )
+                )
         }
         Platform::Linux => {
             manifest["source"] == pins::UBUNTU_SOURCE
@@ -79,14 +96,7 @@ fn verified(manifest: &Value, platform: Platform, x64: bool, name: &str) -> bool
     }
 }
 
-pub fn doctor(
-    cfg: &Config,
-    platform: Platform,
-    linux_x64: bool,
-    host_only: bool,
-    run: Option<&Run>,
-) -> Result<String> {
-    let (name, filename) = template(platform, linux_x64)?;
+pub(super) fn host(cfg: &Config, platform: Platform) -> Result<(PathBuf, String)> {
     if !cfg.supports_local_host(crate::Backend::Tart) {
         return Err(Error::blocked("Exuvia requires Apple Silicon macOS"));
     }
@@ -103,9 +113,23 @@ pub fn doctor(
             "MACLAB_UBUNTU_SOURCE must be an immutable OCI digest",
         ));
     }
-    let codex = Command::new(command_path("codex")?)
-        .arg("--version")
-        .output()?;
+    let codex = command_path("codex")?;
+    let (codex, tart) = thread::scope(|scope| -> Result<_> {
+        let tart_version = thread::Builder::new().spawn_scoped(scope, || -> Result<_> {
+            let path = binary(cfg)?;
+            let output = transport::vm_probe(cfg, Command::new(&path).arg("--version"))?;
+            Ok((path, output))
+        })?;
+        let limit = Duration::from_secs(cfg.vm_timeout().unwrap_or(30));
+        let codex = transport::exchange(Command::new(codex).arg("--version"), None, Some(limit));
+        let tart = tart_version
+            .join()
+            .map_err(|_| Error::blocked("Tart version probe failed"))?;
+        match codex {
+            Err(error) if error.code == 124 => Err(Error::blocked("Codex version probe timed out")),
+            _ => Ok((codex?, tart)),
+        }
+    })?;
     let text = String::from_utf8_lossy(&codex.stdout);
     let found = text.split_whitespace().next_back().unwrap_or_default();
     if !codex.status.success()
@@ -118,8 +142,7 @@ pub fn doctor(
             pins::MIN_CODEX_VERSION
         )));
     }
-    let tart = binary(cfg)?;
-    let output = crate::transport::vm_probe(cfg, Command::new(&tart).arg("--version"))?;
+    let (tart, output) = tart?;
     let reported = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() || reported.trim() != pins::TART_VERSION {
         return Err(Error::blocked(format!(
@@ -132,6 +155,63 @@ pub fn doctor(
     if platform == Platform::Macos && !cfg.home.join("skills/exuvia/SKILL.md").is_file() {
         return Err(Error::blocked("checkout is missing skills/exuvia/SKILL.md"));
     }
+    Ok((tart, found.to_owned()))
+}
+
+pub(super) struct VerifiedTemplate {
+    pub name: &'static str,
+    pub inventory: Inventory,
+    pub peekaboo: Option<String>,
+}
+
+pub(super) fn verified_template(
+    cfg: &Config,
+    platform: Platform,
+    linux_x64: bool,
+    run: Option<&Run>,
+    tart: &Path,
+) -> Result<VerifiedTemplate> {
+    let (name, filename) = template(platform, linux_x64)?;
+    let path = cfg.state.join(filename);
+    if let Some(run) = run {
+        let state = run.state()?;
+        if state.template_name.as_deref() != Some(name)
+            || state.template_manifest.as_deref() != Some(checked_path(&path)?)
+        {
+            return Err(Error::blocked(
+                "recorded Tart template does not match the run mode",
+            ));
+        }
+    }
+    // Take the inventory last, but keep the missing-template diagnosis when
+    // a new installation has neither a VM nor its verification manifest.
+    let manifest = (path.is_file() && !path.is_symlink()).then(|| read_json(&path));
+    let listed = inventory(cfg, tart)?;
+    if listed.power(name) == Power::Absent {
+        return Err(Error::blocked(format!(
+            "template {name} is missing; see docs/template-setup.md"
+        )));
+    }
+    let manifest = manifest
+        .transpose()?
+        .filter(|m| verified(m, platform, linux_x64, name))
+        .ok_or_else(|| Error::blocked("Tart template verification manifest is stale or invalid"))?;
+    Ok(VerifiedTemplate {
+        name,
+        inventory: listed,
+        peekaboo: manifest["peekaboo_version"].as_str().map(String::from),
+    })
+}
+
+pub fn doctor(
+    cfg: &Config,
+    platform: Platform,
+    linux_x64: bool,
+    host_only: bool,
+    run: Option<&Run>,
+) -> Result<String> {
+    template(platform, linux_x64)?;
+    let (tart, found) = host(cfg, platform)?;
     let kind = if platform == Platform::Linux {
         "Linux "
     } else {
@@ -142,30 +222,8 @@ pub fn doctor(
         pins::TART_VERSION
     );
     if !host_only {
-        let path = cfg.state.join(filename);
-        if let Some(run) = run {
-            let state = run.state()?;
-            if state["template_name"] != name || state["template_manifest"] != checked_path(&path)?
-            {
-                return Err(Error::blocked(
-                    "recorded Tart template does not match the run mode",
-                ));
-            }
-        }
-        if inventory(cfg, &tart, name)? == Power::Absent {
-            return Err(Error::blocked(format!(
-                "template {name} is missing; see docs/template-setup.md"
-            )));
-        }
-        if !path.is_file()
-            || path.is_symlink()
-            || !verified(&read_json(&path)?, platform, linux_x64, name)
-        {
-            return Err(Error::blocked(
-                "Tart template verification manifest is stale or invalid",
-            ));
-        }
-        report.push_str(&format!("\nTEMPLATE={name}"));
+        let template = verified_template(cfg, platform, linux_x64, run, &tart)?;
+        report.push_str(&format!("\nTEMPLATE={}", template.name));
     }
     Ok(report)
 }
@@ -182,6 +240,23 @@ mod tests {
         for malformed in ["no", "0.", "x.0.0", "999.0.0.0"] {
             assert_eq!(version(malformed), None);
         }
+    }
+
+    #[test]
+    fn macos_requires_one_complete_verified_image_and_driver_pair() {
+        let name = pins::TEMPLATE_NAME;
+        let mut manifest = json!({
+            "template":name, "source":pins::TAHOE_SOURCE, "tart_version":pins::TART_VERSION,
+            "peekaboo_version":pins::PEEKABOO_VERSION, "peekaboo_team_id":pins::PEEKABOO_TEAM_ID,
+            "vision_proof":"passed"
+        });
+        assert!(verified(&manifest, Platform::Macos, false, name));
+        manifest["source"] = json!(pins::PREVIOUS_TAHOE_SOURCE);
+        assert!(!verified(&manifest, Platform::Macos, false, name));
+        manifest["peekaboo_version"] = json!(pins::PREVIOUS_PEEKABOO_VERSION);
+        assert!(verified(&manifest, Platform::Macos, false, name));
+        manifest["peekaboo_team_id"] = json!("another-signer");
+        assert!(!verified(&manifest, Platform::Macos, false, name));
     }
 
     #[test]

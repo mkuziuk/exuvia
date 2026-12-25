@@ -3,15 +3,17 @@
 mod helpers;
 mod install;
 mod normalize;
+mod readiness;
 mod ui;
 
 use crate::{Error, Result, Run, env_or, pins, transport};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
-pub use helpers::{helper, ship_helpers};
-pub use install::{check_artifact, install};
+pub use helpers::{Helper, helper, ship_helpers};
+pub use install::{check_artifact, emulation, install};
 pub use normalize::normalize;
+pub use readiness::{prepare_console, readiness};
 pub use ui::{confirm_observation, ui};
 
 const GUEST_ROOT: &str = r"C:\ProgramData\maclab";
@@ -53,7 +55,11 @@ pub fn hwnd(handle: &Value) -> Result<String> {
     if let Some(number) = handle.as_u64().filter(|n| *n > 0) {
         return Ok(number.to_string());
     }
-    let text = handle.as_str().ok_or_else(invalid)?;
+    checked_hwnd(handle.as_str().ok_or_else(invalid)?)
+}
+
+pub fn checked_hwnd(text: &str) -> Result<String> {
+    let invalid = || Error::blocked("invalid Windows window handle");
     let number = match text.strip_prefix("0x") {
         Some(hex) if hex.bytes().all(|c| c.is_ascii_hexdigit()) => u64::from_str_radix(hex, 16),
         None if !text.starts_with('0') && text.bytes().all(|c| c.is_ascii_digit()) => text.parse(),
@@ -73,11 +79,14 @@ pub fn active_session(response: &Value) -> Result<u64> {
 
 // The recorder's console is only for ordinary UI calls. Secrets always
 // require a fresh one-shot task, after discarding all recording data.
-fn console<'a>(state: &'a Value, action: &str) -> Result<Option<(&'a str, String)>> {
-    if state["video"]["status"] != "recording" {
+fn console<'a>(
+    state: &'a crate::state::RunState,
+    action: &str,
+) -> Result<Option<(&'a str, String)>> {
+    let Some(crate::video::Video::Recording { console }) = &state.video else {
         return Ok(None);
-    }
-    if matches!(action, "secret-type" | "secret-clear") || state["secret_bearing"] != false {
+    };
+    if matches!(action, "secret-type" | "secret-clear") || !state.confirmed_nonsecret() {
         return Err(Error::blocked(
             "action unavailable during Windows recording",
         ));
@@ -85,21 +94,18 @@ fn console<'a>(state: &'a Value, action: &str) -> Result<Option<(&'a str, String
     if !matches!(action, "launch" | "winapp" | "see" | "health") {
         return Ok(None);
     }
-    let console = &state["video"]["console"];
     let invalid = || Error::blocked("invalid recorded Windows console");
-    let id = console["id"]
-        .as_str()
-        .filter(|s| {
-            s.len() == 32
-                && s.bytes()
-                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-        })
-        .ok_or_else(invalid)?;
-    let pid = console["pid"]
-        .as_u64()
-        .filter(|pid| (1..=i32::MAX as u64).contains(pid))
-        .ok_or_else(invalid)?;
-    Ok(Some((id, pid.to_string())))
+    let c = console.as_ref().ok_or_else(invalid)?;
+    if c.id.len() != 32
+        || !c
+            .id
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        || !(1..=i32::MAX as u32).contains(&c.pid)
+    {
+        return Err(invalid());
+    }
+    Ok(Some((&c.id, c.pid.to_string())))
 }
 
 /// The base64 request contains only public arguments. The optional credential
@@ -118,7 +124,7 @@ pub fn bridge(
         return Err(Error::blocked("invalid bridge credential request"));
     }
     let state = run.state()?;
-    let client = helpers::resolve(&run.id, &state, BRIDGE)?;
+    let client = helpers::resolve(&run.id, state.windows_runtime_helpers.as_deref(), BRIDGE)?;
     let root = env_or("MACLAB_WINDOWS_GUEST_ROOT", GUEST_ROOT);
     let winapp = env_or("MACLAB_WINDOWS_UI", &format!(r"{root}\winapp.exe"));
     let expected_user = transport::user(run, &state)?;
@@ -130,30 +136,19 @@ pub fn bridge(
     let pipe = env_or("MACLAB_WINDOWS_BRIDGE_PIPE", "maclab-interactive-v1");
     let timeout = timeout.min(60);
     let millis = (timeout * 1000).to_string();
-    let mut command = vec![
-        "powershell.exe",
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        &client,
-        "-RequestBase64",
-        &request,
-        "-TaskPath",
-        &task_path,
-        "-TaskName",
-        &task_name,
-        "-PipeName",
-        &pipe,
-        "-ExpectedUser",
-        expected_user,
-        "-WinAppPath",
-        &winapp,
-        "-TimeoutMs",
-        &millis,
-    ];
+    let mut command = vec![&client, "-RequestBase64", &request, "-TimeoutMs", &millis];
+    // The verified client reads winappPath from the request. Pass only
+    // overrides for its other defaults to keep the SSH command short.
+    for (flag, value, default) in [
+        ("-TaskPath", task_path.as_str(), r"\Maclab\"),
+        ("-TaskName", task_name.as_str(), "Interactive"),
+        ("-PipeName", pipe.as_str(), "maclab-interactive-v1"),
+        ("-ExpectedUser", expected_user, "admin"),
+    ] {
+        if value != default {
+            command.extend([flag, value]);
+        }
+    }
     let console = console(&state, action)?;
     if let Some((id, pid)) = &console {
         command.extend(["-ConsoleId", *id, "-ConsolePid", pid.as_str()]);
@@ -165,7 +160,7 @@ pub fn bridge(
     } else {
         timeout + 5
     };
-    let output = transport::output_with_input(run, &command, Some(outer), input)?;
+    let output = transport::windows_helper(run, &command, outer, input)?;
     if !output.status.success() {
         let error = Error::new(
             output.status.code().unwrap_or(1),
@@ -274,23 +269,36 @@ mod tests {
 
     #[test]
     fn only_a_proven_recording_console_accepts_ui_calls_and_never_credentials() {
+        use crate::video::{Console, Video};
+        let recording = |id: &str, pid| {
+            Some(Video::Recording {
+                console: Some(Console { id: id.into(), pid }),
+            })
+        };
         let id = "0123456789abcdef0123456789abcdef";
-        let mut state = json!({"secret_bearing":false,
-            "video":{"status":"recording","console":{"id":id,"pid":4242}}});
+        let mut state = crate::state::RunState::for_test();
+        state.secret_bearing = Some(false);
+        state.video = recording(id, 4242);
         assert_eq!(
             console(&state, "see").unwrap(),
             Some((id, "4242".to_owned()))
         );
         assert!(console(&state, "secret-type").is_err());
         assert!(console(&state, "secret-clear").is_err());
-        state["secret_bearing"] = json!(true);
+        state.secret_bearing = Some(true);
         assert!(console(&state, "health").is_err());
-        state["secret_bearing"] = json!(false);
-        state["video"]["console"]["pid"] = json!(1.25);
+        state.secret_bearing = Some(false);
+        assert!(
+            serde_json::from_value::<Video>(json!({
+                "status":"recording","console":{"id":id,"pid":1.25}
+            }))
+            .is_err()
+        );
+        state.video = recording(id, u32::MAX);
         assert!(console(&state, "launch").is_err());
-        state["video"]["console"] = json!({"pid":42,"id":"bad"});
+        state.video = recording("bad", 42);
         assert!(console(&state, "winapp").is_err());
-        state["video"]["status"] = json!("omitted");
+        state.video = Some(Video::Omitted {});
         assert_eq!(console(&state, "secret-type").unwrap(), None);
     }
 }

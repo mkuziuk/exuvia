@@ -43,6 +43,7 @@ key=${MACLAB_SSH_KEY:-$config_dir/id_ed25519}
 source "$MACLAB_HOME/libexec/state-dir.zsh"
 state_dir=$MACLAB_STATE_DIR
 template_state_dir="$state_dir/template-macos"
+stage_source="$template_state_dir/staging-source"
 known_hosts=${MACLAB_TEMPLATE_KNOWN_HOSTS:-$template_state_dir/known_hosts}
 logs_dir="$state_dir/template"
 active_dir="$state_dir/active/$platform"
@@ -142,7 +143,8 @@ wait_ip() {
 }
 
 key_options() {
-  printf '%s\n' -i "$key" -o BatchMode=yes -o ConnectTimeout=8 \
+  printf '%s\n' -F /dev/null -i "$key" -o BatchMode=yes -o ConnectTimeout=8 \
+    -o IdentitiesOnly=yes -o IdentityAgent=none -o PreferredAuthentications=publickey \
     -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$known_hosts"
 }
 
@@ -159,7 +161,7 @@ key_ssh() {
 }
 
 password_options() {
-  printf '%s\n' -o PreferredAuthentications=password -o PubkeyAuthentication=no \
+  printf '%s\n' -F /dev/null -o PreferredAuthentications=password -o PubkeyAuthentication=no \
     -o NumberOfPasswordPrompts=1 -o ConnectTimeout=8 \
     -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$known_hosts"
 }
@@ -168,6 +170,14 @@ with_password_env() {
   local askpass=$1
   shift
   DISPLAY=dummy SSH_ASKPASS_REQUIRE=force SSH_ASKPASS="$askpass" "$@" </dev/null
+}
+
+check_stage_source() {
+  # Never attribute an older staging VM to new pins on a later verify.
+  [[ -f "$stage_source" && ! -L "$stage_source" && $(<"$stage_source") == "$MACLAB_TAHOE_SOURCE" ]] || {
+    print -u2 "BLOCKED: cannot prove the staging VM came from this pinned Tahoe image"
+    exit 2
+  }
 }
 
 prepare() {
@@ -189,10 +199,17 @@ prepare() {
     release_template_lock
     exit 2
   fi
-  if ! has_vm "$MACLAB_TEMPLATE_STAGING_NAME"; then
+  if has_vm "$MACLAB_TEMPLATE_STAGING_NAME"; then
+    check_stage_source
+  else
     print -r -- "Pulling the pinned Tahoe base image. This is a one-time large download."
+    [[ ! -e "$stage_source" && ! -L "$stage_source" ]] || {
+      print -u2 "BLOCKED: macOS staging receipt exists without its VM"
+      exit 2
+    }
     "$tart" clone "$MACLAB_TAHOE_SOURCE" "$MACLAB_TEMPLATE_STAGING_NAME"
     "$tart" set "$MACLAB_TEMPLATE_STAGING_NAME" --cpu 4 --memory 8192 --display 1728x1117 --no-display-refit --random-mac
+    print -r -- "$MACLAB_TAHOE_SOURCE" > "$stage_source"
   fi
   start_staging false
   ip=$(wait_ip)
@@ -235,6 +252,8 @@ prepare() {
     /bin/rm -f "$askpass"
     askpass=""
   fi
+  key_ssh "$ip" /usr/bin/sw_vers | /usr/bin/tee "$logs_dir/staging-sw-vers.txt"
+  key_ssh "$ip" /usr/local/bin/peekaboo --version | /usr/bin/tee "$logs_dir/staging-peekaboo-version.txt"
   key_ssh "$ip" /usr/bin/open -gja /Applications/Peekaboo.app || true
   key_ssh "$ip" /usr/local/bin/peekaboo permissions grant || true
   key_ssh "$ip" /usr/bin/env "PEEKABOO_BRIDGE_SOCKET=$bridge" /usr/local/bin/peekaboo permissions request-event-synthesizing --json || true
@@ -258,6 +277,7 @@ verify() {
     [[ ! -f "$state_dir/template-manifest.json" ]] \
       || { print -u2 "BLOCKED: a finalized template manifest already exists; use --replace to rebuild it recoverably"; release_template_lock; exit 2; }
   fi
+  check_stage_source
   start_staging true
   ip=$(wait_ip)
   deadline=$(( SECONDS + 180 ))
@@ -302,7 +322,11 @@ verify() {
   deadline=$(( SECONDS + 60 ))
   while true; do
     key_ssh "$ip" "${env_prefix[@]}" bridge status --json > "$logs_dir/bridge.pending.json" 2>&1 || true
-    if /usr/bin/jq -e '.data.selected.source == "remote" and (.data.selected.handshake.build | startswith("3.9.8"))' "$logs_dir/bridge.pending.json" >/dev/null 2>&1; then
+    if /usr/bin/jq -e --arg version "$MACLAB_PEEKABOO_VERSION" '
+      .success == true and .data.selected.source == "remote" and
+      .data.selected.handshake.hostKind == "gui" and
+      (.data.selected.handshake.build | split(" ")[0] == $version)
+    ' "$logs_dir/bridge.pending.json" >/dev/null 2>&1; then
       /bin/mv "$logs_dir/bridge.pending.json" "$logs_dir/bridge.json"
       break
     fi
@@ -375,6 +399,7 @@ verify() {
   fi
   /bin/mv "$manifest_partial" "$manifest" || { print -u2 "BLOCKED: verified macOS manifest could not be activated"; exit 2; }
   "$tart" delete "$MACLAB_TEMPLATE_STAGING_NAME"
+  /bin/rm -f "$stage_source"
   release_template_lock
   print -r -- "PASS: template finalized"
   print -r -- "VISION_PROOF=$logs_dir/textedit.png"

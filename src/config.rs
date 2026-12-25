@@ -15,7 +15,6 @@ pub struct Config {
     pub results: PathBuf,
     pub ssh_user: String,
     pub ssh_key: PathBuf,
-    pub known_hosts: PathBuf,
     pub ssh_bin: String,
     pub scp_bin: String,
     pub launchctl: String,
@@ -73,8 +72,7 @@ pub fn check_pins(home: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The checkout launcher and template tools share this selection. Resolve it
-/// here as well when the compiled binary is invoked directly.
+/// Keep configured-root selection consistent with bootstrap and template tools.
 pub fn state_dir(home: &Path) -> Result<PathBuf> {
     if let Some(path) = env::var_os("MACLAB_STATE_DIR").filter(|p| !p.is_empty()) {
         return Ok(path.into());
@@ -91,6 +89,7 @@ pub fn state_dir(home: &Path) -> Result<PathBuf> {
     }
     let text = fs::read_to_string(&file)?;
     let path = PathBuf::from(text.trim_end_matches('\n'));
+    checked_path(&path)?;
     if !path.is_absolute()
         || path.parent().is_none()
         || !path.is_dir()
@@ -100,7 +99,6 @@ pub fn state_dir(home: &Path) -> Result<PathBuf> {
             "config/state-dir.local must name an existing absolute, non-symlink state directory",
         ));
     }
-    checked_path(&path)?;
     Ok(path)
 }
 
@@ -205,7 +203,6 @@ impl Config {
             launchctl: env_or("MACLAB_LAUNCHCTL_BIN", "/bin/launchctl"),
             security: env_or("MACLAB_SECURITY_BIN", "/usr/bin/security"),
             ssh_key: path_or("MACLAB_SSH_KEY", config_dir.join("id_ed25519")),
-            known_hosts: path_or("MACLAB_KNOWN_HOSTS", config_dir.join("known_hosts")),
             peekaboo: env_or("MACLAB_REMOTE_PEEKABOO", "/usr/local/bin/peekaboo"),
             bridge: env_or(
                 "MACLAB_REMOTE_BRIDGE",

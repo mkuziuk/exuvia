@@ -18,8 +18,26 @@ fi
 
 print -r -- "$*" >> "$root/scp-commands"
 
-# Pulls need to leave a file for callers that validate collected evidence.
 destination=${@[-1]}
+# A multi-source command names only the destination directory. Record the
+# individual files separately so the guest hash check can detect partial SCPs.
+if [[ "$destination" == *:C:/ProgramData/maclab/* ]]; then
+  guest="C:/${destination##*:C:/}"
+  if [[ "$guest" == */runs/*/helpers ]]; then
+    [[ "${@[-4]}" == -- && "${@[-3]}" == */bridge-client.ps1 && "${@[-2]}" == */install-artifact.ps1 ]]
+    for source in "${@[-3]}" "${@[-2]}"; do
+      [[ -f "$source" && ! -L "$source" ]]
+      if [[ ${MOCK_WINDOWS_HELPER_PARTIAL:-0} == 1 && "$source" == */install-artifact.ps1 ]]; then
+        continue
+      fi
+      print -r -- "$guest/${source:t}" >> "$root/guest-helper-uploads"
+    done
+  elif [[ "$guest" == */helpers/*.ps1 || "$guest" == */interactive-runner.ps1 ]]; then
+    print -r -- "$guest" >> "$root/guest-helper-uploads"
+  fi
+fi
+
+# Pulls need to leave a file for callers that validate collected evidence.
 if [[ "$destination" == *:/tmp/maclab-artifacts/*artifact.* ]]; then
   /bin/cp "${@[-2]}" "$root/linux-upload"
 fi

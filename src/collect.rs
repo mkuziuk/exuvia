@@ -1,12 +1,12 @@
 //! Independent, read-only diagnostics can overlap locally. Every remote
 //! operation may renew a shared KVM lease, so those reads stay serial.
 use crate::{
-    Backend, Error, Outcome, Platform, Result, Run, check_interrupted, evidence::Directory, now,
-    safe_relative, tart, transport, windows,
+    Backend, Error, Outcome, Platform, Result, Run, check_interrupted, evidence::Directory, linux,
+    now, safe_relative, transport, windows,
 };
-use serde_json::json;
 use std::fs::{self, File};
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -78,11 +78,14 @@ pub fn msi_log(run: &Run, remote: &str) -> Result<()> {
 pub fn collect(run: &Run, app: &str, bundle_id: &str) -> Result<()> {
     // Invalidate prior success before even preparing the destination. A
     // later report must see a failed retry or an interrupted collection.
-    run.update(json!({"collect_start_at":now(), "collected_at":null}))?;
+    run.edit(|s| {
+        s.collect_start_at = Some(now());
+        s.collected_at = None;
+    })?;
     check_interrupted()?;
     run.check_guest()?;
     let state = run.state()?;
-    let sensitive = crate::run::secret_bearing(&state)?;
+    let sensitive = state.secret_bearing()?;
     if sensitive {
         purge(run)?;
     }
@@ -93,14 +96,15 @@ pub fn collect(run: &Run, app: &str, bundle_id: &str) -> Result<()> {
             .then(|| Directory::open(run, "crashes"))
             .transpose()?,
         sensitive,
-        parallel: matches!(run.backend, Backend::Tart | Backend::Fusion)
-            && state.get("hypervisor").is_some(),
+        parallel: matches!(state.hypervisor, Some(Backend::Tart | Backend::Fusion))
+            && state.execution_host.as_deref() == Some("local"),
     };
     let description = match run.platform {
         Platform::Macos => diagnostics.macos(app, bundle_id, transport::user(run, &state)?)?,
         Platform::Linux => {
-            let since = state["started_at"]
-                .as_str()
+            let since = state
+                .started_at
+                .as_deref()
                 .ok_or_else(|| Error::blocked("missing run start time"))?;
             diagnostics.linux(since)?
         }
@@ -117,7 +121,7 @@ pub fn collect(run: &Run, app: &str, bundle_id: &str) -> Result<()> {
         "Diagnostics collected"
     };
     run.event(title, description, Outcome::Pass)?;
-    run.update(json!({"collected_at":now()}))
+    run.edit(|s| s.collected_at = Some(now()))
 }
 
 struct Diagnostics<'a> {
@@ -127,6 +131,8 @@ struct Diagnostics<'a> {
     sensitive: bool,
     parallel: bool,
 }
+
+type Task<'a> = &'a (dyn Fn() -> Result<()> + Sync);
 
 impl Diagnostics<'_> {
     fn timeout(&self) -> Result<Duration> {
@@ -186,20 +192,34 @@ impl Diagnostics<'_> {
         Ok(())
     }
 
-    fn group(&self, probes: &[(&str, &[&str])]) -> Result<()> {
+    // Keep dependent reads together, e.g. listing and selecting a session.
+    // Exclude sensitive data before any probe is handed to a worker.
+    fn gather(&self, always: &[Task<'_>], without_credentials: &[Task<'_>]) -> Result<()> {
+        let extra = if self.sensitive {
+            &[][..]
+        } else {
+            without_credentials
+        };
+        let tasks = [always, extra].concat();
         if !self.parallel {
-            return probes
-                .iter()
-                .try_for_each(|(name, args)| self.probe(name, args));
+            return tasks.into_iter().try_for_each(|task| task());
         }
-        // A scope drains every in-flight child, even if opening a later file
-        // fails or a signal interrupts the group. Finish can then tear down.
+        // As each connection finishes, pick up the next independent task.
+        // Stop dispatch on error and drain every child before teardown.
+        let next = AtomicUsize::new(0);
+        let worker = || {
+            while let Some(task) = tasks.get(next.fetch_add(1, Ordering::Relaxed)) {
+                if let Err(error) = check_interrupted().and_then(|_| task()) {
+                    next.store(tasks.len(), Ordering::Relaxed);
+                    return Err(error);
+                }
+            }
+            Ok(())
+        };
         thread::scope(|scope| {
-            let mut jobs = Vec::with_capacity(probes.len());
-            for &(name, args) in probes {
-                jobs.push(
-                    thread::Builder::new().spawn_scoped(scope, move || self.probe(name, args))?,
-                );
+            let mut jobs = Vec::new();
+            for _ in 0..tasks.len().min(5) {
+                jobs.push(thread::Builder::new().spawn_scoped(scope, worker)?);
             }
             for job in jobs {
                 job.join()
@@ -209,49 +229,79 @@ impl Diagnostics<'_> {
         })
     }
 
-    fn processes<'a>(&self, program: &'a str) -> Vec<&'a str> {
+    fn processes(&self, program: &str) -> Result<()> {
         // Command lines can transiently contain input tool arguments.
-        if self.sensitive {
-            vec![program, "-axo", "user,pid,ppid,stat,comm"]
+        let args: &[&str] = if self.sensitive {
+            &[program, "-axo", "user,pid,ppid,stat,comm"]
         } else {
-            vec![program, "auxww"]
-        }
+            &[program, "auxww"]
+        };
+        self.probe("processes.txt", args)
+    }
+
+    fn macos_bridge(&self) -> Result<()> {
+        // Never race two requests to the same GUI bridge.
+        let cfg = &self.run.config;
+        let socket = format!("PEEKABOO_BRIDGE_SOCKET={}", cfg.bridge);
+        let command = |name, args: &[&str]| {
+            let prefix: &[&str] = &["/usr/bin/env", &socket, &cfg.peekaboo];
+            self.probe(name, &[prefix, args].concat())
+        };
+        command("peekaboo-bridge.json", &["bridge", "status", "--json"])?;
+        command(
+            "peekaboo-permissions.json",
+            &["permissions", "status", "--all-sources", "--json"],
+        )
+    }
+
+    fn macos_log(&self, app: &str, bundle_id: &str) -> Result<()> {
+        let predicate = if !app.is_empty() {
+            format!("process == {}", serde_json::to_string(app)?)
+        } else if !bundle_id.is_empty() {
+            format!("subsystem BEGINSWITH {}", serde_json::to_string(bundle_id)?)
+        } else {
+            return Ok(());
+        };
+        self.probe(
+            "app-unified.log",
+            &[
+                "/usr/bin/log",
+                "show",
+                "--last",
+                "20m",
+                "--style",
+                "compact",
+                "--predicate",
+                &predicate,
+            ],
+        )
     }
 
     fn macos(&self, app: &str, bundle_id: &str, user: &str) -> Result<&'static str> {
-        let run = self.run;
-        let cfg = &run.config;
-        self.group(&[
-            ("sw-vers.txt", &["/usr/bin/sw_vers"]),
-            ("processes.txt", &self.processes("/bin/ps")),
-            (
-                "listening-ports.txt",
-                &["/usr/sbin/lsof", "-nP", "-iTCP", "-sTCP:LISTEN"],
-            ),
-        ])?;
-        // Never race two requests to the same GUI bridge.
-        let socket = format!("PEEKABOO_BRIDGE_SOCKET={}", cfg.bridge);
-        self.probe(
-            "peekaboo-bridge.json",
+        let reports = format!("/Users/{user}/Library/Logs/DiagnosticReports");
+        let ports = ["/usr/sbin/lsof", "-nP", "-iTCP", "-sTCP:LISTEN"];
+        let recent = [
+            "/usr/bin/find",
+            &reports,
+            "-type",
+            "f",
+            "-mmin",
+            "-30",
+            "-maxdepth",
+            "1",
+            "-print",
+        ];
+        self.gather(
             &[
-                "/usr/bin/env",
-                &socket,
-                &cfg.peekaboo,
-                "bridge",
-                "status",
-                "--json",
+                &|| self.probe("sw-vers.txt", &["/usr/bin/sw_vers"]),
+                &|| self.processes("/bin/ps"),
+                &|| self.probe("listening-ports.txt", &ports),
+                &|| self.macos_bridge(),
             ],
-        )?;
-        self.probe(
-            "peekaboo-permissions.json",
             &[
-                "/usr/bin/env",
-                &socket,
-                &cfg.peekaboo,
-                "permissions",
-                "status",
-                "--all-sources",
-                "--json",
+                &|| self.probe("recent-crashes.txt", &recent),
+                // This query may include application log messages.
+                &|| self.macos_log(app, bundle_id),
             ],
         )?;
         if self.sensitive {
@@ -259,42 +309,6 @@ impl Diagnostics<'_> {
             return Ok(
                 "Collected lifecycle, process, network, guest-version, Bridge, and permission evidence; application logs and crash archives were omitted.",
             );
-        }
-
-        let reports = format!("/Users/{user}/Library/Logs/DiagnosticReports");
-        self.probe(
-            "recent-crashes.txt",
-            &[
-                "/usr/bin/find",
-                &reports,
-                "-type",
-                "f",
-                "-mmin",
-                "-30",
-                "-maxdepth",
-                "1",
-                "-print",
-            ],
-        )?;
-        if !app.is_empty() || !bundle_id.is_empty() {
-            let predicate = if !app.is_empty() {
-                format!("process == {}", serde_json::to_string(app)?)
-            } else {
-                format!("subsystem BEGINSWITH {}", serde_json::to_string(bundle_id)?)
-            };
-            self.probe(
-                "app-unified.log",
-                &[
-                    "/usr/bin/log",
-                    "show",
-                    "--last",
-                    "20m",
-                    "--style",
-                    "compact",
-                    "--predicate",
-                    &predicate,
-                ],
-            )?;
         }
         let archive = "/tmp/maclab-diagnostic-reports.tar.gz";
         if self
@@ -313,18 +327,7 @@ impl Diagnostics<'_> {
         Ok("Collected guest version, process, network, permission, log, and crash evidence.")
     }
 
-    fn linux(&self, since: &str) -> Result<&'static str> {
-        let run = self.run;
-        self.group(&[
-            ("os-release.txt", &["/usr/bin/cat", "/etc/os-release"]),
-            ("uname.txt", &["/usr/bin/uname", "-a"]),
-            (
-                "dpkg-architecture.txt",
-                &["/usr/bin/dpkg", "--print-architecture"],
-            ),
-            ("processes.txt", &self.processes("/usr/bin/ps")),
-            ("listening-ports.txt", &["/usr/bin/ss", "-lntp"]),
-        ])?;
+    fn linux_session(&self) -> Result<()> {
         let login = "/usr/bin/loginctl";
         if let Some(sessions) =
             self.optional(&[login, "list-sessions", "--no-legend", "--no-pager"])?
@@ -344,16 +347,53 @@ impl Diagnostics<'_> {
                 )?;
             }
         }
-        // Linux health takes a desktop screenshot, even without a path.
-        if !self.sensitive {
-            let mut env = transport::with_timeout(self.timeout()?, || tart::linux_env(run))?;
-            env.extend([tart::linux_ui(), "health".into(), "--json".into()]);
-            self.probe(
-                "linux-ui-health.json",
-                &env.iter().map(String::as_str).collect::<Vec<_>>(),
-            )?;
+        Ok(())
+    }
+
+    fn linux_health(&self) -> Result<()> {
+        let mut env = transport::with_timeout(self.timeout()?, || linux::desktop_env(self.run))?;
+        env.extend([linux::ui_path(), "health".into(), "--json".into()]);
+        self.probe(
+            "linux-ui-health.json",
+            &env.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+    }
+
+    fn linux_errors(&self) -> Result<()> {
+        let errors = "/home/admin/.xsession-errors";
+        if self.optional(&["/usr/bin/test", "-f", errors])?.is_some() {
+            self.probe("xsession-errors.txt", &["/usr/bin/cat", errors])?;
         }
-        let install = safe_relative(run.results()?, "install/install.txt")?;
+        Ok(())
+    }
+
+    fn linux(&self, since: &str) -> Result<&'static str> {
+        let unit = format!("maclab-app-{}", self.run.id);
+        let journal = "/usr/bin/journalctl";
+        let recent = |name, args: &[&str]| {
+            self.probe(name, &[args, &["--since", since, "--no-pager"]].concat())
+        };
+        let architecture = ["/usr/bin/dpkg", "--print-architecture"];
+        self.gather(
+            &[
+                &|| self.probe("os-release.txt", &["/usr/bin/cat", "/etc/os-release"]),
+                &|| self.probe("uname.txt", &["/usr/bin/uname", "-a"]),
+                &|| self.probe("dpkg-architecture.txt", &architecture),
+                &|| self.processes("/usr/bin/ps"),
+                &|| self.probe("listening-ports.txt", &["/usr/bin/ss", "-lntp"]),
+                &|| self.linux_session(),
+            ],
+            &[
+                // Health takes a desktop screenshot, even without a path.
+                &|| self.linux_health(),
+                &|| self.linux_errors(),
+                &|| recent("system-journal.txt", &[journal]),
+                &|| recent("user-journal.txt", &[journal, "--user"]),
+                &|| recent("coredumps.txt", &["/usr/bin/coredumpctl", "list"]),
+                &|| recent("app-unit.log", &[journal, "--user-unit", &unit]),
+            ],
+        )?;
+        let install = safe_relative(self.run.results()?, "install/install.txt")?;
         if install.is_file() {
             self.write("installed-package.txt", |out| {
                 io::copy(&mut File::open(install)?, out)?;
@@ -367,46 +407,17 @@ impl Diagnostics<'_> {
             );
         }
 
-        let errors = "/home/admin/.xsession-errors";
-        if self.optional(&["/usr/bin/test", "-f", errors])?.is_some() {
-            self.probe("xsession-errors.txt", &["/usr/bin/cat", errors])?;
-        }
-        let unit = format!("maclab-app-{}", run.id);
-        let journal = "/usr/bin/journalctl";
-        self.group(&[
-            (
-                "system-journal.txt",
-                &[journal, "--since", since, "--no-pager"],
-            ),
-            (
-                "user-journal.txt",
-                &[journal, "--user", "--since", since, "--no-pager"],
-            ),
-            (
-                "coredumps.txt",
-                &[
-                    "/usr/bin/coredumpctl",
-                    "list",
-                    "--since",
-                    since,
-                    "--no-pager",
-                ],
-            ),
-            (
-                "app-unit.log",
-                &[
-                    journal,
-                    "--user-unit",
-                    &unit,
-                    "--since",
-                    since,
-                    "--no-pager",
-                ],
-            ),
-        ])?;
         Ok(
             "Collected Linux version, process, network, session, journal, UI health, and coredump evidence.",
         )
+    }
+
+    fn windows_health(&self) -> Result<()> {
+        let health = transport::with_timeout(self.timeout()?, || windows::health(self.run, 15))?;
+        self.write("interactive-bridge.json", |out| {
+            serde_json::to_writer_pretty(&mut *out, &health)?;
+            Ok(writeln!(out)?)
+        })
     }
 
     fn windows(&self) -> Result<&'static str> {
@@ -427,26 +438,7 @@ impl Diagnostics<'_> {
         let processes = powershell(
             "ConvertTo-Json -InputObject @(Get-Process | Select-Object Name,Id,SessionId,Path) -Compress",
         );
-        self.group(&[
-            ("windows-version.json", &version),
-            ("processes.json", &processes),
-            (
-                "listening-ports.txt",
-                &[r"C:\Windows\System32\netstat.exe", "-ano"],
-            ),
-        ])?;
-        let health = transport::with_timeout(self.timeout()?, || windows::health(self.run, 15))?;
-        self.write("interactive-bridge.json", |out| {
-            serde_json::to_writer_pretty(&mut *out, &health)?;
-            Ok(writeln!(out)?)
-        })?;
-        if self.sensitive {
-            self.omitted("Windows event logs, WER/crash artifacts, application logs, process command lines, and the verbose Windows Installer log were omitted because this run entered a Keychain credential.\n")?;
-            return Ok(
-                "Collected Windows version, process, network, and bridge health evidence; event logs, WER, crashes, application logs, and the verbose installer log were omitted.",
-            );
-        }
-
+        let ports = [r"C:\Windows\System32\netstat.exe", "-ano"];
         let events = powershell(concat!(
             "ConvertTo-Json -InputObject @(Get-WinEvent -FilterHashtable ",
             r#"@{LogName="Application";StartTime=(Get-Date).AddHours(-1)} -MaxEvents 500 | "#,
@@ -457,10 +449,24 @@ impl Diagnostics<'_> {
             "-File -Recurse -ErrorAction SilentlyContinue | ",
             "Select-Object FullName,Length,LastWriteTime) -Compress"
         ));
-        self.group(&[
-            ("windows-application-events.json", &events),
-            ("windows-error-reporting.json", &errors),
-        ])?;
+        self.gather(
+            &[
+                &|| self.probe("windows-version.json", &version),
+                &|| self.probe("processes.json", &processes),
+                &|| self.probe("listening-ports.txt", &ports),
+                &|| self.windows_health(),
+            ],
+            &[
+                &|| self.probe("windows-application-events.json", &events),
+                &|| self.probe("windows-error-reporting.json", &errors),
+            ],
+        )?;
+        if self.sensitive {
+            self.omitted("Windows event logs, WER/crash artifacts, application logs, process command lines, and the verbose Windows Installer log were omitted because this run entered a Keychain credential.\n")?;
+            return Ok(
+                "Collected Windows version, process, network, and bridge health evidence; event logs, WER, crashes, application logs, and the verbose installer log were omitted.",
+            );
+        }
         Ok(
             "Collected Windows version, process, network, bridge health, Application event, and WER metadata evidence.",
         )
