@@ -1,17 +1,47 @@
 //! Peekaboo's guest-only consent renewal and exact-window focus checks.
 
 use super::{
-    Reply,
     checkpoint::{Checkpoint, Snapshot, same_id},
-    evidence, first, posix_ui, saved_ui,
+    evidence, first, posix_ui, send_ui,
 };
 use crate::{Error, Outcome, Result, Run, check_interrupted, timeline};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{fs::File, thread, time::Duration};
 
 const CENTER: &str = "UserNotificationCenter";
 const RENEWAL: &str = "“Peekaboo” is requesting to bypass the system private window picker and directly access your screen and audio.";
+
+#[derive(Deserialize)]
+struct Reply {
+    success: bool,
+    #[serde(default)]
+    error: Value,
+}
+
+fn saved_ui(run: &Run, name: &str, timeout: u64, args: &[&str]) -> Result<Reply> {
+    check_interrupted()?;
+    let filename = format!("{name}.json");
+    let path = evidence(run, &filename)?;
+    let result = send_ui(run, timeout, args, Some(&filename));
+    let bytes = match &result {
+        Ok(output) => &output.bytes,
+        Err(error) => &error.stdout,
+    };
+    check_interrupted()?;
+    let mut reply: Reply = crate::json::parse_ui(bytes)
+        .ok()
+        .and_then(|v| crate::json::object(&v))
+        .ok_or_else(|| {
+            let reason = result
+                .as_ref()
+                .err()
+                .map_or("invalid UI response", |error| error.message.as_str());
+            Error::blocked(format!("{reason}; see {}", path.display()))
+        })?;
+    reply.success &= result.is_ok();
+    Ok(reply)
+}
 
 pub(super) fn ui(run: &Run, timeout: u64, args: &[&str]) -> Result<Vec<u8>> {
     let mut verify_click = None;
@@ -121,7 +151,7 @@ pub(super) fn setup(run: &Run, stage: Stage) -> Result<()> {
         Outcome::Pass,
         "consent-before",
     )?;
-    let allow: Reply = saved_ui(
+    let allow = saved_ui(
         run,
         "consent-allow",
         run.config.ui_timeout()?,
@@ -279,7 +309,7 @@ pub(super) fn activate(run: &Run, app: &str, original: Option<u64>) -> Result<()
     let mut renewed = original.is_some();
     loop {
         let name = if renewed { "reactivate" } else { "activate" };
-        let reply: Reply = saved_ui(
+        let reply = saved_ui(
             run,
             name,
             run.config.ui_timeout()?,
@@ -358,7 +388,7 @@ fn verify_focus(run: &Run, app: &str, renewed: bool, mut original: Option<u64>) 
         Outcome::Blocked,
         "focus-before-retry",
     )?;
-    let reply: Reply = saved_ui(
+    let reply = saved_ui(
         run,
         "focus-retry",
         run.config.ui_timeout()?,

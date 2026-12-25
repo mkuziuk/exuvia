@@ -1,4 +1,4 @@
-use super::{Reply, evidence, first, macos, send_ui};
+use super::{evidence, first, macos, send_ui};
 use crate::{
     Error, Platform, Result, Run, Status, check_interrupted, evidence::Directory, safe_name,
     transport,
@@ -63,8 +63,8 @@ pub fn observe(run: &Run, name: &str, app: &str, title: &str, window: &str) -> R
         }
         Ok(())
     })?;
-    let mut controls = data.ui_elements.iter().filter_map(control);
-    let shown: Vec<_> = controls.by_ref().take(32).collect();
+    let mut controls = data.ui_elements.iter().filter(|e| has_summary(e));
+    let shown: Vec<_> = controls.by_ref().take(32).map(control).collect();
     Ok(json!({
         "app": app, "window_title":data.window_title, "window_id":data.id(),
         "snapshot_id":data.snapshot_id, "screenshot":checkpoint.png,
@@ -127,16 +127,30 @@ pub(super) struct Snapshot {
     window_id: Value,
     #[serde(default)]
     observation: Value,
-    #[serde(default)]
-    windows: Value,
+    #[serde(skip)]
+    hwnd: Value,
 }
 
 impl Snapshot {
+    fn from_reply(mut reply: Value) -> Option<Self> {
+        if reply["success"] != true {
+            return None;
+        }
+        let data = reply.get_mut("data")?;
+        // Move the required control array out of the verified document. Only
+        // the first HWND is needed from the original Windows accessibility tree.
+        let elements = std::mem::take(data.get_mut("ui_elements")?.as_array_mut()?);
+        let mut snapshot: Self = crate::json::object(data)?;
+        snapshot.ui_elements = elements;
+        snapshot.hwnd = data["windows"][0]["hwnd"].clone();
+        Some(snapshot)
+    }
+
     fn id(&self) -> &Value {
         first([
             &self.window_id,
             &self.observation["target"]["window_id"],
-            &self.windows[0]["hwnd"],
+            &self.hwnd,
         ])
     }
 
@@ -202,28 +216,13 @@ impl<'a> Checkpoint<'a> {
         let mut response = send_ui(run, run.config.ui_timeout()?, &args, None);
         let result = (|| {
             check_interrupted()?;
-            let mut document = response
+            let document = response
                 .as_mut()
                 .map_err(|error| Error::blocked(&error.message))?
                 .prepare_observation(run.platform)?
                 .ok_or_else(|| Error::blocked("expected a structured observation"))?;
-            // The controls are already JSON values. Move a valid array through
-            // the typed conversion without rebuilding every nested raw subtree.
-            // Leave a malformed field in place so deserialization still rejects it.
-            let elements = document
-                .get_mut("data")
-                .and_then(|data| data.get_mut("ui_elements"))
-                .and_then(Value::as_array_mut)
-                .map(std::mem::take);
-            let mut reply: Reply<Snapshot> = serde_json::from_value(document)?;
-            if let (Some(data), Some(elements)) = (&mut reply.data, elements) {
-                data.ui_elements = elements;
-            }
-            let data = reply
-                .data
-                .filter(|d| {
-                    reply.success && !d.snapshot_id.is_empty() && d.image() == Some(&remote)
-                })
+            let data = Snapshot::from_reply(document)
+                .filter(|d| !d.snapshot_id.is_empty() && d.image() == Some(&remote))
                 .ok_or_else(|| {
                     Error::blocked(format!(
                         "incomplete capture; see {}",
@@ -346,15 +345,17 @@ fn secure(element: &Value) -> bool {
     })
 }
 
-fn control(element: &Value) -> Option<Value> {
-    if element["id"]
+// The CLI displays at most 32 controls. Count the rest by inspecting
+// borrowed fields without copying values or allocating another JSON object.
+fn has_summary(element: &Value) -> bool {
+    !element["id"]
         .as_str()
         .is_some_and(|id| id.starts_with("menu"))
-    {
-        return None;
-    }
-    let mut fields = Map::new();
-    for (field, value) in [
+        && summary_fields(element).any(|(name, _)| name != "role")
+}
+
+fn summary_fields(element: &Value) -> impl Iterator<Item = (&'static str, &Value)> {
+    [
         ("id", &element["id"]),
         (
             "role",
@@ -372,23 +373,27 @@ fn control(element: &Value) -> Option<Value> {
             "value",
             first([&element["value"], &element["raw"]["value"]]),
         ),
-    ] {
-        if value.is_null() || value == "" || (field == "value" && secure(element)) {
-            continue;
-        }
+    ]
+    .into_iter()
+    .filter(move |&(field, value)| {
+        matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_))
+            && value != ""
+            && (field != "value" || !secure(element))
+    })
+}
+
+fn control(element: &Value) -> Value {
+    let mut result = Map::new();
+    for (field, value) in summary_fields(element) {
         let value = match value {
             Value::String(text) if matches!(field, "label" | "value") => {
                 Value::String(text.chars().take(140).collect())
             }
-            Value::String(_) | Value::Number(_) | Value::Bool(_) => value.clone(),
-            _ => continue,
+            _ => value.clone(),
         };
-        fields.insert(field.to_owned(), value);
+        result.insert(field.to_owned(), value);
     }
-    fields
-        .keys()
-        .any(|key| key != "role")
-        .then_some(Value::Object(fields))
+    Value::Object(result)
 }
 
 #[cfg(test)]
@@ -412,10 +417,32 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_requires_a_named_response_and_an_array_of_controls() {
+        let data = json!({"snapshot_id":"ok","ui_elements":[{"id":"a"}],"windows":[{"hwnd":23}]});
+        let reply = |data: Value| json!({"success":true,"data":data});
+        let snapshot = Snapshot::from_reply(reply(data.clone())).unwrap();
+        assert_eq!(snapshot.id(), 23);
+        assert_eq!(snapshot.ui_elements, [json!({"id":"a"})]);
+        assert!(Snapshot::from_reply(json!([true, data])).is_none());
+        assert!(Snapshot::from_reply(reply(json!({"snapshot_id":"a"}))).is_none());
+        for v in [Value::Null, json!("invalid"), json!({})] {
+            assert!(
+                Snapshot::from_reply(reply(json!({"snapshot_id":"a","ui_elements":v}))).is_none()
+            );
+        }
+    }
+
+    #[test]
     fn summaries_drop_menus_and_trim_unicode_without_splitting_ids() {
-        assert!(control(&json!({"id":"menu_main","name":"ignored"})).is_none());
+        assert!(!has_summary(&json!({"id":"menu_main","name":"ignored"})));
+        assert!(!has_summary(&json!({"role":"button","label":{},"id":[]})));
+        assert!(!has_summary(
+            &json!({"raw":{"value":"hidden", "isPassword":true}})
+        ));
+        assert!(has_summary(&json!({"value":false})));
+        assert!(has_summary(&json!({"id":0})));
         let long = "雪".repeat(151);
-        let result = control(&json!({"id":long,"label":long,"raw":{"value":long}})).unwrap();
+        let result = control(&json!({"id":long,"label":long,"raw":{"value":long}}));
         assert_eq!(result["id"], long);
         assert_eq!(result["label"], "雪".repeat(140));
         assert_eq!(result["value"], "雪".repeat(140));

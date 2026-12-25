@@ -15,10 +15,6 @@ use crate::{
     Error, Outcome, Platform, Result, Run, Status, atomic_write, check_interrupted, lifecycle,
     linux, now, safe_relative, state::RunState, transport, windows,
 };
-use serde::{
-    Deserialize,
-    de::{DeserializeOwned, IgnoredAny},
-};
 use serde_json::Value;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -353,42 +349,6 @@ fn failed_ui(run: &Run, launch: bool) -> Result<()> {
 fn evidence(run: &Run, file: &str) -> Result<PathBuf> {
     safe_relative(run.results()?, &format!("evidence/{file}"))
         .map_err(|_| Error::blocked(format!("unsafe evidence path: {file}")))
-}
-
-#[derive(Deserialize)]
-struct Reply<T = IgnoredAny> {
-    success: bool,
-    data: Option<T>,
-    #[serde(default)]
-    error: Value,
-}
-
-fn saved_ui<T: DeserializeOwned>(
-    run: &Run,
-    name: &str,
-    timeout: u64,
-    args: &[&str],
-) -> Result<Reply<T>> {
-    check_interrupted()?;
-    let filename = format!("{name}.json");
-    let path = evidence(run, &filename)?;
-    let result = send_ui(run, timeout, args, Some(&filename));
-    let bytes = match &result {
-        Ok(output) => &output.bytes,
-        Err(error) => &error.stdout,
-    };
-    check_interrupted()?;
-    let mut reply: Reply<T> = crate::json::parse_ui(bytes)
-        .and_then(serde_json::from_value)
-        .map_err(|_| {
-            let reason = result
-                .as_ref()
-                .err()
-                .map_or("invalid UI response", |error| error.message.as_str());
-            Error::blocked(format!("{reason}; see {}", path.display()))
-        })?;
-    reply.success &= result.is_ok();
-    Ok(reply)
 }
 
 fn first<const N: usize>(values: [&Value; N]) -> &Value {
