@@ -1,10 +1,14 @@
 #!/bin/zsh
 set -euo pipefail
 
-root=${MOCK_MACLAB_ROOT:?}
+root=${MOCK_EXUVIA_ROOT:?}
 joined="$*"
 print -r -- "$joined" >> "$root/ssh-commands"
 [[ ${MOCK_SSH_FAIL:-0} != 1 ]] || exit 255
+if [[ ${MOCK_SSH_MISS_ONCE:-0} == 1 && ${argv[-1]:-} == '/usr/bin/uname -m' ]]; then
+  [[ -s "$root/ssh-probes" ]] || { print -r -- miss > "$root/ssh-probes"; exit 255; }
+  print -r -- ready >> "$root/ssh-probes"
+fi
 
 if [[ "$joined" == *'type-secret.sh type'* ]]; then
   /bin/cat > "$root/secret-stdin"
@@ -13,37 +17,61 @@ if [[ "$joined" == *'type-secret.sh type'* ]]; then
 elif [[ "$joined" == *'type-secret.sh clear'* ]]; then
   print -r -- "$joined" >> "$root/secret-clear-argv"
   [[ ${MOCK_SECRET_CLEAR_FAIL:-0} != 1 ]] || exit 71
-elif [[ "$joined" == *'/usr/local/libexec/maclab/check-linux-x64'* ]]; then
+elif [[ "$joined" == *'/bin/bash -s -- /usr/local/libexec/exuvia/updated-at'* ]]; then
+  print -r -- "${MOCK_LINUX_UPDATED_AT-2026-01-01T00:00:00Z}"
+  [[ ${MOCK_LINUX_UPDATE_FAILED:-0} == 0 ]] || exit 1
+elif [[ "$joined" == *'/usr/local/libexec/exuvia/check-linux-x64'* ]]; then
   [[ ${MOCK_X64_FAIL_RUNTIME:-0} != 1 ]] || exit 1
-  print -r -- "${MOCK_X64_RUNTIME_RESULT:-maclab-rosetta-x86_64}"
-elif [[ "$joined" == *'sha256sum /usr/local/libexec/maclab/fixture-amd64.deb'* ]]; then
+  print -r -- "${MOCK_X64_RUNTIME_RESULT:-exuvia-rosetta-x86_64}"
+elif [[ "$joined" == *'sha256sum /usr/local/libexec/exuvia/fixture-amd64.deb'* ]]; then
   print -r -- 'mock amd64 fixture' | /usr/bin/shasum -a 256
-elif [[ "$joined" == *'sha256sum /tmp/maclab-artifacts/artifact.'* ]]; then
+elif [[ "$joined" == *'sha256sum /tmp/exuvia-artifacts/'*'artifact.'* ]]; then
   if [[ ${MOCK_X64_BAD_TRANSFER:-0} == 1 ]]; then
     print -r -- 'corrupt' | /usr/bin/shasum -a 256
   else
     /usr/bin/shasum -a 256 "$root/linux-upload"
   fi
-elif [[ "$joined" == *'/usr/bin/id'*'-u'*'admin'* ]]; then
-  print -r -- 1000
-elif [[ "$joined" == *'loginctl'* && "$joined" == *'list-sessions'* ]]; then
-  if [[ "$joined" == *'systemctl'*'is-active'*'gdm3'* ]]; then
+elif [[ "$joined" == *'loginctl'*'show-session'* ]]; then
+  # Readiness sends one fixed command. Collection still asks for properties
+  # separately. Record the actual lookup even when the script is retried.
+  if [[ "$joined" == *'loginctl'*'list-sessions'* ]]; then
+    [[ "$joined" == *'/usr/bin/id -u admin'*'systemctl is-active gdm3'* ]] || exit 64
+    if [[ -e "$root/session-ssh-drop" ]]; then
+      /bin/rm -f "$root/session-ssh-drop"
+      exit 255
+    fi
+    [[ ${MOCK_LINUX_FAIL_UID:-0} != 1 ]] || exit 10
+    desktop_uid=1000
+    if [[ ${MOCK_LINUX_CHANGED_UID:-0} == 1 && ! -e "$root/gdm-starting" ]]; then desktop_uid=1001; fi
+    printf '%s\000' "$desktop_uid"
     if [[ ${MOCK_LINUX_FAIL_GDM:-0} == 1 || -f "$root/gdm-starting" ]]; then
       /bin/rm -f "$root/gdm-starting"
       print -r -- inactive
-      exit 3
+      exit 11
     fi
     print -r -- active
+    if [[ ${MOCK_LINUX_DUPLICATE_SESSION:-0} == 1 ]]; then
+      printf '2 1000 admin seat0 tty2\n3 1000 admin seat0 tty3\000'
+      exit 12
+    fi
+    selected=2
+    [[ ${MOCK_LINUX_WRONG_SESSION:-0} != 1 ]] || selected=3
+    printf '%s\000%s\000' "2 $desktop_uid admin seat0 tty2" "$selected"
+    print -r -- "$selected" >> "$root/session-queries"
   fi
-  print -r -- '2 1000 admin seat0 tty2'
-  [[ ${MOCK_LINUX_DUPLICATE_SESSION:-0} != 1 ]] || print -r -- '3 1000 admin seat0 tty3'
-elif [[ "$joined" == *'loginctl'* && "$joined" == *'show-session'* ]]; then
   if [[ ${MOCK_LINUX_FAIL_SESSION:-0} == 1 ]]; then
     print -r -- $'Name=admin\nSeat=seat0\nActive=no\nRemote=no\nState=inactive\nType=wayland'
   else
     print -r -- $'Name=admin\nSeat=seat0\nActive=yes\nRemote=no\nState=active\nType=x11'
   fi
-elif [[ "$joined" == *'maclab-linux-ui'*'health'* ]]; then
+elif [[ "$joined" == *'/usr/bin/id'*'-u'*'admin'* ]]; then
+  print -r -- 1000
+elif [[ "$joined" == *'loginctl'*'list-sessions'* ]]; then
+  # Collection asks for the bare listing.
+  [[ "$joined" != *'systemctl'* ]] || exit 64
+  print -r -- '2 1000 admin seat0 tty2'
+  [[ ${MOCK_LINUX_DUPLICATE_SESSION:-0} != 1 ]] || print -r -- '3 1000 admin seat0 tty3'
+elif [[ "$joined" == *'exuvia-linux-ui'*'health'* ]]; then
   if [[ "$joined" == *'/usr/bin/test'*'XDG_RUNTIME_DIR/bus'*'xdpyinfo'* ]]; then
     [[ ${MOCK_LINUX_FAIL_DBUS:-0} != 1 ]] || exit 13
     [[ ${MOCK_LINUX_FAIL_X11:-0} != 1 ]] || exit 14
@@ -52,30 +80,35 @@ elif [[ "$joined" == *'maclab-linux-ui'*'health'* ]]; then
   MOCK_LINUX_FAIL_ATSPI=${MOCK_LINUX_FAIL_ATSPI:-0} \
   MOCK_LINUX_FAIL_HEALTH_CAPTURE=${MOCK_LINUX_FAIL_HEALTH_CAPTURE:-0} \
   MOCK_LINUX_FAIL_HEALTH_INPUT=${MOCK_LINUX_FAIL_HEALTH_INPUT:-0} \
-    "$MACLAB_HOME/tests/mocks/linux-ui" health
-elif [[ "$joined" == *'/usr/bin/python3 - l3afpad atspi:0/1 '* ]]; then
-  [[ ${MOCK_X64_WRONG_TEXT:-0} == 0 ]] || exit 1
+    "$EXUVIA_HOME/tests/mocks/linux-ui" health
+elif [[ "$joined" == *'/usr/bin/python3 - l3afpad atspi:0/1 '* || "$joined" == *'/usr/bin/python3 - gnome-text-editor atspi:0/1 '* ]]; then
+  [[ ${MOCK_X64_WRONG_TEXT:-0} == 0 && ${MOCK_LINUX_WRONG_TEXT:-0} == 0 ]] || exit 1
   print -r -- '64x48'
-elif [[ "$joined" == *'maclab-linux-ui'*' see --app l3afpad '* ]]; then
+elif [[ "$joined" == *'exuvia-linux-ui'*' see --app gnome-text-editor '* ]]; then
+  print -r -- '{"success":true,"data":{"app":"gnome-text-editor","window_id":"atspi:0/1","image_path":"/tmp/exuvia-linux-proof.png"}}'
+elif [[ "$joined" == *'exuvia-linux-ui'*' see --app l3afpad '* ]]; then
   jq -n --arg app "${MOCK_X64_PROOF_APP:-l3afpad}" \
-    '{success:true,data:{app:$app,window_id:"atspi:0/1",image_path:"/tmp/maclab-linux-proof.png"}}'
-elif [[ "$joined" == *'maclab-linux-ui'* ]]; then
+    '{success:true,data:{app:$app,window_id:"atspi:0/1",image_path:"/tmp/exuvia-linux-proof.png"}}'
+elif [[ "$joined" == *'exuvia-linux-ui'* ]]; then
   if [[ "$joined" == *' see '* ]]; then
     image=${joined##*--path }
-    "$MACLAB_HOME/tests/mocks/linux-ui" see | /usr/bin/jq -c --arg image "${image%% *}" \
+    "$EXUVIA_HOME/tests/mocks/linux-ui" see | /usr/bin/jq -c --arg image "${image%% *}" \
       'if .success then .data.image_path = $image | .data.window_id = "atspi:0/1" else . end'
   elif [[ "$joined" == *' windows '* ]]; then
-    "$MACLAB_HOME/tests/mocks/linux-ui" windows
+    "$EXUVIA_HOME/tests/mocks/linux-ui" windows
+  elif [[ "$joined" == *' search '* ]]; then
+    print -r -- '{"success":true,"data":{"element":{"id":"atspi:0/1/4","role":"text","is_actionable":true}}}'
   elif [[ "$joined" == *' click '* ]]; then
-    "$MACLAB_HOME/tests/mocks/linux-ui" click
+    [[ ${MOCK_LINUX_FOCUS_FAILED:-0} == 0 ]] || exit 1
+    "$EXUVIA_HOME/tests/mocks/linux-ui" click
   elif [[ "$joined" == *' type '* ]]; then
-    "$MACLAB_HOME/tests/mocks/linux-ui" type
+    "$EXUVIA_HOME/tests/mocks/linux-ui" type
   elif [[ "$joined" == *' scroll '* ]]; then
-    "$MACLAB_HOME/tests/mocks/linux-ui" scroll
-  elif [[ "$joined" == *' app launch exec:/usr/local/libexec/maclab/l3afpad '* ]]; then
+    "$EXUVIA_HOME/tests/mocks/linux-ui" scroll
+  elif [[ "$joined" == *' app launch exec:/usr/local/libexec/exuvia/l3afpad '* ]]; then
     print -r -- '{"success":true,"data":{"action":"launch","app":"l3afpad"}}'
   elif [[ "$joined" == *' app launch '* ]]; then
-    "$MACLAB_HOME/tests/mocks/linux-ui" app launch
+    "$EXUVIA_HOME/tests/mocks/linux-ui" app launch
   fi
 elif [[ "$joined" == *'scrot'* ]]; then
   [[ ${MOCK_LINUX_FAIL_CAPTURE:-0} != 1 ]] || exit 1
@@ -87,23 +120,24 @@ elif [[ "$joined" == *'scrot'* ]]; then
   fi
 elif [[ "$joined" == *'install-artifact.sh'* ]]; then
   # The remote artifact path and optional app name are the final arguments.
-  artifact=""
+  # Native start fixtures package an architecture-independent DEB.
+  arch=arm64
   case "$joined" in
-    *.deb*) artifact=/tmp/maclab-artifacts/fixture.deb ;;
-    *.AppImage*) artifact=/tmp/maclab-artifacts/Fixture.AppImage ;;
-    *) artifact=/tmp/maclab-artifacts/unsupported ;;
+    *.deb*) artifact=/tmp/exuvia-artifacts/fixture.deb; arch=all ;;
+    *.AppImage*) artifact=/tmp/exuvia-artifacts/Fixture.AppImage ;;
+    *) artifact=/tmp/exuvia-artifacts/unsupported ;;
   esac
   if [[ "$joined" == *' --linux-x64 '* ]]; then
     case "$artifact" in
-      *.deb) arch=amd64 token=desktop:com.maclab.fixture ;;
-      *) arch=x86_64 token=exec:/opt/maclab/apps/artifact.AppImage ;;
+      *.deb) arch=amd64 token=desktop:com.exuvia.fixture ;;
+      *) arch=x86_64 token=exec:/opt/exuvia/apps/artifact.AppImage ;;
     esac
     print -r -- "INSTALLED_APP=$token"
     print -r -- "ARCHITECTURE=${MOCK_LINUX_INSTALL_ARCH:-$arch}"
     exit 0
   fi
-  MOCK_LINUX_INSTALL_ARCH=${MOCK_LINUX_INSTALL_ARCH:-arm64} \
-    "$MACLAB_HOME/tests/mocks/linux-installer" "$artifact" 'Maclab Fixture'
+  MOCK_LINUX_INSTALL_ARCH=${MOCK_LINUX_INSTALL_ARCH:-$arch} \
+    "$EXUVIA_HOME/tests/mocks/linux-installer" "$artifact" 'Exuvia Fixture'
 elif [[ "$joined" == *'/etc/os-release'* ]]; then
   if [[ "$joined" == *'xdotool'*'mousemove_relative'*'--sync'* ]]; then
     [[ ${MOCK_LINUX_FAIL_INPUT:-0} != 1 ]] || exit 17
@@ -111,9 +145,9 @@ elif [[ "$joined" == *'/etc/os-release'* ]]; then
   fi
   print -r -- $'NAME="Ubuntu"\nVERSION_ID="24.04"\nID=ubuntu'
 elif [[ "$joined" == *'/usr/bin/uname'*'-r'* ]]; then
-  print -r -- '6.8.0-maclab'
+  print -r -- '6.8.0-exuvia'
 elif [[ "$joined" == *'/usr/bin/uname'*'-m'* ]]; then
-  print -r -- aarch64
+  print -r -- "${MOCK_LINUX_ARCHITECTURE:-aarch64}"
 elif [[ "$joined" == *'/usr/bin/dpkg-query'* ]]; then
   print -r -- 'gdm3=46.2'
 elif [[ "$joined" == *'dpkg --print-architecture'* ]]; then

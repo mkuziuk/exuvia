@@ -1,34 +1,94 @@
 #!/bin/zsh
 set -euo pipefail
 
-root=${MOCK_MACLAB_ROOT:?}
+root=${MOCK_EXUVIA_ROOT:?}
+if [[ ${MOCK_WINDOWS_HELPER_STALL:-0} == 1 && "$*" == *'/install-artifact.ps1'* ]]; then
+  print -r -- $$ > "$root/helper-upload.pid"
+  exec /bin/sleep 5
+fi
 
 # Helpers the image carries were copied off the tools ISO, so they arrive with
 # the read-only attribute set and cannot be opened for writing until it is
 # cleared — regardless of ACLs or elevation. ssh-windows records the clearing.
-if [[ ${MOCK_WINDOWS_RUNNER_READONLY:-0} == 1 && "$*" == *'maclab/interactive-runner.ps1'* ]] \
+if [[ ${MOCK_WINDOWS_RUNNER_READONLY:-0} == 1 && "$*" == *'exuvia/interactive-runner.ps1'* ]] \
   && ! /usr/bin/grep -Fq 'interactive-runner.ps1' "$root/guest-readonly-cleared" 2>/dev/null; then
-  print -u2 -r -- 'scp: dest open "C:/ProgramData/maclab/interactive-runner.ps1": Permission denied'
+  print -u2 -r -- 'scp: dest open "C:/ProgramData/exuvia/interactive-runner.ps1": Permission denied'
   exit 1
 fi
 
 print -r -- "$*" >> "$root/scp-commands"
 
-# Pulls need to leave a file for callers that validate collected evidence.
 destination=${@[-1]}
-if [[ "$destination" == *:/tmp/maclab-artifacts/artifact.* ]]; then
+upload_helper() {
+  local source=$1 target=$2
+  [[ -f "$source" && ! -L "$source" && "${source:t}" == "${target:t}" ]]
+  /bin/cp "$source" "$root/guest-${target:t}"
+  if [[ ${MOCK_WINDOWS_CORRUPT_HELPER:-0} == 1 && "$target" == */bridge-client.ps1 ]]; then
+    print -r -- corrupt >> "$root/guest-${target:t}"
+  fi
+  print -r -- "$target" >> "$root/guest-helper-uploads"
+}
+
+# A multi-source command names only the destination directory. Record the
+# individual files separately so the guest hash check can detect partial SCPs.
+if [[ "$destination" == *:C:/ProgramData/exuvia/* ]]; then
+  guest="C:/${destination##*:C:/}"
+  if [[ "$guest" == */runs/*/helpers ]]; then
+    [[ "${@[-4]}" == -- && "${@[-3]}" == */bridge-client.ps1 && "${@[-2]}" == */install-artifact.ps1 ]]
+    for source in "${@[-3]}" "${@[-2]}"; do
+      if [[ ${MOCK_WINDOWS_HELPER_PARTIAL:-0} == 1 && "$source" == */install-artifact.ps1 ]]; then
+        continue
+      fi
+      upload_helper "$source" "$guest/${source:t}"
+    done
+  elif [[ "$guest" == */runs/*/staging/*.(exe|msi) ]]; then
+    print -r -- "$guest" >> "$root/guest-artifact-uploads"
+    /bin/cp "${@[-2]}" "$root/windows-upload"
+    [[ ${MOCK_WINDOWS_CORRUPT_ARTIFACT:-0} != 1 ]] || print -r -- corrupt >> "$root/windows-upload"
+  elif [[ "$guest" == */helpers/*.ps1 || "$guest" == */interactive-runner.ps1 ]]; then
+    upload_helper "${@[-2]}" "$guest"
+  fi
+fi
+
+# Pulls need to leave a file for callers that validate collected evidence.
+if [[ "$destination" == *:/tmp/exuvia-artifacts/*artifact.* ]]; then
   /bin/cp "${@[-2]}" "$root/linux-upload"
 fi
 if [[ "$destination" != *:* && "$destination" != /dev/null ]]; then
   mkdir -p "${destination:h}"
-  if [[ "$*" == *':/usr/local/libexec/maclab/fixture-amd64.deb '* ]]; then
+  if [[ "$*" == *':/tmp/exuvia-diagnostic-reports.tar.gz '* ]]; then
+    [[ ${MOCK_FAIL_ARCHIVE_PULL:-0} != 1 ]] || exit 1
+    print -r -- 'mock diagnostic archive' > "$destination"
+  elif [[ "$*" == *':/usr/local/libexec/exuvia/fixture-amd64.deb '* ]]; then
     print -r -- "${MOCK_X64_FIXTURE_CONTENT:-mock amd64 fixture}" > "$destination"
-  elif [[ "$destination" == */template-linux-x64/fixture.png ]]; then
+  elif [[ "$destination" == */template-linux(-x64|)/fixture.png ]]; then
     # 64x48 grayscale ramp for the simulated editor window.
     print -rn -- 'iVBORw0KGgoAAAANSUhEUgAAAEAAAAAwCAAAAACEICPDAAAAZUlEQVR4nGNgYGRiZmFlY+fg5OLm4eXjFxAUEhYRFROXkJSSlpGVk1dQVFJWUVVT19DU0tbR1dM3MDQyNjE1M7ewtLK2sbWzZxg1YNSAUQNGDRg1YNSAUQNGDRg1YNSAUQOGqwEAA0B6EFsr0i8AAAAASUVORK5CYII=' \
       | /usr/bin/base64 -D > "$destination"
   elif [[ "$destination" == *.png ]]; then
     [[ ${MOCK_FAIL_PULL:-0} != 1 ]] || exit 1
+    if [[ "${@[-2]}" == *(.desktop|-setup-desktop).png || ( "${@[-2]}" == *':C:/'* && ${MOCK_WRONG_PNG_SIZE:-0} != 1 ) ]]; then
+      # Match the WinApp capture and variance proofs with a real grayscale PNG.
+      python3 - "$destination" "${@[-2]}" <<'PY'
+import os, struct, sys, zlib
+from pathlib import Path
+
+def chunk(name, data):
+    return struct.pack('>I', len(data)) + name + data + struct.pack('>I', zlib.crc32(name + data))
+
+width, height = 1426, 893
+if sys.argv[2].endswith((".desktop.png", "-setup-desktop.png")) and os.environ.get("MOCK_WRONG_DESKTOP_SIZE") != "1":
+    width, height = 1440, 900
+header = struct.pack('>IIBBBBB', width, height, 8, 0, 0, 0, 0)
+row = b'\0' + bytes(x % 256 for x in range(width))
+pixels = zlib.compress(row * height)
+if os.environ.get('MOCK_INVALID_PNG_DATA') == '1':
+    pixels = bytes(len(pixels))  # Valid chunk CRC, invalid compressed stream.
+Path(sys.argv[1]).write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header)
+                             + chunk(b'IDAT', pixels) + chunk(b'IEND', b''))
+PY
+      exit 0
+    fi
     print -rn -- 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' \
       | /usr/bin/base64 -D > "$destination"
     /bin/dd if=/dev/zero bs=1024 count=2 >> "$destination" 2>/dev/null

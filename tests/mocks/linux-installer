@@ -2,7 +2,7 @@
 set -euo pipefail
 
 artifact=${1:-}
-app_name=${2:-Maclab\ Fixture}
+app_name=${2:-Exuvia\ Fixture}
 architecture=${MOCK_LINUX_INSTALL_ARCH:-arm64}
 
 case "$artifact" in
@@ -11,12 +11,12 @@ case "$artifact" in
       print -u2 -r -- "BLOCKED: unsupported Debian architecture: $architecture"
       exit 2
     }
-    print -r -- "INSTALLED_APP=desktop:com.maclab.fixture.desktop"
-    print -r -- "PACKAGE_NAME=maclab-fixture"
+    print -r -- "INSTALLED_APP=desktop:com.exuvia.fixture.desktop"
+    print -r -- "PACKAGE_NAME=exuvia-fixture"
     print -r -- "VERSION=1.0"
     print -r -- "ARCHITECTURE=$architecture"
-    print -r -- "DESKTOP_ENTRY=com.maclab.fixture.desktop"
-    print -r -- "EXECUTABLE=/usr/bin/maclab-fixture"
+    print -r -- "DESKTOP_ENTRY=com.exuvia.fixture.desktop"
+    print -r -- "EXECUTABLE=/usr/bin/exuvia-fixture"
     print -r -- "FILE_OUTPUT=Debian binary package"
     ;;
   *.AppImage|*.appimage)
@@ -25,9 +25,9 @@ case "$artifact" in
       exit 2
     }
     safe_name=${app_name//[^A-Za-z0-9._-]/-}
-    print -r -- "INSTALLED_APP=exec:/opt/maclab/apps/$safe_name.AppImage"
+    print -r -- "INSTALLED_APP=exec:/opt/exuvia/apps/$safe_name.AppImage"
     print -r -- "ARCHITECTURE=aarch64"
-    print -r -- "EXECUTABLE=/opt/maclab/apps/$safe_name.AppImage"
+    print -r -- "EXECUTABLE=/opt/exuvia/apps/$safe_name.AppImage"
     print -r -- "FILE_OUTPUT=ELF 64-bit LSB executable, ARM aarch64"
     ;;
   *)

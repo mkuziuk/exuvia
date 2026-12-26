@@ -22,30 +22,61 @@ function consoleWindow(windows, vmx) {
     let match = null
     for (let i = 0; i < windows.count; ++i) {
         const window = windows.objectAtIndex(i)
-        const doc = attribute(window, 'AXDocument')
-        if (!doc || !documents.includes(ObjC.unwrap(doc))) continue
         const role = attribute(window, 'AXSubrole')
         if (!role || ObjC.unwrap(role) !== 'AXStandardWindow') continue
+        let doc = attribute(window, 'AXDocument')
+        // Only a Fusion VM console can supply a missing document via AXURL.
+        // Never override a different document or fall back to the title.
+        if (!doc && ObjC.unwrap(attribute(window, 'AXIdentifier')) === 'PLFSMWindow')
+            doc = attribute(window, 'AXURL')
+        if (!doc) continue
+        const path = ObjC.unwrap(doc.isKindOfClass($.NSURL) ? doc.absoluteString : doc)
+        if (!documents.includes(path)) continue
         if (match) throw Error('Ambiguous Fusion console')
         match = window
     }
     return match
 }
 
-function run(argv) {
-    if (argv.length !== 1 || !argv[0].startsWith('/') || !argv[0].endsWith('.vmx'))
-        throw Error('Expected an absolute VMX path')
-    if (!$.AXIsProcessTrusted()) return 'Skipped Fusion window cleanup without Accessibility access'
-    const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier('com.vmware.fusion')
-    if (Number(apps.count) !== 1) return
-    const app = $.AXUIElementCreateApplication(apps.firstObject.processIdentifier)
-    $.AXUIElementSetMessagingTimeout(app, 0.5)
-    const windows = attribute(app, 'AXWindows')
-    if (!windows) return 'Could not inspect Fusion windows'
-    const window = consoleWindow(windows, argv[0])
-    if (!window) return
+function pressClose(window) {
     const close = attribute(window, 'AXCloseButton')
     if (!close || $.AXUIElementPerformAction(close, $('AXPress')) !== 0)
         throw Error('Could not close the stopped Fusion console')
-    return 'Requested closure of the stopped Fusion console'
+}
+
+function closeConsole(app, vmx) {
+    function windows() {
+        const list = attribute(app, 'AXWindows')
+        if (!list) throw Error('Could not inspect Fusion windows')
+        return list
+    }
+    let target = consoleWindow(windows(), vmx)
+    // Template creation opens a bundle in Fusion. At shutdown the console
+    // can briefly lose its URL. Ordinary full clones have no such delay.
+    for (let attempt = 0; !target && vmx.includes('.vmwarevm/') && attempt < 3; ++attempt) {
+        $.NSThread.sleepForTimeInterval(0.1)
+        target = consoleWindow(windows(), vmx)
+    }
+    if (!target) return 'No matching Fusion console'
+    pressClose(target)
+    // AXPress returns before Fusion removes the window. Its document can
+    // disappear first. Check both the original element and the VM URL.
+    for (let attempt = 0; attempt < 10; ++attempt) {
+        if (attempt) $.NSThread.sleepForTimeInterval(0.1)
+        const current = windows()
+        if (!current.containsObject(target) && !consoleWindow(current, vmx))
+            return 'Closed Fusion console'
+    }
+    throw Error('Fusion console still open')
+}
+
+function run(argv) {
+    if (argv.length !== 1 || !argv[0].startsWith('/') || !argv[0].endsWith('.vmx'))
+        throw Error('Expected an absolute VMX path')
+    if (!$.AXIsProcessTrusted()) throw Error('Fusion window cleanup needs Accessibility access')
+    const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier('com.vmware.fusion')
+    if (Number(apps.count) !== 1) throw Error('Could not identify one Fusion application')
+    const app = $.AXUIElementCreateApplication(apps.firstObject.processIdentifier)
+    $.AXUIElementSetMessagingTimeout(app, 0.5)
+    return closeConsole(app, argv[0])
 }

@@ -17,6 +17,29 @@ import ci_guest as guest
 SHA = "a" * 40
 
 
+class HostSuiteRunnerTests(unittest.TestCase):
+    def test_isolates_homes_and_reports_each_failure(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            tests = root / "tests"
+            tests.mkdir()
+            (tests / "ok.py").write_text("import os\nprint(os.environ['HOME'])\n")
+            (tests / "fail.zsh").write_text('print -r -- "$HOME"\nexit 7\n')
+            result = subprocess.run(
+                [sys.executable, str(guest.ROOT / "tests/run-suites.py"), "ok.py", "fail.zsh"],
+                cwd=root, env={**os.environ, "HOME": name}, capture_output=True, text=True,
+                timeout=15,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("Failed host suites: fail.zsh", result.stderr)
+            self.assertIn("exit 7)", result.stdout)
+            homes = {Path(p) for p in result.stdout.splitlines() if p.startswith("/")}
+            self.assertEqual(len(homes), 2)
+            for home in homes:
+                self.assertEqual(home.parent, root)
+                self.assertFalse(home.exists())
+
+
 class GuestTests(unittest.TestCase):
     def setUp(self):
         self.commands = []
@@ -26,7 +49,7 @@ class GuestTests(unittest.TestCase):
         self.transfers = {}
         for name, substitute in (
             ("_source_archive", lambda sha, path: path.write_text(sha)),
-            ("_bundle_tools", lambda path: path.write_bytes(b"tools")),
+            ("_bundle_tools", lambda path, source: path.write_bytes(b"tools")),
         ):
             mock = patch.object(guest, name, side_effect=substitute)
             mock.start()
@@ -77,6 +100,7 @@ class GuestTests(unittest.TestCase):
                                  [hashlib.sha256(data).hexdigest() for data in self.transfers.values()])
                 run_suite()
                 self.assertIn(guest.SUITE, self.commands[-1][2])
+                self.assertIn("tests/run-host-tests.zsh --prebuilt", guest.SUITE)
         self.assertEqual(len({run_id for _, run_id, _ in self.commands}), 1)
         self.assertEqual(self.actions(), ["new-run", "up", "status", "exec", "push",
                                          "push", "exec", "exec", "down", "status"])
@@ -146,13 +170,35 @@ class PayloadTests(unittest.TestCase):
                 return f"file:\n\t{root}/lib/{dep}.dylib (compatibility version 1)\n\t/usr/lib/libc.dylib\n"
 
             bundle = root / "tools.tar.gz"
-            with patch.object(guest, "BREW", root), patch.object(subprocess, "check_output", otool):
-                guest._bundle_tools(bundle)
+            binaries = {"exuvia": root / "bin/ffmpeg", "exuvia-tests": root / "bin/ffprobe"}
+            with patch.object(guest, "BREW", root), patch.object(subprocess, "check_output", otool), \
+                    patch.object(guest, "_controller_files", return_value=binaries):
+                guest._bundle_tools(bundle, root / "source.tar")
             with tarfile.open(bundle) as archive:
                 self.assertEqual(set(archive.getnames()), {
                     "ffmpeg", "ffprobe", "ffmpeg.bin", "ffprobe.bin", "a.dylib", "b.dylib",
+                    "exuvia", "exuvia-tests",
                 })
                 self.assertTrue(all(entry.isfile() and entry.mode == 0o755 for entry in archive))
+
+    def test_controller_build_consumes_only_transferred_sources(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            source = root / "source.tar"
+            script = root / "build-controller.zsh"
+            script.write_text("""set -eu
+[[ -z ${GH_TOKEN:-} && -z ${SSH_AUTH_SOCK:-} && -z ${RUSTFLAGS:-} ]]
+mkdir -p target/release
+print -r -- archived > target/release/exuvia
+print -r -- tests > target/release/exuvia-tests
+""")
+            with tarfile.open(source, "w") as archive:
+                archive.add(script, arcname="tests/build-controller.zsh")
+            script.write_text("exit 1")
+            with patch.dict(os.environ, GH_TOKEN="test", SSH_AUTH_SOCK="/invalid", RUSTFLAGS="bad"):
+                binaries = guest._controller_files(source)
+            self.assertEqual({name: path.read_text().strip() for name, path in binaries.items()},
+                             {"exuvia": "archived", "exuvia-tests": "tests"})
 
 
 if __name__ == "__main__":

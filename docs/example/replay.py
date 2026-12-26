@@ -22,7 +22,7 @@ def screenshot(name):
 
 
 def wave(name, left, right, zero, unit):
-    """Measure the center of the teal stroke against the plotted function."""
+    """Measure the center of the blue stroke against the plotted function."""
     data = screenshot(name)
     errors = []
     for col in range(left, right):
@@ -30,7 +30,7 @@ def wave(name, left, right, zero, unit):
         for row in range(math.floor(zero - unit) - 1, math.ceil(zero + unit) + 1):
             i = 3 * (row * WIDTH + col)
             r, g, b = data[i:i + 3]
-            if g - r > 45 and b - r > 32 and b < g < 200:
+            if b - r > 45 and b - g > 32 and r < g:
                 stroke.append(row + 0.5)
         if stroke:
             x = 12 * (col + 0.5 - left) / (right - left) - 6

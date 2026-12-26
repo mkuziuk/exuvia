@@ -11,7 +11,7 @@ cli_archive=$2
 public_key_file=$3
 expected_version=$4
 expected_team=$5
-work=$(mktemp -d /tmp/maclab-provision.XXXXXX)
+work=$(mktemp -d /tmp/exuvia-provision.XXXXXX)
 trap '/bin/rm -rf "$work"' EXIT INT TERM
 
 sudo_with_initial_password() {
@@ -48,24 +48,24 @@ sudo_with_initial_password /usr/bin/pmset -a sleep 0 displaysleep 0 disksleep 0 
 
 launch_agents="$HOME/Library/LaunchAgents"
 install -d -m 755 "$launch_agents"
-plist="$launch_agents/com.maclab.peekaboo.plist"
+plist="$launch_agents/com.exuvia.peekaboo.plist"
 /usr/bin/plutil -create xml1 "$plist"
-/usr/bin/plutil -insert Label -string com.maclab.peekaboo "$plist"
+/usr/bin/plutil -insert Label -string com.exuvia.peekaboo "$plist"
 /usr/bin/plutil -insert ProgramArguments -json '["/usr/bin/open","-gja","/Applications/Peekaboo.app"]' "$plist"
 /usr/bin/plutil -insert RunAtLoad -bool true "$plist"
 
-sshd_config="$work/maclab.conf"
+sshd_config="$work/exuvia.conf"
 printf '%s\n' \
   'PasswordAuthentication no' \
   'KbdInteractiveAuthentication no' \
   'ChallengeResponseAuthentication no' > "$sshd_config"
 sudo_with_initial_password /usr/bin/install -d -m 755 /etc/ssh/sshd_config.d
-sudo_with_initial_password /usr/bin/install -m 644 "$sshd_config" /etc/ssh/sshd_config.d/maclab.conf
-sudoers="$work/maclab-sudoers"
+sudo_with_initial_password /usr/bin/install -m 644 "$sshd_config" /etc/ssh/sshd_config.d/exuvia.conf
+sudoers="$work/exuvia-sudoers"
 printf '%s\n' 'admin ALL=(root) NOPASSWD: /bin/rm, /usr/bin/ditto, /usr/bin/xattr' > "$sudoers"
 sudo_with_initial_password /usr/sbin/visudo -cf "$sudoers"
 sudo_with_initial_password /usr/bin/install -d -m 755 /etc/sudoers.d
-sudo_with_initial_password /usr/bin/install -m 440 "$sudoers" /etc/sudoers.d/maclab
+sudo_with_initial_password /usr/bin/install -m 440 "$sudoers" /etc/sudoers.d/exuvia
 sudo_with_initial_password /usr/sbin/sshd -t
 
 /usr/bin/open -gja /Applications/Peekaboo.app

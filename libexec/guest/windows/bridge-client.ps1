@@ -3,7 +3,7 @@ param(
     [Parameter(Position = 0)]
     [string] $RequestBase64 = '',
 
-    [ValidateSet('health', 'exec', 'launch', 'winapp', 'see', 'readiness', 'secret-type', 'secret-clear', 'maclab-video', 'maclab-video-stop')]
+    [ValidateSet('health', 'exec', 'launch', 'winapp', 'see', 'readiness', 'secret-type', 'secret-clear', 'exuvia-video', 'exuvia-video-stop')]
     [string] $Command = 'health',
     [string] $VideoId = '',
     [string] $ConsoleId = '',
@@ -14,21 +14,21 @@ param(
     [AllowEmptyString()] [string] $WindowTitle = '',
     [string] $AutomationId = '',
     [string] $WindowHandle = '',
-    [string] $PipeName = 'maclab-interactive-v1',
-    [string] $TaskPath = '\Maclab\',
+    [string] $PipeName = 'exuvia-interactive-v1',
+    [string] $TaskPath = '\Exuvia\',
     [string] $TaskName = 'Interactive',
     [string] $ExpectedUser = 'admin',
-    [string] $WinAppPath = 'C:\ProgramData\maclab\winapp.exe',
+    [string] $WinAppPath = 'C:\ProgramData\exuvia\winapp.exe',
     [ValidateRange(1000, 60000)] [int] $TimeoutMs = 15000
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-if ($Command -in @('maclab-video', 'maclab-video-stop')) {
+if ($Command -in @('exuvia-video', 'exuvia-video-stop')) {
     if ($RequestBase64 -ne '' -or $VideoId -cnotmatch '^[a-f0-9]{32}\z') { exit 64 }
     $ProgressPreference = 'SilentlyContinue'
-    $eventName = "Global\maclab-video-$VideoId"
-    if ($Command -eq 'maclab-video-stop') {
+    $eventName = "Global\exuvia-video-$VideoId"
+    if ($Command -eq 'exuvia-video-stop') {
         # A separate SSH command can only signal this recording. It cannot
         # create the event, read pixels or acknowledge a stopped capture.
         try {
@@ -45,7 +45,7 @@ $MaximumSecretBytes = 4096
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
-public static class MaclabConsoleSession {
+public static class ExuviaConsoleSession {
     [DllImport("kernel32.dll")]
     public static extern uint WTSGetActiveConsoleSessionId();
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -75,7 +75,7 @@ function Write-All([System.IO.Stream] $Stream, [byte[]] $Bytes) {
 }
 
 function Read-Exact([System.IO.Stream] $Stream, [int] $Count) {
-    $buffer = New-Object byte[] $Count
+    $buffer = [byte[]]::new($Count)
     $offset = 0
     while ($offset -lt $Count) {
         $async = $Stream.BeginRead($buffer, $offset, $Count - $offset, $null, $null)
@@ -86,7 +86,8 @@ function Read-Exact([System.IO.Stream] $Stream, [int] $Count) {
         if ($read -le 0) { throw 'interactive bridge closed before a complete response' }
         $offset += $read
     }
-    return $buffer
+    # Keep one byte array. A pipeline item per byte also loses empty frames.
+    return ,$buffer
 }
 
 function Read-Frame([System.IO.Stream] $Stream) {
@@ -136,13 +137,13 @@ if (($Command -eq 'secret-type' -or $Command -eq 'secret-clear') -and
     ([string]::IsNullOrWhiteSpace($App) -or [string]::IsNullOrWhiteSpace($AutomationId) -or
      $WindowHandle -cnotmatch '^(?:0x[0-9A-Fa-f]+|[1-9][0-9]*)$')) { exit 64 }
 
-$sessionId = [MaclabConsoleSession]::WTSGetActiveConsoleSessionId()
+$sessionId = [ExuviaConsoleSession]::WTSGetActiveConsoleSessionId()
 if ($sessionId -eq [uint32]::MaxValue) { exit 10 }
 $requestId = [Guid]::NewGuid().ToString('N')
 $recordedUi = $ConsoleId -ne '' -or $ConsolePid -ne 0
 if ($recordedUi -and ($ConsoleId -cnotmatch '^[a-f0-9]{32}\z' -or $ConsolePid -eq 0 -or
     $Command -notin @('launch', 'winapp', 'see', 'health'))) { exit 64 }
-if ($Command -eq 'maclab-video') { $requestId = $VideoId }
+if ($Command -eq 'exuvia-video') { $requestId = $VideoId }
 $request = [ordered] @{
     version = 1
     requestId = $requestId
@@ -183,13 +184,13 @@ try {
         # Ask the known capture process for a fresh UI runner. The control
         # pipe carries only a one-byte request, a process ID and an ACK.
         $control = [System.IO.Pipes.NamedPipeClientStream]::new(
-            '.', "maclab-video-$ConsoleId-ui", [System.IO.Pipes.PipeDirection]::InOut,
+            '.', "exuvia-video-$ConsoleId-ui", [System.IO.Pipes.PipeDirection]::InOut,
             [System.IO.Pipes.PipeOptions]::Asynchronous,
             [System.Security.Principal.TokenImpersonationLevel]::Identification)
         try {
             $control.Connect($TimeoutMs)
             [uint32] $server = 0
-            if (-not [MaclabConsoleSession]::GetNamedPipeServerProcessId($control.SafePipeHandle, [ref] $server) -or
+            if (-not [ExuviaConsoleSession]::GetNamedPipeServerProcessId($control.SafePipeHandle, [ref] $server) -or
                 $server -ne $ConsolePid) { exit 11 }
             $control.WriteByte(1)
             $control.Flush()
@@ -198,9 +199,18 @@ try {
             $control.WriteByte(0)
             $control.Flush()
         } finally { $control.Dispose() }
-        $PipeName = "maclab-video-$ConsoleId-worker"
+        $PipeName = "exuvia-video-$ConsoleId-worker"
     } else {
-        Start-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName
+        # Connect locally with the current token. The registered InteractiveToken
+        # task ignores duplicate starts, so require READY before using its pipe.
+        $scheduler = New-Object -ComObject Schedule.Service
+        $null = $scheduler.Connect()
+        $folder = $scheduler.GetFolder($TaskPath.TrimEnd('\'))
+        $task = $folder.GetTask($TaskName)
+        # Run can silently do nothing if demand starts are disabled.
+        if ($task.Path -ine "$TaskPath$TaskName" -or [int] $task.State -ne 3 -or
+            -not $task.Definition.Settings.AllowDemandStart) { exit 10 }
+        $null = $task.Run($null)
     }
     $pipe = [System.IO.Pipes.NamedPipeClientStream]::new(
         '.', $PipeName, [System.IO.Pipes.PipeDirection]::InOut,
@@ -209,7 +219,7 @@ try {
     $pipe.Connect($TimeoutMs)
     if ($recordedUi) {
         [uint32] $server = 0
-        if (-not [MaclabConsoleSession]::GetNamedPipeServerProcessId($pipe.SafePipeHandle, [ref] $server) -or
+        if (-not [ExuviaConsoleSession]::GetNamedPipeServerProcessId($pipe.SafePipeHandle, [ref] $server) -or
             $server -ne $workerPid) { exit 11 }
         $worker = [Diagnostics.Process]::GetProcessById($workerPid)
         if ($worker.SessionId -ne $sessionId) { exit 11 }
@@ -234,15 +244,21 @@ try {
     if ($recordedUi) {
         if ([uint32] $response.session.pid -ne $workerPid -or -not $worker.WaitForExit($TimeoutMs)) { exit 11 }
     } else {
-        while (([string] (Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName).State) -eq 'Running') {
-            if ([DateTime]::UtcNow -ge $taskExitDeadline) { throw 'interactive bridge task did not exit' }
-            Start-Sleep -Milliseconds 50
+        # Re-read the registration until READY. Only QUEUED and RUNNING
+        # can become ready during this wait. Never start the action again.
+        while ($true) {
+            $state = [int] $folder.GetTask($TaskName).State
+            if ([DateTime]::UtcNow -ge $taskExitDeadline) { exit 10 }
+            if ($state -eq 3) { break }
+            if ($state -notin 2, 4) { exit 10 }
+            Start-Sleep -Milliseconds 20
         }
     }
 } catch {
     exit 10
 } finally {
     if ($null -ne $worker) { $worker.Dispose() }
+    $task = $folder = $scheduler = $null
 }
 
 $actualUser = [string] $response.session.user
@@ -256,22 +272,22 @@ if ([string] $response.requestId -cne $requestId -or
 if ($Command -eq 'health' -and $null -ne $response.output) {
     $response.output.task = "$TaskPath$TaskName"
 }
-if ($Command -eq 'maclab-video') {
+if ($Command -eq 'exuvia-video') {
     if (-not [bool] $response.success -or [int] $response.output.videoPid -le 0) { exit 10 }
     $video = [System.IO.Pipes.NamedPipeClientStream]::new(
-        '.', "maclab-video-$requestId", [System.IO.Pipes.PipeDirection]::InOut,
+        '.', "exuvia-video-$requestId", [System.IO.Pipes.PipeDirection]::InOut,
         [System.IO.Pipes.PipeOptions]::None,
         [System.Security.Principal.TokenImpersonationLevel]::Identification)
     $stop = $null
     try {
         $video.Connect($TimeoutMs)
         [uint32] $server = 0
-        if (-not [MaclabConsoleSession]::GetNamedPipeServerProcessId($video.SafePipeHandle, [ref] $server) -or
+        if (-not [ExuviaConsoleSession]::GetNamedPipeServerProcessId($video.SafePipeHandle, [ref] $server) -or
             $server -ne [uint32] $response.output.videoPid) { exit 11 }
         $reader = [System.IO.BinaryReader]::new($video)
         $stdout = [Console]::OpenStandardOutput()
         # No stdin dependency on the long-lived Windows SSH connection.
-        $stop = [MaclabConsoleSession]::CreateStopEvent($eventName)
+        $stop = [ExuviaConsoleSession]::CreateStopEvent($eventName)
         $stdout.WriteByte(86)
         $stdout.Write([BitConverter]::GetBytes($server), 0, 4)
         $stdout.Flush()

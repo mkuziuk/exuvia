@@ -17,7 +17,7 @@ dpkg-query() {
     *) return 1 ;;
   esac
 }
-function /usr/local/libexec/maclab/check-linux-x64 { return 0; }
+function /usr/local/libexec/exuvia/check-linux-x64 { return 0; }
 function /usr/bin/apt-get {
   [[ $* == "--simulate -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=- --no-install-recommends --no-remove install $MOCK_DEB_ROOT/artifact.deb" &&
       ${MOCK_DEB_SOLVABLE:-yes} == yes ]]

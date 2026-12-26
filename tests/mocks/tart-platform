@@ -1,12 +1,12 @@
 #!/bin/zsh
 set -euo pipefail
 
-root=${MOCK_MACLAB_ROOT:?}
+root=${MOCK_EXUVIA_ROOT:?}
 vms="$root/vms"
 touch "$vms"
 print -r -- "$*" >> "$root/tart-commands"
-if [[ -n ${MOCK_MACLAB_TRACE:-} ]]; then
-  print -r -- "tart $*" >> "$MOCK_MACLAB_TRACE"
+if [[ -n ${MOCK_EXUVIA_TRACE:-} ]]; then
+  print -r -- "tart $*" >> "$MOCK_EXUVIA_TRACE"
 fi
 
 case "${1:-}" in
@@ -24,7 +24,17 @@ case "${1:-}" in
     fi
     ;;
   clone)
+    if [[ ${MOCK_TART_DELAY_CLONE:-0} == 1 ]]; then
+      : > "$root/clone-started"
+      for i in {1..500}; do
+        [[ ! -e "$root/clone-continue" ]] || break
+        sleep .02
+      done
+      [[ -e "$root/clone-continue" ]] || exit 1
+    fi
     print -r -- "$3" >> "$vms"
+    # Another owner can win after the controller checks inventory.
+    [[ ${MOCK_TART_CLONE_RACE:-0} != 1 ]] || exit 1
     ;;
   rename)
     [[ ${MOCK_TART_RENAME_FAIL:-0} != 1 ]] || exit 1
@@ -35,6 +45,11 @@ case "${1:-}" in
     ;;
   ip)
     [[ ${MOCK_TART_FAIL_IP:-0} != 1 ]] || exit 1
+    if [[ ${MOCK_TART_HOLD_IP:-0} == 1 ]]; then
+      : > "$root/ip-started"
+      /bin/sleep 10
+      : > "$root/ip-completed"
+    fi
     print -r -- 192.0.2.10
     ;;
   delete)

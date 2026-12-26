@@ -5,6 +5,7 @@ The SSH client never supplies a host path, domain XML, or shell command. Domain
 ownership is checked against both the durable record and live libvirt XML.
 """
 import contextlib
+import ctypes
 import fcntl
 import hashlib
 import ipaddress
@@ -16,18 +17,19 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 import xml.etree.ElementTree as ET
 
 PROTOCOL = 1
-ROOT = Path('/var/lib/maclab')
-NETWORK = 'maclab'
+ROOT = Path('/var/lib/exuvia')
+NETWORK = 'exuvia'
 SUBNET = ipaddress.ip_network('192.168.153.0/24')
 LEASE_SECONDS = 900
 MAX_RUN_SECONDS = 7200
 ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z')
-OWNER_NS = 'urn:maclab:runner:1'
+OWNER_NS = 'urn:exuvia:runner:1'
 
 
 class Blocked(RuntimeError):
@@ -41,6 +43,32 @@ class Interrupted(RuntimeError):
 def check(value, message):
     if not value:
         raise Blocked(message)
+
+
+def publish_directory(source, destination):
+    """Atomically publish a reservation, even if an empty destination races us."""
+    # os.rename can replace an existing empty directory. Both the Linux
+    # worker and the macOS host tests require an exclusive rename.
+    libc = ctypes.CDLL(None, use_errno=True)
+    old, new = os.fsencode(source), os.fsencode(destination)
+    if sys.platform == 'darwin':
+        result = libc.renamex_np(old, new, 4)  # RENAME_EXCL
+    elif sys.platform == 'linux' and hasattr(libc, 'renameat2'):
+        result = libc.renameat2(-100, old, -100, new, 1)  # AT_FDCWD, RENAME_NOREPLACE
+    else:
+        raise Blocked('worker filesystem requires exclusive directory rename')
+    if result:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(destination))
+
+
+def run_owner(request):
+    owner = request.get('owner')
+    try:
+        check(isinstance(owner, str) and str(uuid.UUID(owner)) == owner, 'invalid owner UUID')
+    except ValueError as error:
+        raise Blocked('invalid owner UUID') from error
+    return owner
 
 
 def sha256(path):
@@ -102,13 +130,28 @@ class Runner:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, path)
-            fd = os.open(path.parent, os.O_RDONLY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+            self.sync_directory(path.parent)
         finally:
             temporary.unlink(missing_ok=True)
+
+    @staticmethod
+    def sync_directory(directory):
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    @contextlib.contextmanager
+    def reservation(self, destination):
+        # A crash while building the directory must leave the final name
+        # absent. Use the same filesystem even if VM storage is a mount.
+        with tempfile.TemporaryDirectory(prefix='.prepare-', dir=destination.parent) as stage:
+            path = Path(stage) / destination.name
+            path.mkdir(mode=0o700)
+            yield path
+            publish_directory(path, destination)
+            self.sync_directory(destination.parent)
 
     def read(self, path):
         try:
@@ -140,26 +183,42 @@ class Runner:
         check(isinstance(run_id, str) and ID.fullmatch(run_id), 'invalid run ID')
         return self.safe(self.root / 'runs' / run_id / 'state.json')
 
+    def cancellation_path(self, record):
+        # A leading dot cannot collide with a legal run ID. A single file in
+        # runs/ can be atomically published and synced without claiming a VM.
+        return self.safe(record.parent.with_name('.cancelled-' + record.parent.name + '.json'))
+
     def record(self, request):
         s = self.read(self.record_path(request.get('run_id')))
         check(s['run_id'] == request['run_id'] and s['owner'] == request.get('owner'),
               'run ownership mismatch')
         check(s['platform'] in ('linux', 'windows'), 'invalid recorded platform')
         check(request.get('platform', s['platform']) == s['platform'], 'persisted platform mismatch')
-        expected = ('maclab2-run-linux-' if s['platform'] == 'linux' else 'maclab-run-windows-') + s['run_id']
+        expected = ('exuvia-run-linux-' if s['platform'] == 'linux' else 'exuvia-run-windows-') + s['run_id']
         check(s['vm_name'] == expected, 'recorded VM identity mismatch')
         check(str(uuid.UUID(s['uuid'])) == s['uuid'], 'invalid recorded domain UUID')
         check(s['vm_dir'] == str(self.root / 'vms' / s['run_id']), 'recorded VM path mismatch')
-        self.safe(s['vm_dir'])
+        vm_dir = self.safe(s['vm_dir'])
+        if 'vm_directory' in s and vm_dir.exists():
+            check(vm_dir.is_dir() and s['vm_directory'] == self.directory_id(vm_dir),
+                  'VM directory ownership mismatch')
         return s
+
+    @staticmethod
+    def directory_id(path):
+        metadata = path.stat()
+        return [metadata.st_dev, metadata.st_ino]
 
     def save(self, s):
         self.write(self.record_path(s['run_id']), s)
 
-    def claim(self, owner):
+    def available_slot(self):
         active = self.safe(self.root / 'active.json')
         check(not active.exists(), 'worker already has an active run or template operation')
-        self.write(active, {'owner': owner})
+        return active
+
+    def claim(self, owner):
+        self.write(self.available_slot(), {'owner': owner})
 
     def release(self, owner):
         path = self.root / 'active.json'
@@ -189,12 +248,12 @@ class Runner:
         check('QEMU' in version, 'libvirt QEMU is unavailable')
         self.inventory()
         network = ET.fromstring(self.virsh('net-dumpxml', NETWORK))
-        check(network.find('ip').get('address') == '192.168.153.1', 'unexpected maclab network')
-        check('Active:         yes' in self.virsh('net-info', NETWORK), 'maclab network is inactive')
-        self.execute(['systemctl', '--user', 'is-active', 'maclab-reap.timer'])
-        check(self.execute(['systemctl', '--user', 'show', 'maclab-reap.service', '--property=Result', '--value']) == 'success',
+        check(network.find('ip').get('address') == '192.168.153.1', 'unexpected exuvia network')
+        check('Active:         yes' in self.virsh('net-info', NETWORK), 'exuvia network is inactive')
+        self.execute(['systemctl', '--user', 'is-active', 'exuvia-reap.timer'])
+        check(self.execute(['systemctl', '--user', 'show', 'exuvia-reap.service', '--property=Result', '--value']) == 'success',
               'the last guest expiry service invocation failed')
-        self.execute(['systemctl', 'is-active', 'maclab-firewall.service'])
+        self.execute(['systemctl', 'is-active', 'exuvia-firewall.service'])
         result = {'architecture': 'x86_64', 'hypervisor': 'kvm', 'host': os.uname().nodename}
         if request.get('platform'):
             directory, manifest = self.template(request['platform'])
@@ -289,27 +348,31 @@ class Runner:
               'unexpected host integration in live domain')
 
     def up(self, request):
-        platform, owner, run_id = request.get('platform'), request.get('owner'), request.get('run_id')
-        check(isinstance(owner, str) and str(uuid.UUID(owner)) == owner, 'invalid owner UUID')
+        platform, owner, run_id = request.get('platform'), run_owner(request), request.get('run_id')
         lease_seconds = request.get('lease_seconds', LEASE_SECONDS)
         check(type(lease_seconds) is int and 60 <= lease_seconds <= 3600, 'invalid lease duration')
         record = self.record_path(run_id)
         check(not record.parent.exists(), 'remote run ID already exists')
+        check(not self.cancellation_path(record).exists(), 'remote start was cancelled')
         directory, manifest = self.template(platform)
         check(sha256(directory / 'manifest.json') == request.get('template_sha256'), 'selected template changed')
-        name = ('maclab2-run-linux-' if platform == 'linux' else 'maclab-run-windows-') + run_id
+        name = ('exuvia-run-linux-' if platform == 'linux' else 'exuvia-run-windows-') + run_id
         vm_dir = self.safe(self.root / 'vms' / run_id)
         check(not vm_dir.exists() and name not in self.domain_names(), 'VM destination already exists')
-        self.claim('run:' + run_id)
+        self.available_slot()
         s = {'run_id': run_id, 'platform': platform, 'owner': owner, 'uuid': str(uuid.uuid4()),
-             'vm_name': name, 'vm_dir': str(vm_dir), 'status': 'creating', 'created_at': self.now(),
+             'vm_name': name, 'vm_dir': str(vm_dir),
+             'status': 'creating', 'created_at': self.now(),
              'lease_seconds': lease_seconds, 'expires_at': self.now() + lease_seconds, 'max_expires_at': self.now() + MAX_RUN_SECONDS,
              'mac': '52:54:00:' + ':'.join(f'{x:02x}' for x in os.urandom(3)),
              'template_sha256': request['template_sha256'], 'memory_mib': 4096 if platform == 'windows' else 3072}
+        # Under control.lock, publish the complete record before the empty
+        # VM directory. Its inode is preserved across the exclusive rename.
+        with self.reservation(vm_dir) as disk, self.reservation(record.parent) as run:
+            s['vm_directory'] = self.directory_id(disk)
+            self.write(run / record.name, s)
+        self.claim('run:' + run_id)
         try:
-            record.parent.mkdir(mode=0o700)
-            self.save(s)
-            vm_dir.mkdir(mode=0o711)
             os.chmod(vm_dir, 0o711)
             self.execute(['qemu-img', 'create', '-f', 'qcow2', '-F', 'qcow2', '-b',
                           str(directory / 'disk.qcow2'), str(vm_dir / 'disk.qcow2')])
@@ -318,7 +381,7 @@ class Runner:
             xml_path.write_text(self.xml(s, vm_dir / 'disk.qcow2', vm_dir / 'nvram.fd', manifest['firmware']))
             self.virsh('define', str(xml_path))
             self.assert_domain(s)
-            self.execute(['systemctl', '--user', 'start', 'maclab-awake.service'])
+            self.execute(['systemctl', '--user', 'start', 'exuvia-awake.service'])
             self.virsh('start', s['uuid'])
             s['status'] = 'starting'
             self.save(s)
@@ -327,8 +390,7 @@ class Runner:
             # Retain the reservation on every uncertain failure. The reaper and
             # client can clean it using the same durable owner and domain proof.
             s['status'] = 'cleanup_failed'
-            if record.parent.exists():
-                self.save(s)
+            self.save(s)
             raise
 
     def state(self, request, renew=True):
@@ -381,26 +443,40 @@ class Runner:
                     check(name != s['vm_name'].encode(), 'named QEMU process still exists')
 
     def down(self, request):
-        # A controller may fail its doctor gate before creating a remote record.
-        # Prove absence without deleting anything or releasing another owner.
+        # A disconnected controller's down can reach the lock before its up.
+        # Never release a slot or delete anything for an unrecorded request.
         record = self.record_path(request.get('run_id'))
         if not record.exists():
             platform = request.get('platform')
             check(platform in ('linux', 'windows'), 'missing persisted platform')
             run_id = request['run_id']
-            name = ('maclab2-run-linux-' if platform == 'linux' else 'maclab-run-windows-') + run_id
+            identity = {'run_id': run_id, 'owner': run_owner(request), 'platform': platform}
+            fence = self.cancellation_path(record)
+            if fence.exists():
+                check(self.read(fence) == identity, 'cancelled run ownership mismatch')
+            name = ('exuvia-run-linux-' if platform == 'linux' else 'exuvia-run-windows-') + run_id
             check(not record.parent.exists() and name not in self.domain_names()
                   and not self.safe(self.root / 'vms' / run_id).exists(), 'unrecorded run assets exist')
             active = self.root / 'active.json'
             check(not active.exists() or self.read(active)['owner'] != 'run:' + run_id, 'unrecorded run still owns the host')
             self.qemu_absent({'vm_name': name})
-            return {'run_id': run_id, 'owner': request.get('owner'), 'platform': platform, 'status': 'deleted', 'cleanup_proof': {
-                'domain_absent': True, 'qemu_absent': True, 'disk_absent': True, 'never_created': True}}
+            # Under the same control lock as up, persist the reservation before
+            # reporting absence. Repeat the sync on a retry after a lost reply.
+            self.write(fence, identity)
+            return {**identity, 'status': 'deleted', 'cleanup_proof': {
+                'domain_absent': True, 'qemu_absent': True, 'disk_absent': True,
+                'never_created': True, 'start_fenced': True}}
         s = self.record(request)
         if s['status'] == 'deleted':
             check(s['uuid'] not in self.inventory() and s['vm_name'] not in self.domain_names()
                   and not Path(s['vm_dir']).exists(), 'deleted run reappeared')
             self.qemu_absent(s)
+            # A crash can split the durable deletion proof from slot release.
+            # A later owner may already be using the same worker.
+            active = self.root / 'active.json'
+            owner = 'run:' + s['run_id']
+            if active.exists() and self.read(active)['owner'] == owner:
+                self.release(owner)
             return s
         try:
             active = self.root / 'active.json'
@@ -415,30 +491,36 @@ class Runner:
                 if request.get('keep'):
                     s['status'] = 'kept'
                     self.save(s)
+                    self.execute(['systemctl', '--user', 'stop', 'exuvia-awake.service'])
                     self.release('run:' + s['run_id'])
-                    self.execute(['systemctl', '--user', 'stop', 'maclab-awake.service'])
                     return s
                 args = ['undefine', s['uuid'], '--nvram']
                 if s['platform'] == 'windows':
                     args.append('--tpm')
                 self.virsh(*args)
+            check(not request.get('keep'), 'cannot retain a missing domain')
             check(s['uuid'] not in self.inventory() and s['vm_name'] not in self.domain_names(),
                   'domain remains registered or its name was reused')
             self.qemu_absent(s)
             path = self.safe(s['vm_dir'])
             if path.exists():
+                if 'vm_directory' in s:
+                    check(s['vm_directory'] == self.directory_id(path), 'VM directory changed during cleanup')
                 check(not any(p.is_symlink() for p in path.rglob('*')), 'symlink in VM assets')
                 shutil.rmtree(path)
             check(not path.exists() and s['uuid'] not in self.inventory(), 'VM deletion unproven')
-            self.execute(['systemctl', '--user', 'stop', 'maclab-awake.service'])
+            self.execute(['systemctl', '--user', 'stop', 'exuvia-awake.service'])
             s.update(status='deleted', deleted_at=self.now(), cleanup_proof={
                 'domain_absent': True, 'qemu_absent': True, 'disk_absent': True})
             self.save(s)
             self.release('run:' + s['run_id'])
             return s
         except Exception:
-            s['status'] = 'cleanup_failed'
-            self.save(s)
+            # Never overwrite a durable terminal decision if releasing
+            # the slot fails. A retry must respect the retained clone.
+            if s['status'] not in ('kept', 'deleted'):
+                s['status'] = 'cleanup_failed'
+                self.save(s)
             raise
 
     def reap(self):
@@ -447,10 +529,23 @@ class Runner:
             return {'reaped': []}
         owner = self.read(path)['owner']
         if owner.startswith('run:'):
-            s = self.read(self.record_path(owner[4:]))
+            run_id = owner[4:]
+            s = self.read(self.record_path(run_id))
             if self.now() >= s['expires_at']:
-                self.down({'run_id': s['run_id'], 'owner': s['owner']})
-                return {'reaped': [s['run_id']]}
+                request = {'run_id': run_id, 'owner': s['owner']}
+                if s['status'] == 'kept':
+                    # The worker may have died after saving retention but
+                    # before releasing its slot. Only finish that release.
+                    s = self.record(request)
+                    check(s['uuid'] in self.inventory(), 'retained domain missing')
+                    self.assert_domain(s)
+                    check(self.virsh('domstate', s['uuid']) == 'shut off', 'retained domain not stopped')
+                    self.qemu_absent(s)
+                    self.execute(['systemctl', '--user', 'stop', 'exuvia-awake.service'])
+                    self.release(owner)
+                else:
+                    self.down(request)
+                return {'reaped': [run_id]}
         return {'reaped': []}
 
     def handle(self, request):

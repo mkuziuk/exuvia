@@ -1,7 +1,7 @@
 #!/bin/zsh
 set -euo pipefail
 
-root=${MOCK_MACLAB_ROOT:?}
+root=${MOCK_EXUVIA_ROOT:?}
 vm_root=${MOCK_WINDOWS_VM_ROOT:?}
 command_log="$root/vmcli-commands"
 running="$root/vmrun-running"
@@ -10,7 +10,7 @@ touch "$command_log" "$running" "$powered"
 
 if [[ ${1:-} == -v || ${1:-} == --version ]]; then
   print -r -- "$*" >> "$root/vmcli-discovery-commands"
-  print -r -- "vmcli version ${MACLAB_FUSION_VERSION:-26H1}"
+  print -r -- "vmcli version ${EXUVIA_FUSION_VERSION:-26H1}"
   exit 0
 fi
 
@@ -55,7 +55,7 @@ case "$module:$command" in
     [[ ${MOCK_VMCLI_FAIL_SNAPSHOTS:-0} != 1 ]] || exit 1
     [[ ${4:-} == --format && ${5:-} == json ]] || exit 64
     /usr/bin/jq -cn \
-      --arg name "${MOCK_WINDOWS_SNAPSHOT:-maclab-clean}" \
+      --arg name "${MOCK_WINDOWS_SNAPSHOT:-exuvia-clean}" \
       --argjson uid "${MOCK_VMCLI_SNAPSHOT_UID:-42}" \
       '{currentUID:$uid,helperUID:0,snapshots:[{uid:$uid,parentUID:0,displayName:$name}]}'
     ;;
@@ -68,6 +68,11 @@ case "$module:$command" in
     [[ "$target" == "$vm_root"/*/*.vmx ]] || exit 64
     [[ "$name" == "${target:t:r}" ]] || exit 64
     [[ -d "${target:h}" && ! -L "${target:h}" ]] || exit 64
+    [[ ${MOCK_VMCLI_FAIL_BEFORE_CLONE:-0} != 1 ]] || exit 1
+    if [[ ${MOCK_VMCLI_FAIL_PARTIAL:-0} == 1 ]]; then
+      print -r -- keep > "${target:h}/unknown-file"
+      exit 1
+    fi
     if [[ ${MOCK_WINDOWS_FAIL_IP:-0} == 1 ]]; then
       print -r -- '.encoding = "UTF-8"' > "$target"
     elif [[ ${MOCK_WINDOWS_TEMPLATE_IDENTITY_REUSED:-0} == 1 ]]; then
@@ -100,20 +105,26 @@ case "$module:$command" in
     [[ ${MOCK_VMCLI_FAIL_START:-0} != 1 ]] || exit 1
     /usr/bin/grep -Fxq "$vmx" "$powered" || print -r -- "$vmx" >> "$powered"
     lease_started=$(/bin/date -u '+%Y/%m/%d %H:%M:%S')
+    if [[ ${MOCK_WINDOWS_FUTURE_LEASE:-0} == 1 ]]; then
+      lease_started=$(/bin/date -u -v+1d '+%Y/%m/%d %H:%M:%S')
+    fi
     print -r -- 'lease 192.0.2.20 { starts 1 2020/01/01 00:00:00; ends 1 2020/01/01 01:00:00; hardware ethernet 00:50:56:aa:bb:cc; binding state active; }' \
-      > "${MACLAB_VMWARE_NAT_LEASES:?}"
+      > "${EXUVIA_VMWARE_NAT_LEASES:?}"
     print -r -- 'lease 192.0.2.19 { starts 1 2020/01/01 00:00:00; ends never; hardware ethernet 00:50:56:aa:bb:01; binding state active; }' \
-      >> "$MACLAB_VMWARE_NAT_LEASES"
+      >> "$EXUVIA_VMWARE_NAT_LEASES"
     if [[ ${MOCK_WINDOWS_INACTIVE_LEASE:-0} == 1 ]]; then
       print -r -- "lease 192.0.2.20 { starts 1 $lease_started; ends never; hardware ethernet 00:50:56:aa:bb:cc; binding state backup; next binding state free; }" \
-        >> "$MACLAB_VMWARE_NAT_LEASES"
+        >> "$EXUVIA_VMWARE_NAT_LEASES"
+    elif [[ ${MOCK_WINDOWS_DUPLICATE_LEASE_STATE:-0} == 1 ]]; then
+      print -r -- "lease 192.0.2.20 { starts 1 $lease_started; ends never; hardware ethernet 00:50:56:aa:bb:cc; binding state active; binding state backup; }" \
+        >> "$EXUVIA_VMWARE_NAT_LEASES"
     else
       print -r -- "lease 192.0.2.20 { starts 1 $lease_started; ends never; hardware ethernet 00:50:56:aa:bb:cc; }" \
-        >> "$MACLAB_VMWARE_NAT_LEASES"
+        >> "$EXUVIA_VMWARE_NAT_LEASES"
     fi
     if [[ ${MOCK_WINDOWS_AMBIGUOUS_IP:-0} == 1 ]]; then
       print -r -- "lease 192.0.2.21 { starts 1 $lease_started; ends never; hardware ethernet 00:50:56:aa:bb:cc; binding state active; }" \
-        >> "$MACLAB_VMWARE_NAT_LEASES"
+        >> "$EXUVIA_VMWARE_NAT_LEASES"
     fi
     ;;
   Power:query)

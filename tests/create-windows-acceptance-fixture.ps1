@@ -10,7 +10,7 @@ $ErrorActionPreference = 'Stop'
 
 $PinnedSdk = '8.0.419'
 $FixtureDirectory = Join-Path $PSScriptRoot 'fixtures/windows'
-$Project = Join-Path $FixtureDirectory 'MaclabFixture.csproj'
+$Project = Join-Path $FixtureDirectory 'ExuviaFixture.csproj'
 
 function Exit-Blocked([string] $Message) {
     [Console]::Error.WriteLine("BLOCKED: $Message")
@@ -88,7 +88,7 @@ catch {
 }
 
 $temporaryRoot = Join-Path ([System.IO.Path]::GetTempPath()) (
-    'maclab-windows-fixture-' + [Guid]::NewGuid().ToString('N')
+    'exuvia-windows-fixture-' + [Guid]::NewGuid().ToString('N')
 )
 $publishDirectory = Join-Path $temporaryRoot 'publish'
 
@@ -103,6 +103,8 @@ try {
             --output $publishDirectory `
             --nologo `
             --verbosity minimal `
+            "-p:BaseIntermediateOutputPath=$temporaryRoot/obj/" `
+            "-p:BaseOutputPath=$temporaryRoot/bin/" `
             -p:ContinuousIntegrationBuild=true `
             -p:Deterministic=true
         if ($LASTEXITCODE -ne 0) {
@@ -114,14 +116,14 @@ try {
     }
 
     $publishedFiles = @(Get-ChildItem -LiteralPath $publishDirectory -File)
-    $publishedExe = Join-Path $publishDirectory 'MaclabFixture.exe'
+    $publishedExe = Join-Path $publishDirectory 'ExuviaFixture.exe'
     if ($publishedFiles.Count -ne 1 -or
         -not (Test-Path -LiteralPath $publishedExe -PathType Leaf)) {
-        Exit-Blocked 'publish did not produce exactly one portable MaclabFixture.exe artifact'
+        Exit-Blocked 'publish did not produce exactly one portable ExuviaFixture.exe artifact'
     }
 
     Assert-Arm64Pe $publishedExe
-    $artifact = Join-Path $outputPath 'MaclabFixture.exe'
+    $artifact = Join-Path $outputPath 'ExuviaFixture.exe'
     Copy-Item -LiteralPath $publishedExe -Destination $artifact -Force
     Assert-Arm64Pe $artifact
 

@@ -60,6 +60,20 @@ class FakeLibvirt:
         return ''
 
 
+def fake_worker(root, hypervisor, now):
+    """Keep the worker's real locking and on-disk state across mock SSH calls."""
+    runner = kvm.Runner(root / 'state', hypervisor, now)
+    runner.qemu_absent = lambda state: None
+    template = root / 'template'
+    if not template.exists():
+        template.mkdir()
+        (template / 'disk.qcow2').write_bytes(b'immutable base')
+        (template / 'nvram.fd').write_bytes(b'firmware variables')
+        (template / 'manifest.json').write_text('{}')
+    runner.template = lambda platform: (template, {'firmware': '/pinned/firmware.fd'})
+    return runner
+
+
 class RunnerTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -67,14 +81,8 @@ class RunnerTests(unittest.TestCase):
         self.root = Path(self.temp.name).resolve()
         self.clock = 1000
         self.hypervisor = FakeLibvirt()
-        self.runner = kvm.Runner(self.root / 'state', self.hypervisor, lambda: self.clock)
-        self.runner.qemu_absent = lambda state: None
+        self.runner = fake_worker(self.root, self.hypervisor, lambda: self.clock)
         self.template = self.root / 'template'
-        self.template.mkdir()
-        (self.template / 'disk.qcow2').write_bytes(b'immutable base')
-        (self.template / 'nvram.fd').write_bytes(b'firmware variables')
-        (self.template / 'manifest.json').write_text('{}')
-        self.runner.template = lambda platform: (self.template, {'firmware': '/pinned/firmware.fd'})
         self.request = {'run_id': 'run-A_1', 'owner': str(uuid.uuid4()), 'platform': 'linux',
                         'template_sha256': kvm.sha256(self.template / 'manifest.json')}
 
@@ -114,7 +122,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_windows_template_ssh_allows_trusted_scripts_per_process(self):
         state = {'platform': 'windows', 'vm_dir': str(self.root), 'ip': '192.168.153.10'}
-        source = r'& C:\ProgramData\maclab\verify-template.ps1'
+        source = r'& C:\ProgramData\exuvia\verify-template.ps1'
         with patch.object(templates, 'runner_key', return_value=self.root / 'key'), \
                 patch.object(self.runner, 'execute', return_value='proof') as execute:
             self.assertEqual(templates.ssh(self.runner, state, source), 'proof')
@@ -195,6 +203,142 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.hypervisor.domains[s['uuid']]['xml'], old_xml)
         self.assertEqual(self.hypervisor.domains[s['uuid']]['state'], 'shut off')
 
+    def test_interruption_at_either_directory_publication_is_recoverable(self):
+        publish = kvm.publish_directory
+        for area in ('runs', 'vms'):
+            request = {**self.request, 'run_id': 'stop-after-' + area}
+            target = self.runner.root / area / request['run_id']
+
+            def interrupted(source, destination):
+                publish(source, destination)
+                if destination == target:
+                    raise SystemExit
+
+            with self.subTest(area=area), patch.object(kvm, 'publish_directory', interrupted):
+                with self.assertRaises(SystemExit):
+                    self.runner.up(request)
+                self.assertTrue(target.is_dir())
+                self.assertFalse((self.runner.root / 'active.json').exists())
+                worker = fake_worker(self.root, self.hypervisor, lambda: self.clock)
+                with self.assertRaisesRegex(kvm.Blocked, 'ownership mismatch'):
+                    worker.down({**request, 'owner': str(uuid.uuid4())})
+                self.assertEqual(worker.down(request)['status'], 'deleted')
+                self.assertFalse((self.runner.root / 'vms' / request['run_id']).exists())
+        self.assertFalse(any(call[0] == 'qemu-img' for call in self.hypervisor.calls))
+
+    def test_directory_publication_preserves_a_racing_empty_destination(self):
+        destination = self.runner.root / 'vms' / self.request['run_id']
+        with self.assertRaises(FileExistsError):
+            with self.runner.reservation(destination) as prepared:
+                (prepared / 'staged').touch()
+                destination.mkdir()
+                identity = self.runner.directory_id(destination)
+        self.assertEqual(self.runner.directory_id(destination), identity)
+        self.assertEqual(list(destination.iterdir()), [])
+
+    def interrupt_claim(self):
+        claim = self.runner.claim
+
+        def stop_after_claim(owner):
+            claim(owner)
+            raise SystemExit
+
+        with patch.object(self.runner, 'claim', side_effect=stop_after_claim):
+            with self.assertRaises(SystemExit):
+                self.start(lease_seconds=60)
+        self.assertFalse(any(call[0] == 'qemu-img' for call in self.hypervisor.calls))
+        return fake_worker(self.root, self.hypervisor, lambda: self.clock)
+
+    def test_interrupted_claim_preserves_owner_and_expires_after_restart(self):
+        worker = self.interrupt_claim()
+        with self.assertRaisesRegex(kvm.Blocked, 'ownership mismatch'):
+            worker.down({**self.request, 'owner': str(uuid.uuid4())})
+        with self.assertRaisesRegex(kvm.Blocked, 'active run'):
+            worker.up({**self.request, 'run_id': 'other'})
+        self.assertFalse(worker.record_path('other').parent.exists())
+        self.assertEqual(worker.reap(), {'reaped': []})
+        self.clock += 61
+        with patch.object(worker, 'qemu_absent', side_effect=kvm.Blocked('still running')):
+            with self.assertRaises(kvm.Blocked):
+                worker.reap()
+        self.assertEqual(worker.reap(), {'reaped': [self.request['run_id']]})
+        self.assertEqual(worker.down(self.request)['status'], 'deleted')
+        self.assertEqual(self.start(run_id='other')['status'], 'starting')
+
+    def test_interrupted_claim_does_not_authorize_replacement_assets(self):
+        worker = self.interrupt_claim()
+        disk = Path(worker.record(self.request)['vm_dir'])
+        disk.rename(self.root / 'original')
+        disk.mkdir()
+        (disk / 'foreign').write_text('must remain')
+        with self.assertRaisesRegex(kvm.Blocked, 'directory ownership'):
+            worker.down(self.request)
+        self.assertEqual((disk / 'foreign').read_text(), 'must remain')
+        self.assertTrue((worker.root / 'active.json').exists())
+        disk.rename(self.root / 'foreign')
+        (self.root / 'original').rename(disk)
+        self.assertEqual(worker.down(self.request)['status'], 'deleted')
+        self.assertFalse((worker.root / 'active.json').exists())
+
+    def test_reap_releases_only_the_deleted_runs_residual_slot(self):
+        s = self.start()
+        with patch.object(self.runner, 'release', side_effect=SystemExit):
+            with self.assertRaises(SystemExit):
+                self.runner.down(self.request)
+        self.assertEqual(self.runner.record(self.request)['status'], 'deleted')
+        self.clock = s['expires_at'] + 1
+        with patch.object(self.runner, 'qemu_absent', side_effect=kvm.Blocked('still running')):
+            with self.assertRaises(kvm.Blocked):
+                self.runner.reap()
+        self.assertEqual(self.runner.reap(), {'reaped': [s['run_id']]})
+        self.start(run_id='later', owner=str(uuid.uuid4()))
+        self.assertEqual(self.runner.down(self.request)['status'], 'deleted')
+        self.assertEqual(self.runner.read(self.runner.root / 'active.json')['owner'], 'run:later')
+
+    def test_reap_rechecks_retained_guest_without_deleting_it(self):
+        s = self.start(lease_seconds=60)
+        with patch.object(self.runner, 'release', side_effect=SystemExit):
+            with self.assertRaises(SystemExit):
+                self.runner.down({**self.request, 'keep': True})
+        worker = fake_worker(self.root, self.hypervisor, lambda: self.clock)
+        self.assertEqual(worker.record(self.request)['status'], 'kept')
+        self.assertEqual(worker.reap(), {'reaped': []})
+        self.clock += 61
+        domain = self.hypervisor.domains[s['uuid']]
+        domain['state'] = 'running'
+        with self.assertRaises(kvm.Blocked):
+            worker.reap()
+        self.assertEqual(domain['state'], 'running')
+        domain['state'] = 'shut off'
+        with patch.object(worker, 'qemu_absent', side_effect=kvm.Blocked('still running')):
+            with self.assertRaises(kvm.Blocked):
+                worker.reap()
+        self.assertTrue((worker.root / 'active.json').exists())
+        self.assertEqual(worker.reap(), {'reaped': [s['run_id']]})
+        self.assertFalse((worker.root / 'active.json').exists())
+        self.assertEqual(worker.record(self.request)['status'], 'kept')
+        self.assertIn(s['uuid'], self.hypervisor.domains)
+        self.assertEqual((Path(s['vm_dir']) / 'disk.qcow2').read_bytes(), b'owned overlay')
+        self.assertEqual(worker.down(self.request)['status'], 'deleted')
+
+    def test_missing_domain_cannot_silently_turn_keep_into_delete(self):
+        s = self.start()
+        del self.hypervisor.domains[s['uuid']]
+        with self.assertRaisesRegex(kvm.Blocked, 'cannot retain'):
+            self.runner.down({**self.request, 'keep': True})
+        self.assertTrue((Path(s['vm_dir']) / 'disk.qcow2').exists())
+        self.assertEqual(self.runner.down(self.request)['status'], 'deleted')
+
+    def test_failed_release_does_not_revoke_retention(self):
+        s = self.start(lease_seconds=60)
+        with patch.object(self.runner, 'release', side_effect=OSError('busy')):
+            with self.assertRaises(OSError):
+                self.runner.down({**self.request, 'keep': True})
+        self.clock += 61
+        self.assertEqual(self.runner.reap(), {'reaped': [s['run_id']]})
+        self.assertEqual(self.runner.record(self.request)['status'], 'kept')
+        self.assertIn(s['uuid'], self.hypervisor.domains)
+
     def test_deleted_record_rechecks_reused_domain_name(self):
         s = self.start()
         xml = self.hypervisor.domains[s['uuid']]['xml']
@@ -249,10 +393,10 @@ class RunnerTests(unittest.TestCase):
         s = self.start()
         self.hypervisor.leases = '\n'.join([
             f'2099-01-01 00:00:00 {s["mac"]} ipv4 192.168.153.12/24 old ff:old-duid',
-            f'2099-01-01 00:00:00 {s["mac"]} ipv4 192.168.153.13/24 maclab 01:{s["mac"]}',
+            f'2099-01-01 00:00:00 {s["mac"]} ipv4 192.168.153.13/24 exuvia 01:{s["mac"]}',
         ])
         self.assertEqual(self.runner.state(self.request)['ip'], '192.168.153.13')
-        self.hypervisor.leases += f'\n2099-01-01 00:00:00 {s["mac"]} ipv4 192.168.153.14/24 maclab 01:{s["mac"]}'
+        self.hypervisor.leases += f'\n2099-01-01 00:00:00 {s["mac"]} ipv4 192.168.153.14/24 exuvia 01:{s["mac"]}'
         with self.assertRaises(kvm.Blocked):
             self.runner.state(self.request)
 
@@ -337,10 +481,74 @@ class RunnerTests(unittest.TestCase):
             self.runner.down(self.request)
         self.assertEqual((path / 'user-data').read_text(), 'owned by someone else')
 
-    def test_cleanup_before_remote_creation_proves_absence(self):
+    def test_cancellation_reserves_the_id_across_worker_restarts(self):
+        for platform in ('linux', 'windows'):
+            request = {**self.request, 'platform': platform, 'run_id': 'late-' + platform, 'protocol': 1}
+            start = {**request, 'action': 'up', 'payload_sha256': kvm.LOADED_PAYLOAD_SHA256}
+            stop = {**request, 'action': 'down', 'keep': False}
+            proof = self.runner.handle(stop)
+            self.assertIs(proof['cleanup_proof']['never_created'], True)
+            self.assertIs(proof['cleanup_proof']['start_fenced'], True)
+            self.clock += kvm.MAX_RUN_SECONDS + 1
+            restarted = fake_worker(self.root, self.hypervisor, lambda: self.clock)
+            self.assertEqual(restarted.handle(stop), proof)
+            with self.assertRaisesRegex(kvm.Blocked, 'cancelled'):
+                restarted.handle(start)
+            self.assertFalse((self.runner.root / 'runs' / request['run_id']).exists())
+        self.assertFalse((self.runner.root / 'active.json').exists())
+        self.assertFalse(self.hypervisor.domains)
+        self.assertFalse(any(call[0] == 'qemu-img' for call in self.hypervisor.calls))
+
+    def test_cancellation_checks_owner_and_preserves_another_active_lease(self):
+        live = self.start(run_id='another', owner=str(uuid.uuid4()), platform='windows')
+        for owner in (None, '', 'not-a-uuid'):
+            with self.assertRaises(kvm.Blocked):
+                self.runner.down({**self.request, 'owner': owner})
         proof = self.runner.down(self.request)
-        self.assertTrue(proof['cleanup_proof']['never_created'])
-        self.assertFalse((self.runner.root / 'runs' / self.request['run_id']).exists())
+        for change in ({'owner': str(uuid.uuid4())}, {'platform': 'windows'}):
+            with self.assertRaisesRegex(kvm.Blocked, 'ownership mismatch'):
+                self.runner.down({**self.request, **change})
+        self.assertEqual(self.runner.down(self.request), proof)
+        self.assertEqual(self.runner.record(live), live)
+        self.assertEqual(self.runner.read(self.runner.root / 'active.json')['owner'], 'run:another')
+        self.clock = live['expires_at'] + 1
+        self.assertEqual(self.runner.reap(), {'reaped': ['another']})
+        with self.assertRaisesRegex(kvm.Blocked, 'cancelled'):
+            self.start()
+
+    def test_cancellation_sync_failure_must_be_retried_and_absence_rechecked(self):
+        with patch.object(kvm.os, 'fsync', side_effect=[None, OSError('directory sync failed')]):
+            with self.assertRaises(OSError):
+                self.runner.down(self.request)
+        with self.assertRaisesRegex(kvm.Blocked, 'cancelled'):
+            self.start()
+        with patch.object(kvm.os, 'fsync', wraps=kvm.os.fsync) as sync:
+            self.assertTrue(self.runner.down(self.request)['cleanup_proof']['start_fenced'])
+            self.assertEqual(sync.call_count, 2)
+        path = self.runner.root / 'vms' / self.request['run_id']
+        path.mkdir()
+        with self.assertRaisesRegex(kvm.Blocked, 'unrecorded run assets'):
+            self.runner.down(self.request)
+        self.assertTrue(path.is_dir())
+
+    def test_cancellation_cannot_take_over_an_unrecorded_slot_or_follow_a_link(self):
+        run_id = self.request['run_id']
+        record = self.runner.record_path(run_id)
+        fence = self.runner.cancellation_path(record)
+        self.runner.claim('run:' + run_id)
+        with self.assertRaisesRegex(kvm.Blocked, 'still owns'):
+            self.runner.down(self.request)
+        self.assertFalse(fence.exists())
+        self.assertEqual(self.runner.read(self.runner.root / 'active.json')['owner'], 'run:' + run_id)
+        self.runner.release('run:' + run_id)
+        outside = self.root / 'outside'
+        fence.symlink_to(outside)
+        with self.assertRaisesRegex(kvm.Blocked, 'symlink'):
+            self.runner.down(self.request)
+        with self.assertRaisesRegex(kvm.Blocked, 'symlink'):
+            self.start()
+        self.assertTrue(fence.is_symlink())
+        self.assertFalse(outside.exists())
 
     def test_domain_xml_has_private_tpm_no_host_shares(self):
         s = self.start(platform='windows')

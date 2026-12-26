@@ -9,6 +9,8 @@ param(
     [Parameter(Position = 2)]
     [string] $AppName = '',
 
+    [string] $ExpectedSha256 = '',
+
     # Only spent on the failure path, where the fast Program Files scan already
     # found nothing. Bounded so a blocked install still cannot hang a run.
     [ValidateRange(5, 300)]
@@ -19,7 +21,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 function Exit-Usage {
-    [Console]::Error.WriteLine('usage: install-artifact.ps1 -RunId ID -Artifact PATH [-AppName SAFE_EXE_NAME]')
+    [Console]::Error.WriteLine('usage: install-artifact.ps1 -RunId ID -Artifact PATH -ExpectedSha256 HASH [-AppName SAFE_EXE_NAME]')
     exit 64
 }
 
@@ -517,13 +519,16 @@ function Resolve-MsiExecutable(
 }
 
 function New-MsiInstallLogPath([string] $Id) {
-    $directory = Join-Path $env:ProgramData "maclab\runs\$Id\install"
+    $directory = Join-Path $env:ProgramData "exuvia\runs\$Id\install"
     [void] (New-Item -ItemType Directory -Path $directory -Force)
     return [System.IO.Path]::GetFullPath((Join-Path $directory 'msiexec.log'))
 }
 
 if ([string]::IsNullOrWhiteSpace($RunId) -or [string]::IsNullOrWhiteSpace($Artifact) -or
     $null -eq $AppName) {
+    Exit-Usage
+}
+if ($ExpectedSha256 -cnotmatch '\A[0-9a-f]{64}\z') {
     Exit-Usage
 }
 if ($RunId -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') {
@@ -548,6 +553,21 @@ if ($artifactItem.PSIsContainer -or (($artifactItem.Attributes -band [System.IO.
     Exit-Blocked 'artifact must be a regular non-reparse-point file'
 }
 $artifactPath = $artifactItem.FullName
+$staging = Join-Path $env:ProgramData "exuvia\runs\$RunId\staging"
+if (-not $artifactPath.StartsWith($staging + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+    Exit-Blocked 'artifact is outside its run staging directory'
+}
+for ($p = $artifactItem.Directory; $null -ne $p; $p = $p.Parent) {
+    if ($p.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        Exit-Blocked 'artifact staging directory contains a reparse point'
+    }
+}
+# Check the transferred bytes before inspecting the payload or invoking MSI.
+$actualSha256 = (Get-FileHash -LiteralPath $artifactPath -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($actualSha256 -cne $ExpectedSha256) {
+    [Console]::Error.WriteLine('BLOCKED: artifact guest SHA-256 differs from the Mac source')
+    exit 2
+}
 $extension = [System.IO.Path]::GetExtension($artifactPath).ToLowerInvariant()
 $installedPath = ''
 $architecture = ''
@@ -562,7 +582,7 @@ switch ($extension) {
         if ($env:PROCESSOR_ARCHITECTURE -eq 'AMD64' -and $architecture -ne 'x64') {
             Exit-Blocked 'ARM64 artifacts cannot run in the native x64 guest'
         }
-        $appsDirectory = Join-Path $env:ProgramData "maclab\runs\$RunId\apps"
+        $appsDirectory = Join-Path $env:ProgramData "exuvia\runs\$RunId\apps"
         [void] (New-Item -ItemType Directory -Path $appsDirectory -Force)
         $installedPath = Join-Path $appsDirectory ($AppName + '.exe')
         Copy-Item -LiteralPath $artifactPath -Destination $installedPath -Force
@@ -614,6 +634,7 @@ if ($installedPath.IndexOfAny([char[]] "`r`n") -ge 0) {
     Exit-Blocked 'installed executable path contains unsafe control characters'
 }
 
+[Console]::Out.WriteLine("ARTIFACT_SHA256=$actualSha256")
 [Console]::Out.WriteLine("INSTALLED_APP=$installedPath")
 [Console]::Out.WriteLine("ARTIFACT_TYPE=$artifactType")
 [Console]::Out.WriteLine("ARTIFACT_ARCHITECTURE=$architecture")

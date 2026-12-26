@@ -1,61 +1,79 @@
 # From an empty library to a saved plot
 
-Selected checkpoints from the [Rillo report](report.md) on December 24, 2026. Times are UTC. Each screenshot opens at the original window size. The full local timeline includes setup, accessibility evidence and diagnostics.
+The [Rillo test](report.md) ran on December 25, 2026. These nine checkpoints show the whole macOS guest desktop. Each **App window** link opens the matching window capture. Times are UTC.
 
-## 15:18:34 · Empty library
+## 10:43:03 · Empty library
 
-**PASS** · Rillo opened with zero books. The published DMG had matched the release checksum.
+**PASS** · Rillo showed zero books. **Add books** was visible in the center and in the upper-right toolbar.
 
-![The first Rillo window with an empty shelf](evidence/empty.png)
+![Rillo’s empty shelf, the full toolbar and the macOS Dock](evidence/empty.desktop.webp)
 
-## 15:19:03 · Ten starter books
+[App window](evidence/empty.png)
 
-**PASS** · Adding the starter collection filled two rows. Codex opened *The Time Machine*, selected Notes and created a canvas on page 4.
+## 10:43:35 · Ten starter books
 
-![The ten starter covers, with The Time Machine first on the second row](evidence/shelf.webp)
+**PASS** · The window capture showed the count before the covers appeared. The desktop capture a moment later showed all ten covers in two rows. Codex opened *The Time Machine*, chose Notes and created a canvas on page 4.
 
-## 15:20:15 · Preview the formula
+![Ten starter covers, with The Time Machine first on the second row](evidence/shelf.desktop.webp)
 
-**PASS** · The default sine wave changed to `sin(4*x)*exp(-x^2/8)`. The preview showed a central oscillation with smaller peaks to the left and right.
+[App window](evidence/shelf.webp)
 
-![The function editor with the damped wave and range from negative six to six](evidence/preview.png)
+## 10:45:16 · Preview the formula
 
-## 15:20:23 · Insert the curve
+**PASS** · The default sine wave changed to `sin(4*x)*exp(-x^2/8)`. The preview showed a central oscillation with smaller peaks toward each edge.
 
-**PASS** · The plot appeared on the dotted canvas. Save became available.
+![The function editor with a damped wave over the range from negative six to six](evidence/preview.desktop.webp)
 
-![The teal curve on the canvas before saving](evidence/inserted.png)
+[App window](evidence/preview.png)
 
-## 15:20:35 · Save and leave the reader
+## 10:45:29 · Insert the curve
 
-**PASS** · A thumbnail appeared under page 4. Codex returned to the shelf.
+**PASS** · The blue wave appeared on the dotted canvas. Save became available.
 
-![A thumbnail in the Notes sidebar beside Chapter I](evidence/saved.png)
+![The new curve and equation on the page note](evidence/inserted.desktop.webp)
 
-## 15:21:02 · The cover click selects the book
+[App window](evidence/inserted.png)
 
-**BLOCKED** · The click reached the expected Rillo window. The selection border and the toolbar stayed on screen. A fresh capture confirmed the book was still selected.
+## 10:45:42 · Save the note
 
-![The selected cover, checkmark and selection toolbar](evidence/selected.webp)
+**PASS** · A graph thumbnail appeared under page 4. Codex returned to the library.
 
-## 15:21:09 · Inspect the menu
+![The Notes sidebar with a graph thumbnail beside Chapter I](evidence/saved.desktop.webp)
+
+[App window](evidence/saved.png)
+
+## 10:46:10 · Select the same book
+
+**PASS** · The cover of *The Time Machine* showed a checkmark. The selection toolbar and the cover menu button were visible.
+
+![The selected cover, checkmark and selection toolbar](evidence/selected.desktop.webp)
+
+[App window](evidence/selected.webp)
+
+## 10:46:25 · Inspect the menu
 
 **PASS** · The selected cover’s menu offered **Open book**.
 
-![The book menu with Open book as its first command](evidence/menu.webp)
+![The book menu with Open book as its first command](evidence/menu.desktop.webp)
 
-## 15:21:16 · Reopen through the menu
+[App window](evidence/menu.webp)
 
-**PASS_WITH_RETRY** · One retry returned to the same chapter. The thumbnail was still present.
+## 10:46:38 · Reopen the book
 
-![The reopened book with its page 4 note](evidence/reopened.png)
+**PASS** · The book returned to Chapter I. The Notes tab still showed the page 4 thumbnail.
 
-## 15:21:41 · Read the full-size note
+![The reopened book with its saved page 4 note](evidence/reopened.desktop.webp)
 
-**PASS** · The label, center crossing and decaying peaks were visible. [Replay the measurement](report.md#check-the-pixels-yourself) on the two canvas views.
+[App window](evidence/reopened.png)
 
-![The reopened note with a larger version of the saved graph](evidence/restored.png)
+## 10:47:09 · Read the full-size note
 
-## 15:22:10 · Cleanup
+**PASS** · The equation, center crossing and decaying peaks were visible. [Replay the pixel check](report.md#check-the-pixels-yourself).
+
+![The reopened note with the full blue curve visible on the guest desktop](evidence/restored.desktop.webp)
+
+[App window](evidence/restored.png)
+
+## 10:47:10 · Cleanup
 
 **PASS** · Exuvia saved the silent recording, collected diagnostics, stopped the guest, verified its deletion and released the macOS lock.
