@@ -2,8 +2,8 @@
 param(
     [string] $AdminUser = 'admin',
     [string] $ExpectedWinAppVersion = '0.5.0',
-    [string] $MaclabDirectory = 'C:\ProgramData\maclab',
-    [string] $TaskPath = '\Maclab\',
+    [string] $ExuviaDirectory = 'C:\ProgramData\exuvia',
+    [string] $TaskPath = '\Exuvia\',
     [string] $TaskName = 'Interactive'
 )
 
@@ -26,10 +26,10 @@ if ($TaskPath -cnotmatch '^\\(?:[A-Za-z0-9._-]+\\)+$' -or
     Exit-Blocked 'scheduled task path or name is unsafe'
 }
 
-$winAppPath = Join-Path $MaclabDirectory 'winapp.exe'
-$runnerPath = Join-Path $MaclabDirectory 'interactive-runner.ps1'
-$clientPath = Join-Path $MaclabDirectory 'bridge-client.ps1'
-$installerPath = Join-Path $MaclabDirectory 'install-artifact.ps1'
+$winAppPath = Join-Path $ExuviaDirectory 'winapp.exe'
+$runnerPath = Join-Path $ExuviaDirectory 'interactive-runner.ps1'
+$clientPath = Join-Path $ExuviaDirectory 'bridge-client.ps1'
+$installerPath = Join-Path $ExuviaDirectory 'install-artifact.ps1'
 foreach ($path in @($winAppPath, $runnerPath, $clientPath, $installerPath)) {
     $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
     if ($null -eq $item -or $item.PSIsContainer -or

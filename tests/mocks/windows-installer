@@ -2,7 +2,7 @@
 set -euo pipefail
 
 artifact=${1:-}
-app_name=${2:-Maclab\ Fixture}
+app_name=${2:-Exuvia\ Fixture}
 architecture=${MOCK_WINDOWS_PE_ARCH:-arm64}
 case "$architecture" in
   arm64|x64) ;;
@@ -16,13 +16,15 @@ esac
 emit() { printf '%s\r\n' "$1"; }
 
 safe_name=${app_name//[^A-Za-z0-9._-]/-}
+if [[ ${safe_name:l} == *.exe ]]; then safe_name=${safe_name[1,-5]}; fi
 case "$artifact" in
   *.msi)
-    emit "INSTALLED_APP=C:\\Program Files\\Maclab Fixture\\$safe_name.exe"
+    emit "INSTALLED_APP=C:\\Program Files\\Exuvia Fixture\\$safe_name.exe"
     emit "ARTIFACT_TYPE=msi"
     ;;
   *.exe)
-    emit "INSTALLED_APP=C:\\ProgramData\\maclab\\apps\\$safe_name.exe"
+    target="C:\\ProgramData\\exuvia\\runs\\${3:?}\\apps\\$safe_name.exe"
+    emit "INSTALLED_APP=${MOCK_PORTABLE_PATH:-$target}"
     emit "ARTIFACT_TYPE=portable-exe"
     ;;
   *)

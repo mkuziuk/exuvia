@@ -30,7 +30,8 @@ if [[ ${ID:-} != ubuntu || ${VERSION_ID:-} != 24.04 ]]; then
   exit 65
 fi
 
-case "$(/usr/bin/dpkg --print-architecture)" in
+architecture=$(/usr/bin/dpkg --print-architecture)
+case "$architecture" in
   arm64|amd64) ;;
   *)
     printf '%s\n' 'this provisioner supports only Ubuntu arm64 or amd64' >&2
@@ -43,7 +44,7 @@ if ! /usr/bin/id admin >/dev/null 2>&1; then
   exit 65
 fi
 
-work=$(/usr/bin/mktemp -d /tmp/maclab-linux-provision.XXXXXX)
+work=$(/usr/bin/mktemp -d /tmp/exuvia-linux-provision.XXXXXX)
 cleanup() {
   /usr/bin/sudo -n /usr/bin/rm -rf -- "$work" 2>/dev/null || /usr/bin/rm -rf -- "$work"
 }
@@ -72,7 +73,7 @@ fi
 # Keep networking independent of boot-time Netplan generation before
 # the desktop upgrade can restart systemd-networkd. The host performs a
 # bounded SSH readiness check, so the guest needs no wait-online boot gate.
-network_unit="$work/10-maclab.network"
+network_unit="$work/10-exuvia.network"
 cat > "$network_unit" <<'NETWORK_UNIT'
 [Match]
 Name=en*
@@ -90,7 +91,7 @@ LinkLocalAddressing=no
 ClientIdentifier=mac
 NETWORK_UNIT
 as_root /usr/bin/install -d -m 0755 /etc/systemd/network
-as_root /usr/bin/install -m 0644 "$network_unit" /etc/systemd/network/10-maclab.network
+as_root /usr/bin/install -m 0644 "$network_unit" /etc/systemd/network/10-exuvia.network
 as_root /usr/bin/systemctl enable systemd-networkd.service
 as_root /usr/bin/systemctl disable systemd-networkd-wait-online.service >/dev/null 2>&1 || true
 as_root /usr/bin/systemctl mask systemd-networkd-wait-online.service >/dev/null
@@ -103,7 +104,17 @@ fi
 
 printf '%s\n' 'gdm3 shared/default-x-display-manager select gdm3' \
   | as_root /usr/bin/debconf-set-selections
-as_root /usr/bin/apt-get update
+if [[ $architecture == arm64 ]]; then
+  # Both Tart profiles reboot after provisioning. Allow kernel dependencies
+  # without removing packages or restarting the SSH transport mid-upgrade.
+  as_root /usr/bin/rm -f /usr/local/libexec/exuvia/updated-at
+  as_root /usr/bin/apt-get --error-on=any update
+  as_root /usr/bin/env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 \
+    /usr/bin/apt-get --yes --with-new-pkgs --no-remove --no-install-recommends \
+      -o Dpkg::Options::=--force-confold upgrade
+else
+  as_root /usr/bin/apt-get update
+fi
 as_root /usr/bin/env DEBIAN_FRONTEND=noninteractive \
   /usr/bin/apt-get install --yes --no-install-recommends \
     ubuntu-desktop-minimal \
@@ -113,6 +124,7 @@ as_root /usr/bin/env DEBIAN_FRONTEND=noninteractive \
     at-spi2-core \
     python3-gi \
     gir1.2-atspi-2.0 \
+    libglib2.0-bin \
     dbus-x11 \
     scrot \
     imagemagick \
@@ -126,10 +138,10 @@ as_root /usr/bin/env DEBIAN_FRONTEND=noninteractive \
 as_root /usr/sbin/locale-gen en_US.UTF-8
 as_root /usr/sbin/update-locale LANG=en_US.UTF-8 LANGUAGE=en_US:en
 
-as_root /usr/bin/install -d -m 0755 /usr/local/bin /usr/local/libexec/maclab
-as_root /usr/bin/install -m 0755 "$ui_script" /usr/local/bin/maclab-linux-ui
-as_root /usr/bin/install -m 0755 "$install_script" /usr/local/libexec/maclab/install-artifact.sh
-as_root /usr/bin/install -m 0755 "$secret_script" /usr/local/libexec/maclab/type-secret.sh
+as_root /usr/bin/install -d -m 0755 /usr/local/bin /usr/local/libexec/exuvia
+as_root /usr/bin/install -m 0755 "$ui_script" /usr/local/bin/exuvia-linux-ui
+as_root /usr/bin/install -m 0755 "$install_script" /usr/local/libexec/exuvia/install-artifact.sh
+as_root /usr/bin/install -m 0755 "$secret_script" /usr/local/libexec/exuvia/type-secret.sh
 if (( $# == 5 )); then
   as_root /bin/bash "$5"
 fi
@@ -137,7 +149,7 @@ fi
 as_root /usr/bin/install -d -o admin -g admin -m 0700 /home/admin/.ssh
 as_root /usr/bin/install -o admin -g admin -m 0600 "$public_key" /home/admin/.ssh/authorized_keys
 
-sshd_dropin="$work/maclab.conf"
+sshd_dropin="$work/exuvia.conf"
 printf '%s\n' \
   'PubkeyAuthentication yes' \
   'PasswordAuthentication no' \
@@ -146,7 +158,7 @@ printf '%s\n' \
   'AuthenticationMethods publickey' \
   'PermitRootLogin no' > "$sshd_dropin"
 as_root /usr/bin/install -d -m 0755 /etc/ssh/sshd_config.d
-as_root /usr/bin/install -m 0644 "$sshd_dropin" /etc/ssh/sshd_config.d/60-maclab.conf
+as_root /usr/bin/install -m 0644 "$sshd_dropin" /etc/ssh/sshd_config.d/60-exuvia.conf
 as_root /usr/bin/install -d -m 0755 /run/sshd
 as_root /usr/sbin/sshd -t
 
@@ -170,7 +182,7 @@ as_root /usr/bin/ln -sfn /usr/lib/systemd/system/gdm.service \
   /etc/systemd/system/display-manager.service
 as_root /usr/bin/systemctl daemon-reload
 
-session_setup="$work/maclab-session-setup.sh"
+session_setup="$work/exuvia-session-setup.sh"
 cat > "$session_setup" <<'SESSION_SETUP'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -223,19 +235,19 @@ fi
 /usr/bin/gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-timeout 0
 /usr/bin/gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-battery-timeout 0
 SESSION_SETUP
-as_root /usr/bin/install -m 0755 "$session_setup" /usr/local/libexec/maclab/session-setup.sh
+as_root /usr/bin/install -m 0755 "$session_setup" /usr/local/libexec/exuvia/session-setup.sh
 
-user_unit="$work/maclab-session.service"
+user_unit="$work/exuvia-session.service"
 cat > "$user_unit" <<'USER_UNIT'
 [Unit]
-Description=Prepare the maclab X11 automation session
+Description=Prepare the exuvia X11 automation session
 After=graphical-session-pre.target
 PartOf=graphical-session.target
 
 [Service]
 Type=oneshot
 Environment=DISPLAY=:0
-ExecStart=/usr/local/libexec/maclab/session-setup.sh
+ExecStart=/usr/local/libexec/exuvia/session-setup.sh
 RemainAfterExit=yes
 Restart=on-failure
 RestartSec=2
@@ -245,22 +257,22 @@ WantedBy=default.target
 USER_UNIT
 as_root /usr/bin/install -d -o admin -g admin -m 0755 /home/admin/.config/systemd/user
 as_root /usr/bin/install -o admin -g admin -m 0644 "$user_unit" \
-  /home/admin/.config/systemd/user/maclab-session.service
+  /home/admin/.config/systemd/user/exuvia-session.service
 as_root /usr/bin/install -d -o admin -g admin -m 0755 \
   /home/admin/.config/systemd/user/default.target.wants
-as_root /usr/bin/ln -sfn ../maclab-session.service \
-  /home/admin/.config/systemd/user/default.target.wants/maclab-session.service
+as_root /usr/bin/ln -sfn ../exuvia-session.service \
+  /home/admin/.config/systemd/user/default.target.wants/exuvia-session.service
 
-sudoers="$work/maclab-sudoers"
+sudoers="$work/exuvia-sudoers"
 cat > "$sudoers" <<'SUDOERS'
-Cmnd_Alias MACLAB_DEB_INSTALL = /usr/bin/apt-get install --yes --no-install-recommends --no-remove /tmp/maclab-artifacts/artifact.deb, /usr/bin/dpkg --install /tmp/maclab-artifacts/artifact.deb
-Cmnd_Alias MACLAB_APPIMAGE_INSTALL = /usr/bin/install -d -m 0755 /opt/maclab/apps, /usr/bin/install -m 0755 /tmp/maclab-artifacts/* /opt/maclab/apps/*.AppImage
-Cmnd_Alias MACLAB_DIAGNOSTICS = /usr/bin/journalctl *, /usr/bin/coredumpctl *
-admin ALL=(root) NOPASSWD: MACLAB_DEB_INSTALL, MACLAB_APPIMAGE_INSTALL, MACLAB_DIAGNOSTICS
+Cmnd_Alias EXUVIA_DEB_INSTALL = /usr/bin/apt-get install --yes --no-install-recommends --no-remove /tmp/exuvia-artifacts/artifact.deb, /usr/bin/dpkg --install /tmp/exuvia-artifacts/artifact.deb
+Cmnd_Alias EXUVIA_APPIMAGE_INSTALL = /usr/bin/install -d -m 0755 /opt/exuvia/apps, /usr/bin/install -m 0755 /tmp/exuvia-artifacts/* /opt/exuvia/apps/*.AppImage
+Cmnd_Alias EXUVIA_DIAGNOSTICS = /usr/bin/journalctl *, /usr/bin/coredumpctl *
+admin ALL=(root) NOPASSWD: EXUVIA_DEB_INSTALL, EXUVIA_APPIMAGE_INSTALL, EXUVIA_DIAGNOSTICS
 SUDOERS
 as_root /usr/sbin/visudo -cf "$sudoers"
 as_root /usr/bin/install -d -m 0755 /etc/sudoers.d
-as_root /usr/bin/install -m 0440 "$sudoers" /etc/sudoers.d/maclab
+as_root /usr/bin/install -m 0440 "$sudoers" /etc/sudoers.d/exuvia
 as_root /usr/sbin/usermod -a -G adm,systemd-journal admin
 
 for unit in apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service; do
@@ -272,5 +284,10 @@ for unit in sleep.target suspend.target hibernate.target hybrid-sleep.target; do
 done
 
 as_root /usr/bin/systemctl enable ssh.service gdm3.service
+if [[ $architecture == arm64 ]]; then
+  as_root /usr/bin/apt-get check
+  /usr/bin/date -u +%FT%TZ > "$work/updated-at"
+  as_root /usr/bin/install -m 0644 "$work/updated-at" /usr/local/libexec/exuvia/updated-at
+fi
 as_root /usr/bin/sync
 printf '%s\n' 'PASS: Linux guest provisioning complete'

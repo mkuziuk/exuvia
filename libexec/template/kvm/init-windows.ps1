@@ -1,7 +1,7 @@
 # Runs once in the unlocked admin console during unattended installation.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-$log = 'C:\Windows\Temp\maclab-provision.log'
+$log = 'C:\Windows\Temp\exuvia-provision.log'
 Start-Transcript -Path $log -Force
 try {
     $bundle = $PSScriptRoot
@@ -29,7 +29,7 @@ try {
     Add-Type @'
 using System;
 using System.Runtime.InteropServices;
-public static class MaclabDisplay {
+public static class ExuviaDisplay {
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern bool EnumDisplaySettings(string name, int mode, IntPtr devmode);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int ChangeDisplaySettings(IntPtr devmode, int flags);
   public static void Set() {
@@ -45,8 +45,8 @@ public static class MaclabDisplay {
   }
 }
 '@
-    [MaclabDisplay]::Set()
-    foreach ($file in (Get-ChildItem C:\ProgramData\maclab -Filter '*.ps1')) { $file.IsReadOnly = $false }
+    [ExuviaDisplay]::Set()
+    foreach ($file in (Get-ChildItem C:\ProgramData\exuvia -Filter '*.ps1')) { $file.IsReadOnly = $false }
     # Microsoft's evaluation media needs ordinary online activation after install.
     # Never install a product key or extend/rearm the evaluation period.
     $licenses = @(Get-CimInstance SoftwareLicensingProduct -Filter "ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f' AND LicenseIsAddon=FALSE" |
@@ -60,7 +60,7 @@ public static class MaclabDisplay {
     if ($license.LicenseStatus -ne 1 -or $license.GracePeriodRemaining -le 0) {
         throw 'Windows evaluation activation did not establish a valid evaluation period.'
     }
-    [IO.File]::WriteAllText('C:\ProgramData\maclab\provisioned.json', '{"success":true,"architecture":"x86_64","encrypted":false}')
+    [IO.File]::WriteAllText('C:\ProgramData\exuvia\provisioned.json', '{"success":true,"architecture":"x86_64","encrypted":false}')
     Stop-Transcript
 } catch {
     $failure = $_ | Out-String

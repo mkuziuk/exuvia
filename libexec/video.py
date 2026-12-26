@@ -14,8 +14,8 @@ import subprocess as sp
 import sys
 import time
 
-FFMPEG = os.environ.get("MACLAB_FFMPEG_BIN", "ffmpeg")
-FFPROBE = os.environ.get("MACLAB_FFPROBE_BIN", "ffprobe")
+FFMPEG = os.environ.get("EXUVIA_FFMPEG_BIN", "ffmpeg")
+FFPROBE = os.environ.get("EXUVIA_FFPROBE_BIN", "ffprobe")
 MOVIE = "evidence/recording.mp4"
 MAX_FRAME = 16 * 1024 * 1024
 MAX_BYTES = 2 * 1024**3
@@ -61,6 +61,22 @@ class RecordingError(ValueError):
 def require(condition, reason="unverified-recording"):
     if not condition:
         raise RecordingError(reason)
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    require(len(fields) == len(pairs))
+    return fields
+
+
+def read_metadata(path):
+    # Recovery can encounter a malformed control file. Never wait for a
+    # writer, follow a link, or allocate an unbounded JSON document.
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode))
+        data = stream.read(16385)
+        require(len(data) <= 16384)
+        return json.loads(data, object_pairs_hook=unique_fields)
 
 
 def close_process(process):
@@ -119,7 +135,7 @@ def stop_windows(source, command, lock):
 
 def ssh_frames(command, lock, windows=False, directory=None):
     if windows:
-        require(command[-1].endswith(" -Command maclab-video"))
+        require(command[-1].endswith(" -Command exuvia-video"))
         session_id = secrets.token_hex(16)
         suffix = " -VideoId " + session_id
         stop_command = [*command[:-1], command[-1] + "-stop" + suffix]
@@ -127,6 +143,7 @@ def ssh_frames(command, lock, windows=False, directory=None):
     with sp.Popen(command, stdin=sp.DEVNULL if windows else sp.PIPE,
                   stdout=sp.PIPE, bufsize=0, pass_fds=(lock,)) as source:
         received = 0
+        console_path = None
         try:
             if windows:
                 # The verified guest client has checked the console pipe's
@@ -135,7 +152,9 @@ def ssh_frames(command, lock, windows=False, directory=None):
                 pid = int.from_bytes(header[1:], "little")
                 require(header[0:1] == b"V" and 0 < pid < 2**31, "ssh-console-invalid")
                 if directory is not None:
-                    (directory / "console").write_text(json.dumps({"id": session_id, "pid": pid}))
+                    with (directory / "console").open("x") as console:
+                        console_path = directory / "console"
+                        json.dump({"id": session_id, "pid": pid}, console)
             while True:
                 deadline = time.monotonic() + FRAME_TIMEOUT
                 if windows:
@@ -170,6 +189,8 @@ def ssh_frames(command, lock, windows=False, directory=None):
             require(code == 0, f"ssh-disconnected-exit-{code}")
         finally:
             close_process(source)
+            if console_path is not None:
+                console_path.unlink(missing_ok=True)
 
 
 def write_frame(encoder, frame):
@@ -275,7 +296,8 @@ def worker(directory, platform, lock, command):
             return
         metadata = probe(partial)
         require(metadata["frames"] == count)
-        (directory / "complete").write_text(json.dumps(metadata))
+        with (directory / "complete").open("x") as receipt:
+            json.dump(metadata, receipt)
     except Exception as error:
         # Detached workers have no terminal. Store a short diagnostic without
         # any command lines, guest output, paths, or captured image data.
@@ -288,7 +310,6 @@ def worker(directory, platform, lock, command):
                        "first_frame": (directory / "ready").exists()}, diagnostic)
         raise
     finally:
-        (directory / "console").unlink(missing_ok=True)
         if not (directory / "complete").exists():
             partial.unlink(missing_ok=True)
 
@@ -296,11 +317,11 @@ def worker(directory, platform, lock, command):
 def start(directory, platform, args):
     if platform == "linux":
         command = [*args, shlex.join(["/usr/bin/env", "DISPLAY=:0", "XAUTHORITY=/home/admin/.Xauthority",
-                                      "/usr/bin/python3", "-u", "-c", LINUX_CAPTURE, "maclab-video"])]
+                                      "/usr/bin/python3", "-u", "-c", LINUX_CAPTURE, "exuvia-video"])]
     elif platform == "macos":
-        command = [*args[:-2], shlex.join(["/bin/sh", "-c", MAC_CAPTURE, "maclab-video", *args[-2:]])]
+        command = [*args[:-2], shlex.join(["/bin/sh", "-c", MAC_CAPTURE, "exuvia-video", *args[-2:]])]
     else:
-        require(platform == "windows" and args and args[-1].endswith(" -Command maclab-video"))
+        require(platform == "windows" and args and args[-1].endswith(" -Command exuvia-video"))
         command = args
     directory.mkdir(mode=0o700)
     # Hold the lifetime lock across exec. Stop never reads a PID or signals a
@@ -316,7 +337,7 @@ def start(directory, platform, args):
             if (directory / "ready").exists():
                 metadata = {"status": "recording"}
                 if platform == "windows":
-                    metadata["console"] = json.loads((directory / "console").read_text())
+                    metadata["console"] = read_metadata(directory / "console")
                 return metadata
             time.sleep(0.05)
         raise ValueError("recorder did not become ready")
@@ -350,7 +371,7 @@ def stop(directory, movie, discard):
             require(not (directory / "failure.json").exists(), "capture-unconfirmed")
             return {"status": "omitted"}
         require(not (directory / "discard").exists())
-        metadata = json.loads((directory / "complete").read_text())
+        metadata = read_metadata(directory / "complete")
         if partial.exists():
             verify_saved(partial, metadata)
             # Never overwrite existing evidence, even on an interrupted retry.
@@ -364,34 +385,38 @@ def stop(directory, movie, discard):
 
 
 def control(action, state_path, args):
-    state = json.loads(state_path.read_text())
+    state = json.loads(state_path.read_text(), object_pairs_hook=unique_fields)
     result = Path(state["result_dir"])
     movie = result / MOVIE
     require(result.name == state_path.parent.name == state["run_id"])
     require(result.is_absolute() and movie.parent.resolve(strict=True) == movie.parent)
     directory = result / ".video"
     video = state["video"]
+    credentials = state.get("credentials")
+    unused = credentials == {"status": "unused"}
     if action == "start":
-        require(state["status"] == "running" and state["secret_bearing"] is False)
+        require(state["status"] == "running" and unused)
         require(video == {"status": "requested"} and not os.path.lexists(movie))
         require(state["execution_host"] == "local" and state["hypervisor"] in ("tart", "fusion"))
         print(json.dumps(start(directory, state["platform"], args)))
         return
+    # Discard must still work during ownership-only cleanup of damaged state.
     if action == "discard":
         print(json.dumps(stop(directory, movie, True)))
     elif action == "stop" and video.get("status") in ("requested", "recording", "failed"):
-        require(state["secret_bearing"] is False)
-        print(json.dumps(stop(directory, movie, False)))
+        print(json.dumps(stop(directory, movie, not unused)))
     else:
         require(action in ("check", "stop"))
-        if state["secret_bearing"] is True:
+        if unused:
+            verify_saved(movie, video)
+        else:
+            require(isinstance(credentials, dict) and credentials.get("status") in
+                    ("omitted", "entering", "pending", "clearing", "cleared", "unsafe"))
             require(video == {"status": "omitted"} and not os.path.lexists(movie))
             require(directory.is_dir() and not directory.is_symlink())
             require(all(stat.S_ISREG((directory / name).lstat().st_mode) for name in ("stopped", "discard")))
             require(all(not os.path.lexists(directory / name)
                         for name in ("partial.mp4", "frame.png", "complete", "failure.json")))
-        else:
-            verify_saved(movie, video)
         print(json.dumps(video))
 
 

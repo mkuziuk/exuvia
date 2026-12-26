@@ -12,8 +12,8 @@ cat > "$destination/AGENTS.md" <<'GUIDE'
 # Exuvia acceptance fixture
 
 To prepare the fixture before testing, the only authorized build command is
-`./scripts/build-fixture.zsh`. It produces `dist/Maclab Fixture.app`,
-`dist/Maclab-Fixture.zip`, `dist/Maclab-Fixture.dmg` and `dist/SHA256SUMS`.
+`./scripts/build-fixture.zsh`. It produces `dist/Exuvia Fixture.app`,
+`dist/Exuvia-Fixture.zip`, `dist/Exuvia-Fixture.dmg` and `dist/SHA256SUMS`.
 The Exuvia executor must use the single supplied artifact without rebuilding.
 GUIDE
 
@@ -28,16 +28,16 @@ authorized. Leave the secure field and **Authenticate** button alone.
 1. Before boot, verify the local build with `(cd dist && /usr/bin/shasum -a 256 -c SHA256SUMS)`.
    Stop on a missing file or mismatch. Record the selected archive's SHA-256
    or the app executable's SHA-256 for a direct bundle launch.
-2. Use `start` to install the supplied artifact and launch `Maclab Fixture`.
+2. Use `start` to install the supplied artifact and launch `Exuvia Fixture`.
    Inspect the setup evidence. Only the exact Peekaboo consent renewal in the
    runbook is authorized.
-3. Observe one window titled `Maclab Fixture` and verify `maclab fixture ready`.
+3. Observe one window titled `Exuvia Fixture` and verify `exuvia fixture ready`.
 4. For each action, use a fresh selector, the exact window ID and title,
    `--foreground`, `--no-auto-focus` and `--json`. Click the ordinary field
    `fixture-input`. Verify `targetApp` and `targetWindowId` before typing
    `accepted`. Stop on any mismatch. Verify the visible field contents, then
    click **Change state**.
-5. Verify the same window shows `maclab fixture changed: accepted`.
+5. Verify the same window shows `exuvia fixture changed: accepted`.
 
 Inspect the PNG and accessibility data at each checkpoint. Record the ready,
 typed and changed states and any retry on the timeline. Use `finish` to collect
@@ -53,8 +53,8 @@ PROTOCOL
 dist=${0:A:h:h}/dist
 "$harness/tests/make-fixture.zsh" "$dist"
 cd "$dist"
-/usr/bin/shasum -a 256 'Maclab Fixture.app/Contents/MacOS/MaclabFixture' \
-  Maclab-Fixture.zip Maclab-Fixture.dmg > SHA256SUMS
+/usr/bin/shasum -a 256 'Exuvia Fixture.app/Contents/MacOS/ExuviaFixture' \
+  Exuvia-Fixture.zip Exuvia-Fixture.dmg > SHA256SUMS
 BUILD
 } > "$destination/scripts/build-fixture.zsh"
 chmod 755 "$destination/scripts/build-fixture.zsh"

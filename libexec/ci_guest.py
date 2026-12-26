@@ -50,11 +50,28 @@ def _media_files():
     return files
 
 
-def _bundle_tools(destination):
+def _host_environment():
+    # Keep GitHub credentials, SSH agents and caller overrides out of builds
+    # and guest operations.
+    return {key: os.environ[key] for key in ("HOME", "PATH", "LANG", "TMPDIR") if key in os.environ}
+
+
+def _controller_files(source):
+    # The caller admits only a reviewed owner push. Build the exact archive
+    # being transferred, independently of any existing local target directory.
+    build = source.parent / "build"
+    build.mkdir()
+    subprocess.run(["/usr/bin/tar", "-xf", str(source), "-C", str(build)], check=True)
+    subprocess.run(["/bin/zsh", "tests/build-controller.zsh"], cwd=build, env=_host_environment(),
+                   check=True, stdin=subprocess.DEVNULL)
+    return {name: build / "target/release" / name for name in ("exuvia", "exuvia-tests")}
+
+
+def _bundle_tools(destination, source):
     # Ship file contents under the install names dyld expects. Do not copy
     # symlinks, Homebrew directories, extended attributes or host ownership.
     with tarfile.open(destination, "w:gz", compresslevel=1) as archive:
-        for name, path in _media_files().items():
+        for name, path in {**_media_files(), **_controller_files(source)}.items():
             if name in PROGRAMS:
                 wrapper = tarfile.TarInfo(name)
                 wrapper.size, wrapper.mode = len(WRAPPER), 0o755
@@ -76,9 +93,8 @@ def _source_archive(sha, destination):
 def _exuvia(run_id, action, *args):
     # Do not pass GitHub credentials, an SSH agent, or a caller's tool
     # overrides into the harness. Its own checkout controls the state root.
-    env = {key: os.environ[key] for key in ("HOME", "PATH", "LANG", "TMPDIR") if key in os.environ}
     command = [str(ROOT / "bin/exuvia"), action, "--run-id", run_id, *args]
-    result = subprocess.run(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+    result = subprocess.run(command, cwd=ROOT, env=_host_environment(), stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE if action == "status" else None,
                             text=True, check=True, timeout=1200 if action == "exec" else None)
     if action == "status":
@@ -111,6 +127,10 @@ tar -xf source.tar -C source
 tar -xzf tools.tar.gz -C tools
 test -f source/tests/run-host-tests.zsh
 test "$(uname -sm)" = "Darwin arm64"
+mkdir -p source/target/release
+mv tools/exuvia tools/exuvia-tests source/target/release/
+source/bin/exuvia --version
+source/target/release/exuvia-tests --list > /dev/null
 git --version
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else "Python 3.9+ required")'
 /usr/bin/jq --version
@@ -119,7 +139,7 @@ test "$(ffprobe -v error -show_entries stream=codec_name -of csv=p=0 probe.mp4)"
 '''
 SUITE = GUEST_PATH + '''
 cd "$1/source"
-exec zsh tests/run-host-tests.zsh
+exec zsh tests/run-host-tests.zsh --prebuilt
 '''
 
 
@@ -141,7 +161,7 @@ def prepared_guest(sha, job_id):
         source = Path(directory) / "source.tar"
         tools = Path(directory) / "tools.tar.gz"
         _source_archive(sha, source)
-        _bundle_tools(tools)
+        _bundle_tools(tools, source)
         started = False
         _exuvia(run_id, "new-run", "--repo", str(ROOT), "--platform", "macos")
         try:

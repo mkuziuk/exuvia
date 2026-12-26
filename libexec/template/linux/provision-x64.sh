@@ -3,21 +3,21 @@
 set -euo pipefail
 [[ $EUID == 0 && $(dpkg --print-architecture) == arm64 ]]
 export DEBIAN_FRONTEND=noninteractive LC_ALL=C
-lib=/usr/local/libexec/maclab
-runtime=/mnt/maclab-rosetta
+lib=/usr/local/libexec/exuvia
+runtime=/mnt/exuvia-rosetta
 install -d -m 0755 "$runtime" /etc/binfmt.d "$lib"
 
 # This virtiofs device exports the system interpreter only, never a host path.
-if ! grep -q '^maclab-rosetta ' /etc/fstab; then
-  echo 'maclab-rosetta /mnt/maclab-rosetta virtiofs ro,nodev,nosuid,nofail,x-systemd.before=systemd-binfmt.service 0 0' >> /etc/fstab
+if ! grep -q '^exuvia-rosetta ' /etc/fstab; then
+  echo 'exuvia-rosetta /mnt/exuvia-rosetta virtiofs ro,nodev,nosuid,nofail,x-systemd.before=systemd-binfmt.service 0 0' >> /etc/fstab
 fi
 mountpoint -q "$runtime" || mount "$runtime"
 [[ -x $runtime/rosetta ]]
 # Match little-endian 64-bit x86 ET_EXEC and ET_DYN. Ignore OSABI and the
 # ELF padding used by AppImage for its AI marker. Open the interpreter on
 # registration, after the read-only runtime is mounted.
-cat > /etc/binfmt.d/maclab-rosetta.conf <<'BINFMT'
-:maclab-rosetta:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\xfe\xff\xff\xff:/mnt/maclab-rosetta/rosetta:F
+cat > /etc/binfmt.d/exuvia-rosetta.conf <<'BINFMT'
+:exuvia-rosetta:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\xfe\xff\xff\xff:/mnt/exuvia-rosetta/rosetta:F
 BINFMT
 systemctl daemon-reload
 systemctl restart systemd-binfmt.service
@@ -30,7 +30,7 @@ fi
 if [[ -f /etc/apt/sources.list ]]; then
   sed -i -E '/ubuntu-ports/ s/^deb +http/deb [arch=arm64] http/' /etc/apt/sources.list
 fi
-cat > /etc/apt/sources.list.d/maclab-amd64.sources <<'SOURCES'
+cat > /etc/apt/sources.list.d/exuvia-amd64.sources <<'SOURCES'
 Types: deb
 URIs: https://archive.ubuntu.com/ubuntu
 Suites: noble noble-updates noble-security
@@ -64,14 +64,14 @@ set -euo pipefail
 export LC_ALL=C
 [[ $(uname -m) == aarch64 && $(dpkg --print-architecture) == arm64 ]]
 dpkg --print-foreign-architectures | grep -Fxq amd64
-findmnt --mountpoint /mnt/maclab-rosetta --types virtiofs --source maclab-rosetta --options ro >/dev/null
-entry=/proc/sys/fs/binfmt_misc/maclab-rosetta
+findmnt --mountpoint /mnt/exuvia-rosetta --types virtiofs --source exuvia-rosetta --options ro >/dev/null
+entry=/proc/sys/fs/binfmt_misc/exuvia-rosetta
 grep -Fxq enabled "$entry"
-grep -Fxq 'interpreter /mnt/maclab-rosetta/rosetta' "$entry"
+grep -Fxq 'interpreter /mnt/exuvia-rosetta/rosetta' "$entry"
 loader=/lib64/ld-linux-x86-64.so.2
 [[ $(file -Lb "$loader") == ELF*x86-64* ]]
-"$loader" --verify /usr/local/libexec/maclab/l3afpad
-echo 'maclab-rosetta-x86_64'
+"$loader" --verify /usr/local/libexec/exuvia/l3afpad
+echo 'exuvia-rosetta-x86_64'
 PROBE
 chmod 0755 "$lib/check-linux-x64"
 "$lib/check-linux-x64"

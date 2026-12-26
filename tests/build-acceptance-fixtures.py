@@ -26,30 +26,34 @@ def tar_bytes(files):
             info = tarfile.TarInfo(name)
             info.size, info.mode, info.mtime = len(data), mode, 0
             archive.addfile(info, io.BytesIO(data))
-    return gzip.compress(output.getvalue(), mtime=0)
+    # GzipFile fixes the OS byte across Python versions and host systems.
+    compressed = io.BytesIO()
+    with gzip.GzipFile(fileobj=compressed, mode='wb', compresslevel=9, mtime=0) as stream:
+        stream.write(output.getvalue())
+    return compressed.getvalue()
 
 
 def linux():
-    control = b'''Package: maclab-fixture
+    control = b'''Package: exuvia-fixture
 Version: 1.0.0
 Architecture: all
-Maintainer: maclab
+Maintainer: exuvia
 Depends: python3, python3-gi, gir1.2-gtk-3.0
-Description: Owned maclab GUI acceptance fixture without network access
+Description: Owned exuvia GUI acceptance fixture without network access
 '''
     desktop = b'''[Desktop Entry]
 Type=Application
-Name=maclab-fixture
-Exec=/usr/bin/python3 /usr/share/maclab-fixture/fixture.py
+Name=exuvia-fixture
+Exec=/usr/bin/python3 /usr/share/exuvia-fixture/fixture.py
 Terminal=false
 Categories=Utility;
 '''
     members = {'debian-binary': b'2.0\n',
                'control.tar.gz': tar_bytes({'./control': (control, 0o644)}),
                'data.tar.gz': tar_bytes({
-                   './usr/share/applications/maclab-fixture.desktop': (desktop, 0o644),
-                   './usr/share/maclab-fixture/fixture.py': ((ROOT / 'tests/fixtures/linux/fixture.py').read_bytes(), 0o644)})}
-    output = ROOT / 'dist/linux/maclab-fixture_1.0.0_all.deb'
+                   './usr/share/applications/exuvia-fixture.desktop': (desktop, 0o644),
+                   './usr/share/exuvia-fixture/fixture.py': ((ROOT / 'tests/fixtures/linux/fixture.py').read_bytes(), 0o644)})}
+    output = ROOT / 'dist/linux/exuvia-fixture_1.0.0_all.deb'
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open('wb') as archive:
         archive.write(b'!<arch>\n')
@@ -62,11 +66,11 @@ Categories=Utility;
 
 
 def windows(dotnet, architecture):
-    project = ROOT / 'tests/fixtures/windows/MaclabFixture.csproj'
+    project = ROOT / 'tests/fixtures/windows/ExuviaFixture.csproj'
     version = subprocess.check_output([str(dotnet), '--version'], cwd=project.parent, text=True).strip()
     if version != '8.0.419':
         raise RuntimeError('fixture requires .NET SDK 8.0.419')
-    with tempfile.TemporaryDirectory(prefix='maclab-fixture-') as temporary:
+    with tempfile.TemporaryDirectory(prefix='exuvia-fixture-') as temporary:
         subprocess.run([str(dotnet), 'publish', str(project), '--configuration', 'Release',
                         '--runtime', 'win-' + architecture, '--self-contained', 'true',
                         '--output', temporary, '--nologo', '--verbosity', 'minimal',
@@ -75,7 +79,7 @@ def windows(dotnet, architecture):
                         '-p:BaseOutputPath=' + str(ROOT / '.tools/fixture-build' / architecture / 'bin') + '/',
                         '-p:ContinuousIntegrationBuild=true', '-p:Deterministic=true'],
                        cwd=project.parent, check=True)
-        source = Path(temporary) / 'MaclabFixture.exe'
+        source = Path(temporary) / 'ExuviaFixture.exe'
         if list(Path(temporary).iterdir()) != [source]:
             raise RuntimeError('expected one self-contained executable')
         data = source.read_bytes()
@@ -83,7 +87,7 @@ def windows(dotnet, architecture):
         machine = 0x8664 if architecture == 'x64' else 0xaa64
         if data[:2] != b'MZ' or data[offset:offset+4] != b'PE\0\0' or struct.unpack_from('<H', data, offset+4)[0] != machine:
             raise RuntimeError('fixture PE architecture mismatch')
-        output = ROOT / ('dist/windows-' + architecture) / 'MaclabFixture.exe'
+        output = ROOT / ('dist/windows-x64' if architecture == 'x64' else 'dist/windows') / 'ExuviaFixture.exe'
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(data)
         return output

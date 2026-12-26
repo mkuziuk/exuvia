@@ -30,6 +30,41 @@ class RecorderLifetime(unittest.TestCase):
             time.sleep(0.01)
         self.assertTrue(marker.exists(), marker)
 
+    def test_only_exact_unused_policy_allows_capture_or_publication(self):
+        state = self.root / "state.json"
+        (self.root / "evidence").mkdir()
+        record = dict(result_dir=str(self.root.resolve()), run_id=self.root.name, status="running",
+                      platform="linux", execution_host="local", hypervisor="tart",
+                      video={"status": "requested"})
+        with mock.patch.object(video, "start", return_value={}) as start, \
+                mock.patch.object(video, "stop", return_value={}) as stop, \
+                mock.patch.object(video, "verify_saved") as verify, mock.patch("builtins.print"):
+            for policy in [None, False, [], "unused", {}, {"status": "unknown"},
+                           {"status": "unused", "uses": []}, {"status": "omitted"},
+                           {"status": "pending"}, {"status": "cleared"}]:
+                with self.subTest(policy=policy):
+                    state.write_text(json.dumps(dict(record, credentials=policy)))
+                    with self.assertRaises(video.RecordingError):
+                        video.control("start", state, [])
+                    with self.assertRaises(video.RecordingError):
+                        video.control("check", state, [])
+                    stop.reset_mock()
+                    video.control("stop", state, [])
+                    stop.assert_called_once_with(mock.ANY, mock.ANY, True)
+            for suffix in ["", ', "credentials":{"status":"pending","status":"unused"}',
+                           ', "credentials":null, "credentials":{"status":"unused"}']:
+                state.write_text(json.dumps(record)[:-1] + suffix + "}")
+                with self.assertRaises(video.RecordingError):
+                    video.control("start", state, [])
+            start.assert_not_called()
+            verify.assert_not_called()
+            state.write_text(json.dumps(dict(record, credentials={"status": "unused"})))
+            video.control("start", state, [])
+            start.assert_called_once()
+            stop.reset_mock()
+            video.control("stop", state, [])
+            stop.assert_called_once_with(mock.ANY, mock.ANY, False)
+
     def test_disconnect_immediately_after_last_frame_is_not_a_clean_stop(self):
         command = [sys.executable, "-c", (
             'import sys; sys.stdin.readline(); sys.stdout.buffer.write(bytes.fromhex("ffd8ffd9")); sys.exit(255)'
@@ -82,10 +117,10 @@ import sys, time
 from pathlib import Path
 action, token = sys.argv[-1].split(' -Command ')[1].split(' -VideoId ')
 signal = Path(sys.argv[1]) / token
-if action == 'maclab-video-stop':
+if action == 'exuvia-video-stop':
     signal.touch()
     sys.exit({code})
-assert action == 'maclab-video' and sys.stdin.buffer.read() == b''
+assert action == 'exuvia-video' and sys.stdin.buffer.read() == b''
 out = sys.stdout.buffer
 out.write(b"V" + (4242).to_bytes(4, "little"))
 out.write({packet!r})
@@ -95,7 +130,7 @@ while not signal.exists() and time.monotonic() < deadline:
     time.sleep(0.01)
 assert signal.exists()
 out.write({reply!r})
-""", self.root, "bridge -Command maclab-video"]
+""", self.root, "bridge -Command exuvia-video"]
                 source = video.ssh_frames(command, lock.fileno(), windows=True, directory=self.directory)
                 self.assertEqual(next(source), frame)
                 session = json.loads((self.directory / "console").read_text())
@@ -106,12 +141,13 @@ out.write({reply!r})
                 else:
                     with self.assertRaises(video.RecordingError):
                         source.close()
+                self.assertFalse((self.directory / "console").exists())
 
     def test_rejects_unverified_console_before_accepting_frames(self):
         for header in (b"F" + bytes(4), b"V" + bytes(4), b"V" + b"\xff" * 4):
             with self.subTest(header=header), tempfile.TemporaryFile() as lock:
                 cmd = [sys.executable, "-c", f"import sys; sys.stdout.buffer.write({header!r})",
-                       "bridge -Command maclab-video"]
+                       "bridge -Command exuvia-video"]
                 frames = video.ssh_frames(cmd, lock.fileno(), windows=True, directory=self.directory)
                 with self.assertRaisesRegex(video.RecordingError, "ssh-console-invalid"):
                     next(frames)
@@ -136,7 +172,7 @@ while time.monotonic() < deadline and not (control / 'release').exists():
             fcntl.flock(lock, fcntl.LOCK_EX)
             child = subprocess.Popen(
                 [sys.executable, video.__file__, "worker", self.directory, "windows",
-                 str(lock.fileno()), sys.executable, capture, "bridge -Command maclab-video"],
+                 str(lock.fileno()), sys.executable, capture, "bridge -Command exuvia-video"],
                 pass_fds=(lock.fileno(),), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )

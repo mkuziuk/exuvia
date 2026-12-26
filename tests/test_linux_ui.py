@@ -27,11 +27,11 @@ sys.dont_write_bytecode = True
 
 
 ROOT = Path(__file__).resolve().parents[1]
-HELPER = ROOT / "libexec" / "guest" / "linux" / "maclab-linux-ui.py"
+HELPER = ROOT / "libexec" / "guest" / "linux" / "exuvia-linux-ui.py"
 
 
 def load_helper_module():
-    spec = importlib.util.spec_from_file_location("maclab_linux_ui_under_test", HELPER)
+    spec = importlib.util.spec_from_file_location("exuvia_linux_ui_under_test", HELPER)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"could not load {HELPER}")
     module = importlib.util.module_from_spec(spec)
@@ -100,6 +100,7 @@ class FakeAtspi:
         SHOWING = "showing"
         VISIBLE = "visible"
         FOCUSABLE = "focusable"
+        FOCUSED = "focused"
         EDITABLE = "editable"
 
 
@@ -325,6 +326,35 @@ class LinuxUiContractTests(unittest.TestCase):
         self.assertEqual(payload["window_id"], "atspi:0/0/2")
         self.assertEqual(payload["window_title"], "Fixture Window")
 
+    def test_shell_startup_window_cannot_win_a_launch_race(self) -> None:
+        def app(name, pid):
+            return FakeNode(name, "application", [FakeNode("Window", "frame")], process_id=pid)
+
+        shell, editor = app("gjs", 123), app("editor-process", 456)
+        views = iter([[], [shell], [shell, editor]])
+
+        def desktop(_atspi):
+            return FakeNode("Desktop", "desktop", next(views))
+
+        def cgroup(path):
+            if str(path) == "/proc/456/cgroup":
+                return "0::/user.slice/exuvia-app-demo.service\n"
+            return "0::/user.slice/exuvia-app-demo.service-other\n"
+
+        with (
+            mock.patch.object(UI, "resolve_launch_token", return_value=(["/bin/wrapper"], "Editor")),
+            mock.patch.object(UI, "load_atspi", return_value=FakeAtspi),
+            mock.patch.object(UI, "safe_unit_name", return_value="exuvia-app-demo"),
+            mock.patch.object(UI, "desktop_root", side_effect=desktop),
+            mock.patch.object(UI, "require_success", return_value=""),
+            mock.patch.object(UI.time, "sleep"),
+            mock.patch.object(Path, "read_text", autospec=True, side_effect=cgroup),
+        ):
+            payload = UI.cmd_launch(
+                argparse.Namespace(launch_token="desktop:fixture", wait_until_ready=True, timeout=1)
+            )
+        self.assertEqual(payload["app"], "editor-process")
+
     def test_ambiguous_launch_reports_the_competing_applications_and_windows(self) -> None:
         first = FakeNode(
             "Fixture",
@@ -343,7 +373,7 @@ class LinuxUiContractTests(unittest.TestCase):
             mock.patch.object(UI, "resolve_launch_token", return_value=(["fixture"], "Fixture")),
             mock.patch.object(UI, "load_atspi", return_value=FakeAtspi),
             mock.patch.object(UI, "desktop_root", return_value=root),
-            mock.patch.object(UI, "require_success", return_value=""),
+            mock.patch.object(UI, "require_success", return_value="") as run,
             self.assertRaises(UI.UiError) as raised,
         ):
             UI.cmd_launch(
@@ -353,6 +383,9 @@ class LinuxUiContractTests(unittest.TestCase):
                     timeout=1,
                 )
             )
+        overview, launch = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(overview[-3:], ["org.gnome.Shell", "OverviewActive", "<false>"])
+        self.assertEqual(launch[0], "systemd-run")
         self.assertEqual(raised.exception.code, "ambiguous_launch")
         candidates = raised.exception.details["candidates"]
         self.assertEqual([candidate["id"] for candidate in candidates], ["atspi:0/0", "atspi:0/1"])
@@ -543,6 +576,99 @@ class LinuxUiContractTests(unittest.TestCase):
         self.assertNotIn(secret, result.stdout)
         self.assertNotIn(secret, result.stderr)
 
+    def test_window_activation_without_keyboard_focus_never_sends_input(self) -> None:
+        window = UI.NodeRef(FakeNode("Target", "frame"), (0, 0))
+        target = (FakeAtspi, None, None, window)
+        for focus in ("", "43\n", "42\n43\n"):
+            with (
+                self.subTest(focus=focus),
+                mock.patch.object(UI, "selected_tree", return_value=target),
+                mock.patch.object(UI, "x11_window_id", return_value="42"),
+                mock.patch.object(UI, "require_success", return_value=focus) as run,
+            ):
+                with self.assertRaises(UI.UiError) as raised:
+                    UI.cmd_type(argparse.Namespace(clear=False, text="never-send"))
+                self.assertEqual(raised.exception.code, "window_focus_failed")
+                self.assertNotIn("never-send", repr(run.call_args_list))
+
+    def test_reused_password_path_must_still_point_to_a_visible_password(self) -> None:
+        field = FakeNode("Field", "text")
+        frame = FakeNode("Target", "frame", [field])
+        target = (FakeAtspi, FakeNode("Desktop", "desktop", [frame]), None, UI.NodeRef(frame, (0,)))
+        args = argparse.Namespace(element_id="atspi:0/0/0", require_password=True)
+        with (
+            mock.patch.object(UI, "selected_tree", return_value=target),
+            mock.patch.object(UI, "activate_window") as activate,
+            mock.patch.object(UI, "is_visible", return_value=False) as visible,
+        ):
+            for role, shown in [("text", True), ("password text", False)]:
+                field._role = role
+                visible.return_value = shown
+                with self.assertRaisesRegex(UI.UiError, "password"):
+                    UI.cmd_click(args)
+            activate.assert_not_called()
+
+    def test_guest_keyboard_uses_stdin_only_and_preserves_input_bytes(self) -> None:
+        helper = HELPER.with_name("type-secret.sh").read_text()
+        # Substitute only guest binaries. The marker is synthetic and exercises
+        # both whitespace and multibyte input without accessing a Keychain.
+        commands = """
+focus() { [[ "$*" == *--require-password* ]] && ! read -r unexpected; }
+keyboard() {
+    if [[ $1 == key ]]; then ! read -r unexpected; return; fi
+    [[ "$*" == "type --clearmodifiers --delay 1 --file -" ]] || exit 73
+    /bin/cat >&3
+}
+exec 3>&1
+"""
+        script = commands + helper.replace("/usr/local/bin/exuvia-linux-ui", "focus").replace("/usr/bin/xdotool", "keyboard")
+        self.assertNotIn('/usr/bin/printf', script)
+        marker = "  -λ $0 #\\  ".encode()
+        for data, code in [(marker + b"\n", 0), (b"\n", 13), (b"a\nb\n", 13), (b"\xff\n", 13)]:
+            with self.subTest(code=code):
+                result = subprocess.run(
+                    ["/bin/bash", "-c", script, "guest", "type", "app", "title", "atspi:0/1", "5", "6"],
+                    input=data, capture_output=True, check=False,
+                )
+                self.assertEqual((result.returncode, result.stdout), (code, marker if code == 0 else b""))
+
+    def test_editable_click_proves_focus_instead_of_invoking_default_action(self) -> None:
+        for role in ("entry", "password text", "text"):
+            field = FakeNode("Field", role)
+            field.get_action_iface = mock.Mock()
+            component = mock.Mock()
+            field.get_component_iface = lambda: component
+            field.clear_cache = mock.Mock()
+            frame = FakeNode("Target", "frame", [field])
+            root = FakeNode("Desktop", "desktop", [frame])
+            args = argparse.Namespace(element_id="atspi:0/0/0")
+            target = (FakeAtspi, root, None, UI.NodeRef(frame, (0,)))
+            with (
+                self.subTest(role=role),
+                mock.patch.object(UI, "selected_tree", return_value=target),
+                mock.patch.object(UI, "activate_window", return_value="42"),
+                mock.patch.object(UI, "require_success", return_value="42\n"),
+            ):
+                # GTK 4 can report the correct focused editor but reject
+                # GrabFocus for a control that already has the insertion point.
+                component.grab_focus.return_value = False
+                self.assertEqual(UI.cmd_click(args)["element_id"], args.element_id)
+                component.grab_focus.assert_not_called()
+                field.clear_cache.assert_called_once()
+                component.grab_focus.return_value = True
+                with mock.patch.object(UI, "state_contains", side_effect=[False, True]):
+                    self.assertEqual(UI.cmd_click(args)["element_id"], args.element_id)
+                component.grab_focus.assert_called_once()
+                for reported in (True, False):
+                    component.grab_focus.return_value = reported
+                    with (
+                        mock.patch.object(UI, "state_contains", return_value=False),
+                        mock.patch.object(UI.time, "sleep"),
+                        self.assertRaisesRegex(UI.UiError, "focus"),
+                    ):
+                        UI.cmd_click(args)
+                field.get_action_iface.assert_not_called()
+
     def test_type_and_scroll_return_only_normalized_action_metadata(self) -> None:
         window = UI.NodeRef(FakeNode("Fixture Window", "frame"), (0, 0))
         target = (FakeAtspi, FakeNode("Desktop", "desktop"), None, window)
@@ -566,6 +692,8 @@ class LinuxUiContractTests(unittest.TestCase):
 
         self.assertEqual(typed, {"action": "type", "value_omitted": True})
         self.assertNotIn("sensitive", json.dumps(typed))
+        self.assertIn(["xdotool", "type", "--clearmodifiers", "--delay", "1", "--file", "-"], calls)
+        self.assertNotIn("sensitive", repr(calls))
         self.assertEqual(scrolled, {"action": "scroll", "direction": "down", "amount": 3})
         self.assertEqual(activate.call_count, 2)
         self.assertIn(

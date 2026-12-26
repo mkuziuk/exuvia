@@ -6,13 +6,32 @@ import os
 from pathlib import Path
 import time
 
+from run import read_record, receipt, verify_record
+
+
+def progress(record):
+    """Project public milestones only, including while a guest is starting."""
+    session = receipt(record, 'session')
+    guest = receipt(session, 'guest')
+    application = receipt(record, 'application')
+    installed = receipt(application, 'installation')
+    launch = receipt(application, 'launch')
+    fields = {k: record[k] for k in (
+        'status', 'result_dir', 'execution_host', 'hypervisor', 'linux_x64', 'outcome', 'collected_at'
+    ) if k in record}
+    fields.update(architecture=guest.get('architecture'), ready_at=guest.get('ready_at'),
+                  artifact_architecture=installed.get('architecture'), installed_at=installed.get('installed_at'),
+                  x64_emulated_smoke=installed.get('x64_emulated'), app_launched_at=launch.get('launched_at'),
+                  finished_at=session.get('finished_at'))
+    return {k: v for k, v in fields.items() if isinstance(v, (str, bool))}
+
 
 def status(directory, count):
-    launch = json.loads((directory / 'launch.json').read_text())
+    launch, _ = read_record(directory / 'launch.json')
     process_file = directory / 'process.json'
-    process = json.loads(process_file.read_text()) if process_file.exists() else {}
+    process = read_record(process_file)[0] if process_file.exists() else {}
     launcher_file = directory / 'launcher.json'
-    launcher = json.loads(launcher_file.read_text()) if launcher_file.exists() else {}
+    launcher = read_record(launcher_file)[0] if launcher_file.exists() else {}
     worker_pid = process.get('worker_pid', launcher.get('worker_pid'))
     state = 'starting'
     if process.get('finished_at'):
@@ -27,42 +46,41 @@ def status(directory, count):
             state = 'unknown'
     value = {k: launch[k] for k in ('output_dir', 'platform', 'model', 'reasoning')}
     if launch['platform'] == 'linux':
-        value['linux_x64'] = launch.get('linux_x64', False)
+        value['linux_x64'] = launch.get('linux_x64')
     if launch.get('record_video'):
         value['record_video'] = True
     value.update(state=state, process=process)
+    record = None
     if 'run_id' in launch and 'state_dir' in launch:
         value.update(run_id=launch['run_id'], mode=launch.get('mode'))
         run = Path(launch['state_dir']) / 'runs' / launch['run_id'] / 'state.json'
         try:
-            record = json.loads(run.read_text())
-        except (FileNotFoundError, ValueError):
+            record, _ = read_record(run)
+        except (OSError, ValueError):
             # The executor may still be reserving and writing the initial run.
-            record = None
+            pass
         if isinstance(record, dict):
-            value['run'] = {k: record[k] for k in (
-                'status', 'result_dir', 'execution_host', 'hypervisor', 'architecture',
-                'linux_x64', 'artifact_architecture', 'x64_emulated_smoke', 'outcome',
-                'ready_at', 'installed_at', 'app_launched_at', 'collected_at', 'finished_at'
-            ) if k in record}
+            value['run'] = progress(record)
             video = record.get('video')
             if (launch.get('record_video') and isinstance(video, dict)
                     and video.get('status') in ('requested', 'recording', 'saved', 'omitted', 'failed')):
                 # Expose only recording progress and the fixed evidence path.
                 details = {'status': video['status']}
-                if (video['status'] == 'saved' and record.get('secret_bearing') is False
+                if (video['status'] == 'saved' and record.get('credentials') == {'status': 'unused'}
                         and video.get('path') == 'evidence/recording.mp4' and type(video.get('bytes')) is int):
                     details.update(path=video['path'], bytes=video['bytes'])
                 value['run']['video'] = details
     result = directory / 'result.json'
-    if state == 'completed' and result.is_file() and result.stat().st_size:
+    if state == 'completed':
         try:
-            data = json.loads(result.read_text())
-            if not isinstance(data, dict):
-                raise ValueError('Result must be an object')
+            data, digest = read_record(result)
+            if data.get('status') != process.get('verdict') or digest != process.get('result_sha256'):
+                raise ValueError('Result changed after verification')
+            if data['status'] in ('PASS', 'PASS_WITH_RETRY'):
+                verify_record(launch, data, record)
             value['result'] = {k: data.get(k) for k in ('status', 'summary', 'run_id', 'report_path', 'timeline_path')}
-        except ValueError:
-            value['result'] = 'not yet readable'
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            value['result_error'] = str(error)
     recent = []
     events = directory / 'codex.jsonl'
     if events.exists() and count:

@@ -12,7 +12,7 @@ Set-StrictMode -Version Latest
 
 $expectedWinAppVersion = '0.5.0'
 $expectedWinAppSha256 = '88735ce6c2582ac5fac6200194bf62467fdd72b44b2d230f3a4ed059fa79ee7d'
-$maclabRoot = 'C:\ProgramData\maclab'
+$exuviaRoot = 'C:\ProgramData\exuvia'
 $scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Windows x64 is required.' }
@@ -57,13 +57,13 @@ Set-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -Value `
     "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 Restart-Service -Name sshd
 
-New-Item -ItemType Directory -Path $maclabRoot -Force | Out-Null
-$extractRoot = Join-Path $env:TEMP ("maclab-winapp-" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $exuviaRoot -Force | Out-Null
+$extractRoot = Join-Path $env:TEMP ("exuvia-winapp-" + [Guid]::NewGuid().ToString('N'))
 try {
     Expand-Archive -LiteralPath $WinAppArchivePath -DestinationPath $extractRoot
     $winAppExe = Get-ChildItem -LiteralPath $extractRoot -Filter winapp.exe -File -Recurse | Select-Object -First 1
     if ($null -eq $winAppExe) { throw 'WinApp archive contains no winapp.exe.' }
-    Copy-Item -Path (Join-Path $winAppExe.Directory.FullName '*') -Destination $maclabRoot -Recurse -Force
+    Copy-Item -Path (Join-Path $winAppExe.Directory.FullName '*') -Destination $exuviaRoot -Recurse -Force
 } finally {
     if (Test-Path -LiteralPath $extractRoot) { Remove-Item -LiteralPath $extractRoot -Recurse -Force }
 }
@@ -78,10 +78,10 @@ $bundleFiles = @{
 foreach ($entry in $bundleFiles.GetEnumerator()) {
     $source = Join-Path $scriptRoot $entry.Key
     if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "Template bundle is missing $($entry.Key)." }
-    Copy-Item -LiteralPath $source -Destination (Join-Path $maclabRoot $entry.Value) -Force
+    Copy-Item -LiteralPath $source -Destination (Join-Path $exuviaRoot $entry.Value) -Force
 }
 
-$verificationAppRoot = Join-Path $maclabRoot 'runs\template\apps'
+$verificationAppRoot = Join-Path $exuviaRoot 'runs\template\apps'
 New-Item -ItemType Directory -Path $verificationAppRoot -Force | Out-Null
 Copy-Item -LiteralPath "$env:SystemRoot\System32\notepad.exe" `
     -Destination (Join-Path $verificationAppRoot 'notepad.exe') -Force
@@ -90,13 +90,13 @@ New-Item -ItemType Directory -Path $verificationMuiRoot -Force | Out-Null
 Copy-Item -LiteralPath "$env:SystemRoot\System32\en-US\notepad.exe.mui" `
     -Destination (Join-Path $verificationMuiRoot 'notepad.exe.mui') -Force
 
-$sharedProvisionRaw = & (Join-Path $maclabRoot 'provision-template.ps1') -AdminUser admin `
-    -ExpectedWinAppVersion $expectedWinAppVersion -MaclabDirectory $maclabRoot `
-    -TaskPath '\Maclab\' -TaskName 'Interactive'
+$sharedProvisionRaw = & (Join-Path $exuviaRoot 'provision-template.ps1') -AdminUser admin `
+    -ExpectedWinAppVersion $expectedWinAppVersion -ExuviaDirectory $exuviaRoot `
+    -TaskPath '\Exuvia\' -TaskName 'Interactive'
 $sharedProvisionSucceeded = $?
 if (-not $sharedProvisionSucceeded) { throw 'Shared Windows guest provisioning failed.' }
 $sharedProvision = (($sharedProvisionRaw | Out-String).Trim() | ConvertFrom-Json)
-if (-not [bool]$sharedProvision.success -or [string]$sharedProvision.task -ne '\Maclab\Interactive') {
+if (-not [bool]$sharedProvision.success -or [string]$sharedProvision.task -ne '\Exuvia\Interactive') {
     throw 'Shared Windows guest provisioning proof is incomplete.'
 }
 
@@ -125,9 +125,9 @@ New-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\P
     account = "$env:COMPUTERNAME\admin"
     winappVersion = $expectedWinAppVersion
     sshKeyOnly = $true
-    scheduledTask = '\Maclab\Interactive'
+    scheduledTask = '\Exuvia\Interactive'
     scheduledTaskLogonType = 'InteractiveToken'
-    namedPipe = 'maclab-interactive-v1'
+    namedPipe = 'exuvia-interactive-v1'
     displayRequired = '1440x900'
     next = 'Verify the KVM template before activation.'
 } | ConvertTo-Json -Depth 5

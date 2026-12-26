@@ -20,7 +20,7 @@ guest_architecture=$(dpkg --print-architecture)
 target=$guest_architecture
 if [[ ${3:-} == --linux-x64 ]]; then
   [[ "$guest_architecture" == arm64 ]] || blocked "Linux translation requires an ARM64 guest"
-  /usr/local/libexec/maclab/check-linux-x64 >/dev/null || blocked "Linux x64 translation is unavailable"
+  /usr/local/libexec/exuvia/check-linux-x64 >/dev/null || blocked "Linux x64 translation is unavailable"
   target=amd64
 fi
 
@@ -119,8 +119,8 @@ case "$artifact" in
     app_name=${app_name%.AppImage}
     app_name=${app_name%.appimage}
     [[ "$app_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || blocked "AppImage name is unsafe; pass --app-name with a safe name"
-    destination="/opt/maclab/apps/$app_name.AppImage"
-    sudo /usr/bin/install -d -m 0755 /opt/maclab/apps
+    destination="/opt/exuvia/apps/$app_name.AppImage"
+    sudo /usr/bin/install -d -m 0755 /opt/exuvia/apps
     sudo /usr/bin/install -m 0755 "$artifact" "$destination"
 
     printf 'INSTALLED_APP=exec:%s\n' "$destination"

@@ -1,11 +1,10 @@
 #!/bin/zsh
 set -euo pipefail
 
-typeset -gr MACLAB_HOME=${MACLAB_HOME:-${0:A:h:h:h:h}}
-source "$MACLAB_HOME/config/pins.zsh"
-: ${MACLAB_JQ_BIN:=/usr/bin/jq}
-source "$MACLAB_HOME/libexec/windows-provision.zsh"
-source "$MACLAB_HOME/libexec/windows-fusion.zsh"
+typeset -gr EXUVIA_HOME=${EXUVIA_HOME:-${0:A:h:h:h:h}}
+source "$EXUVIA_HOME/config/pins.zsh"
+: ${EXUVIA_JQ_BIN:=/usr/bin/jq}
+source "$EXUVIA_HOME/libexec/windows-fusion.zsh"
 
 action=${1:-}
 (( $# > 0 )) && shift
@@ -44,14 +43,14 @@ done
   exit 64
 }
 
-source "$MACLAB_HOME/libexec/state-dir.zsh"
-state_dir=$MACLAB_STATE_DIR
-config_dir=${MACLAB_CONFIG_DIR:-$HOME/.config/maclab}
-key=${MACLAB_SSH_KEY:-$config_dir/id_ed25519}
-downloads_dir="$MACLAB_HOME/.tools/downloads"
+source "$EXUVIA_HOME/libexec/state-dir.zsh"
+state_dir=$EXUVIA_STATE_DIR
+config_dir=${EXUVIA_CONFIG_DIR:-$HOME/.config/exuvia}
+key=${EXUVIA_SSH_KEY:-$config_dir/id_ed25519}
+downloads_dir="$EXUVIA_HOME/.tools/downloads"
 template_state_dir="$state_dir/template-windows"
 logs_dir="$template_state_dir/logs"
-known_hosts=${MACLAB_TEMPLATE_KNOWN_HOSTS:-$template_state_dir/known_hosts}
+known_hosts=${EXUVIA_TEMPLATE_KNOWN_HOSTS:-$template_state_dir/known_hosts}
 active_parent="$state_dir/active"
 active_dir="$active_parent/windows"
 command_lock="$template_state_dir/command-lock"
@@ -61,24 +60,26 @@ template_lock_owner='template:windows'
 reservation_claimed=false
 reservation_must_persist=false
 manifest="$state_dir/template-manifest-windows.json"
-template_vmx="$state_dir/$MACLAB_WINDOWS_TEMPLATE_RELATIVE_VMX"
+template_vmx="$state_dir/$EXUVIA_WINDOWS_TEMPLATE_RELATIVE_VMX"
 template_root="${template_vmx:h}"
 vmrun=""
 vmcli_bin=""
-bootstrap_host=${MACLAB_BOOTSTRAP_HOST_BIN:-$MACLAB_HOME/bin/bootstrap-host}
-windows_iso="$downloads_dir/$MACLAB_WINDOWS_ISO_FILENAME"
-winapp_archive="$downloads_dir/$MACLAB_WINAPP_ARM64_FILENAME"
+bootstrap_host=${EXUVIA_BOOTSTRAP_HOST_BIN:-$EXUVIA_HOME/bin/bootstrap-host}
+windows_iso="$downloads_dir/$EXUVIA_WINDOWS_ISO_FILENAME"
+winapp_archive="$downloads_dir/$EXUVIA_WINAPP_ARM64_FILENAME"
 probe_root=""
 probe_vmx=""
 staging_parent=""
 final_root=""
 final_vmx=""
 
-mkdir -p "$template_state_dir" "$logs_dir" "$active_parent"
-[[ ! -L "$template_state_dir" && ! -L "$logs_dir" && ! -L "$active_parent" ]] || {
+[[ ! -L "$template_state_dir" && ! -L "$logs_dir" && ! -L "$known_hosts" &&
+   ! -L "$active_parent" && ! -L "$active_dir" && ! -L "$active_dir/owner" &&
+   ! -L "$command_lock" && ! -L "$command_lock/owner" ]] || {
   print -u2 "BLOCKED: Windows template state paths must not be symlinks"
   exit 2
 }
+mkdir -p "$template_state_dir" "$logs_dir" "$active_parent"
 touch "$known_hosts"
 chmod 600 "$known_hosts"
 
@@ -88,16 +89,18 @@ need() {
 need /usr/bin/jq
 need /usr/bin/shasum
 need /usr/bin/stat
+need /usr/bin/ssh
 if [[ "$action" == prepare ]]; then
   need /usr/bin/hdiutil
+  need /usr/bin/uuidgen
+  need /usr/bin/perl
 else
-  need /usr/bin/ssh
   need /usr/bin/scp
 fi
 
 release_command_lock() {
   local owner=""
-  [[ "$command_claimed" == true ]] || return 0
+  [[ "$command_claimed" == true && ! -L "$command_lock" && ! -L "$command_lock/owner" ]] || return 0
   [[ -f "$command_lock/owner" ]] && owner=$(<"$command_lock/owner")
   if [[ -z "$owner" || "$owner" == "$command_owner" ]]; then
     /bin/rm -f "$command_lock/owner"
@@ -120,7 +123,8 @@ cleanup_probe() {
       fi
       probe_confirmed_stopped || return 1
       windows_fusion_clear_stopped_process "$probe_vmx" 10 >/dev/null 2>&1 || return 1
-      windows_fusion_close_window "$probe_vmx" >> "$logs_dir/probe-lifecycle.log" 2>&1 || true
+      windows_fusion_close_window "$probe_vmx" >> "$logs_dir/probe-lifecycle.log" 2>&1 ||
+        print -u2 'Warning: could not verify the stopped Fusion probe window closed.'
     fi
     process_output=$(windows_fusion_vmx_processes "$probe_vmx") || return 1
     [[ -z "$process_output" ]] || return 1
@@ -158,21 +162,49 @@ probe_confirmed_stopped() {
   [[ "$state" == off ]]
 }
 
+# A failed build stays in place. Never release its platform reservation while
+# the exact staging VM is still running, or if liveness cannot be proved.
+staging_confirmed_stopped() {
+  local stage=$1 vmx="$1/$EXUVIA_WINDOWS_TEMPLATE_NAME.vmwarevm/$EXUVIA_WINDOWS_TEMPLATE_NAME.vmx"
+  local processes power
+  [[ ! -L "$state_dir/templates" && ! -L "$state_dir/templates/windows" &&
+     ! -L "$stage" && ! -L "${vmx:h}" && ! -L "$vmx" ]] || return 1
+  processes=$(windows_fusion_vmx_processes "$vmx") || return 1
+  [[ -z "$processes" ]] || return 1
+  [[ -e "$vmx" ]] || return 0 # failure before VM creation
+  windows_fusion_app_running || return 1
+  power=$(windows_fusion_power_state "$vmx") || return 1
+  [[ "$power" == off ]]
+}
+
 cleanup_process() {
   local cleanup_ok=true
   cleanup_probe || {
     cleanup_ok=false
     print -u2 "BLOCKED: Windows full-clone probe cleanup was not proven; reservation retained"
   }
+  if [[ "$reservation_claimed" == true && -n "$staging_parent" ]] &&
+      ! staging_confirmed_stopped "$staging_parent"; then
+    reservation_must_persist=true
+    print -u2 "BLOCKED: Windows staging shutdown was not proven; reservation retained"
+  fi
   if [[ "$reservation_claimed" == true && "$reservation_must_persist" != true && "$cleanup_ok" == true ]]; then
     release_template_reservation
   fi
   release_command_lock
 }
-trap cleanup_process EXIT INT TERM
+trap cleanup_process EXIT
+# zsh can skip EXIT on an implicit errexit inside a function.
+trap '(( ZSH_SUBSHELL )) || { trap - EXIT ZERR; cleanup_process || true; }' ZERR
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 claim_template_lock() {
-  local owner=""
+  local owner="" stage
+  # A fresh stage uses this same state root. Prove ps can represent the
+  # configured paths before starting a VM whose exit we could not verify.
+  windows_fusion_vmx_processes "$template_vmx" >/dev/null || exit 2
   if ! /bin/mkdir "$command_lock" 2>/dev/null; then
     [[ -f "$command_lock/owner" ]] && owner=$(<"$command_lock/owner") || owner=unknown
     print -u2 -r -- "BLOCKED: Windows template maintenance is already owned by $owner"
@@ -185,18 +217,25 @@ claim_template_lock() {
     print -r -- "$template_lock_owner" > "$active_dir/owner"
     reservation_claimed=true
   else
-    [[ -f "$active_dir/owner" ]] && owner=$(<"$active_dir/owner")
+    [[ ! -L "$active_parent" && ! -L "$active_dir" && ! -L "$active_dir/owner" && -f "$active_dir/owner" ]] && owner=$(<"$active_dir/owner")
     [[ "$owner" == "$template_lock_owner" ]] || {
       print -u2 -r -- "BLOCKED: Exuvia run ${owner:-unknown} owns the Windows VM lock"
       exit 2
     }
     reservation_claimed=true
   fi
+  for stage in "$state_dir/templates/windows"/.staging-*(N); do
+    staging_confirmed_stopped "$stage" || {
+      reservation_must_persist=true
+      print -u2 -r -- "BLOCKED: cannot prove the previous Windows stage is off at $stage; reservation retained"
+      exit 2
+    }
+  done
 }
 
 release_template_reservation() {
   local owner=""
-  [[ -f "$active_dir/owner" ]] && owner=$(<"$active_dir/owner")
+  [[ ! -L "$active_parent" && ! -L "$active_dir" && ! -L "$active_dir/owner" && -f "$active_dir/owner" ]] && owner=$(<"$active_dir/owner")
   if [[ "$owner" == "$template_lock_owner" ]]; then
     /bin/rm -f "$active_dir/owner"
     /bin/rmdir "$active_dir" 2>/dev/null || true
@@ -222,7 +261,7 @@ verify_input() {
 }
 
 validate_template_vmx() {
-  local expected="$state_dir/templates/windows/$MACLAB_WINDOWS_TEMPLATE_NAME.vmwarevm/$MACLAB_WINDOWS_TEMPLATE_NAME.vmx"
+  local expected="$state_dir/templates/windows/$EXUVIA_WINDOWS_TEMPLATE_NAME.vmwarevm/$EXUVIA_WINDOWS_TEMPLATE_NAME.vmx"
   [[ "$template_vmx" == "$expected" ]] || { print -u2 "BLOCKED: Windows template VMX path drifted"; exit 2; }
   [[ ! -L "$state_dir/templates" && ! -L "$state_dir/templates/windows" && \
      ! -L "$template_root" && ! -L "$template_vmx" ]] || {
@@ -230,10 +269,6 @@ validate_template_vmx() {
     exit 2
   }
   [[ -f "$template_vmx" ]] || { print -u2 -r -- "BLOCKED: Windows template VMX is missing: $template_vmx"; exit 2; }
-}
-
-snapshot_exists() {
-  windows_fusion_snapshot_uid "$template_vmx" "$MACLAB_WINDOWS_TEMPLATE_SNAPSHOT" >/dev/null
 }
 
 template_is_running() {
@@ -314,25 +349,27 @@ build_tools_iso() {
   /bin/cp "$key.pub" "$staging/id_ed25519.pub"
   # Windows Setup scans every attached volume's root for autounattend.xml, so
   # the answer file rides the same ISO as the payload it invokes.
-  /bin/cp "$MACLAB_HOME/libexec/template/windows/autounattend.xml" "$staging/"
-  /bin/cp "$MACLAB_HOME/libexec/template/windows/autounattend-provision.ps1" "$staging/"
-  /bin/cp "$winapp_archive" "$staging/$MACLAB_WINAPP_ARM64_FILENAME"
-  /bin/cp "$MACLAB_HOME/libexec/template/windows/prepare-guest.ps1" "$staging/"
-  /bin/cp "$MACLAB_HOME/libexec/template/windows/verify-template.ps1" "$staging/"
-  /bin/cp "$MACLAB_HOME/libexec/guest/windows/bridge-client.ps1" "$staging/"
-  /bin/cp "$MACLAB_HOME/libexec/guest/windows/interactive-runner.ps1" "$staging/"
-  /bin/cp "$MACLAB_HOME/libexec/guest/windows/install-artifact.ps1" "$staging/"
-  /bin/cp "$MACLAB_HOME/libexec/guest/windows/provision-template.ps1" "$staging/guest-provision-template.ps1"
+  /bin/cp "$EXUVIA_HOME/libexec/template/windows/autounattend.xml" "$staging/"
+  /bin/cp "$EXUVIA_HOME/libexec/template/windows/autounattend-provision.ps1" "$staging/"
+  /bin/cp "$EXUVIA_HOME/libexec/template/windows/service-windows.ps1" "$staging/"
+  /bin/cp "$winapp_archive" "$staging/$EXUVIA_WINAPP_ARM64_FILENAME"
+  /bin/cp "$EXUVIA_HOME/libexec/template/windows/prepare-guest.ps1" "$staging/"
+  /bin/cp "$EXUVIA_HOME/libexec/template/windows/verify-template.ps1" "$staging/"
+  /bin/cp "$EXUVIA_HOME/libexec/guest/windows/bridge-client.ps1" "$staging/"
+  /bin/cp "$EXUVIA_HOME/libexec/guest/windows/interactive-runner.ps1" "$staging/"
+  /bin/cp "$EXUVIA_HOME/libexec/guest/windows/install-artifact.ps1" "$staging/"
+  /bin/cp "$EXUVIA_HOME/libexec/guest/windows/provision-template.ps1" "$staging/guest-provision-template.ps1"
   /usr/bin/jq -n \
-    --arg schema "$MACLAB_WINDOWS_PROVISION_SCHEMA" \
-    --arg winapp_version "$MACLAB_WINAPP_VERSION" \
-    --arg winapp_sha256 "$MACLAB_WINAPP_ARM64_SHA256" \
+    --arg schema "$EXUVIA_WINDOWS_PROVISION_SCHEMA" \
+    --arg build_id "$build_id" --arg iso_build "$EXUVIA_WINDOWS_ISO_BUILD" \
+    --arg winapp_version "$EXUVIA_WINAPP_VERSION" \
+    --arg winapp_sha256 "$EXUVIA_WINAPP_ARM64_SHA256" \
     --arg public_key_sha256 "$(sha256 "$key.pub")" \
     --arg provision_sha256 "$(windows_provision_payload_sha256)" \
-    '{schema:$schema,winapp_version:$winapp_version,winapp_sha256:$winapp_sha256,public_key_sha256:$public_key_sha256,provision_sha256:$provision_sha256}' \
+    '{schema:$schema,build_id:$build_id,iso_build:$iso_build,winapp_version:$winapp_version,winapp_sha256:$winapp_sha256,public_key_sha256:$public_key_sha256,provision_sha256:$provision_sha256}' \
     > "$staging/bundle-manifest.json"
   /bin/rm -f "$partial"
-  /usr/bin/hdiutil makehybrid -quiet -iso -joliet -default-volume-name MACLAB_WIN_TOOLS \
+  /usr/bin/hdiutil makehybrid -quiet -iso -joliet -default-volume-name EXUVIA_WIN_TOOLS \
     -o "$partial" "$staging"
   [[ -s "$partial" ]] || { print -u2 "BLOCKED: Windows tools ISO was not created"; exit 2; }
   /bin/mv "$partial" "$output"
@@ -366,7 +403,7 @@ prepare_staging() {
   # new build must not start beside it and guess which is which.
   existing=("$parent"/.staging-*(N))
   (( ${#existing} == 0 )) || {
-    print -u2 -r -- "BLOCKED: an unfinished Windows template build is staged at ${existing[1]}; remove it before starting another"
+    print -u2 -r -- "BLOCKED: an unfinished Windows template build is staged at ${existing[1]}; preserve it and the logs for diagnosis"
     exit 2
   }
   staging_parent="$parent/.staging-$(date -u +%Y%m%dT%H%M%SZ)-$$"
@@ -404,7 +441,8 @@ activate_staging() {
   # Close the console opened by start_and_prove_running before the staging
   # path disappears. The existing live template can have the same title.
   if [[ $(windows_fusion_power_state "$template_vmx") == off ]]; then
-    windows_fusion_close_window "$template_vmx" >> "$logs_dir/build.log" 2>&1 || true
+    windows_fusion_close_window "$template_vmx" >> "$logs_dir/build.log" 2>&1 ||
+      print -u2 'Warning: could not verify the stopped Fusion staging window closed.'
   fi
   if [[ -e "$final_root" ]]; then
     retired="$state_dir/template-retired/windows/$(date -u +%Y%m%dT%H%M%SZ)-$$"
@@ -437,9 +475,13 @@ activate_staging() {
 }
 
 prepare() {
+  local build_id previous_ubr=0
   claim_template_lock
   if [[ "$replace" == true ]]; then
     [[ -f "$manifest" ]] || { print -u2 "BLOCKED: --replace requires the existing Windows template manifest"; exit 2; }
+    previous_ubr=$(/usr/bin/jq -er --arg build "${EXUVIA_WINDOWS_ISO_BUILD%.*}" '
+      .guest.windows | select(.currentBuild == $build) | .ubr | select(type == "number" and . >= 0 and . == floor)
+    ' "$manifest") || { print -u2 "BLOCKED: cannot establish the previous Windows update level"; exit 2; }
   else
     [[ ! -f "$manifest" ]] || { print -u2 "BLOCKED: finalized Windows template manifest already exists; use --replace to rebuild it"; exit 2; }
   fi
@@ -450,9 +492,9 @@ prepare() {
     print -u2 "BLOCKED: the VMware Fusion application is not running; vmcli reports a live VM as 'off' and cannot capture its console without it"
     exit 2
   }
-  verify_input "$windows_iso" "$MACLAB_WINDOWS_ISO_SHA256" "$MACLAB_WINDOWS_ISO_SIZE"
-  verify_input "$winapp_archive" "$MACLAB_WINAPP_ARM64_SHA256" "$MACLAB_WINAPP_ARM64_SIZE"
-  [[ -f "$key.pub" ]] || { print -u2 "BLOCKED: dedicated SSH public key is missing"; exit 2; }
+  verify_input "$windows_iso" "$EXUVIA_WINDOWS_ISO_SHA256" "$EXUVIA_WINDOWS_ISO_SIZE"
+  verify_input "$winapp_archive" "$EXUVIA_WINAPP_ARM64_SHA256" "$EXUVIA_WINAPP_ARM64_SIZE"
+  [[ -f "$key" && -f "$key.pub" ]] || { print -u2 "BLOCKED: dedicated SSH key pair is missing"; exit 2; }
   if [[ -e "$template_vmx" ]]; then
     [[ "$replace" == true ]] || {
       print -u2 -r -- "BLOCKED: a Windows template VM already exists at $template_vmx; use --replace to rebuild it"
@@ -466,6 +508,7 @@ prepare() {
       (( running_status == 1 )) || { print -u2 "BLOCKED: Fusion VM inventory could not be read"; exit 2; }
     fi
   fi
+  build_id=$(/usr/bin/uuidgen)
   prepare_staging
   tools_iso=$(build_tools_iso)
 
@@ -478,10 +521,7 @@ prepare() {
   build_start_epoch=$(date +%s)
   start_and_prove_running || exit 2
 
-  # The guest drives itself: Setup runs unattended, VMware Tools installs, the
-  # provisioning driver runs across a reboot and then powers the machine off.
-  # Its own shutdown is the completion signal, so the host waits for that rather
-  # than for anything on the console.
+  # Require both a fresh provisioning and servicing receipt and a clean stop.
   await_guest_shutdown "$build_start_epoch" || {
     print -u2 "BLOCKED: the unattended Windows build did not complete and power itself off"
     exit 2
@@ -490,10 +530,10 @@ prepare() {
 
   detach_build_media
 
-  "$vmcli_bin" "$template_vmx" Snapshot Take "$MACLAB_WINDOWS_TEMPLATE_SNAPSHOT" \
+  "$vmcli_bin" "$template_vmx" Snapshot Take "$EXUVIA_WINDOWS_TEMPLATE_SNAPSHOT" \
     >> "$logs_dir/build.log" 2>&1 \
     || { print -u2 "BLOCKED: the clean Windows snapshot could not be created"; exit 2; }
-  snapshot_uid=$(windows_fusion_snapshot_uid "$template_vmx" "$MACLAB_WINDOWS_TEMPLATE_SNAPSHOT") \
+  snapshot_uid=$(windows_fusion_snapshot_uid "$template_vmx" "$EXUVIA_WINDOWS_TEMPLATE_SNAPSHOT") \
     || { print -u2 "BLOCKED: the new clean Windows snapshot could not be resolved"; exit 2; }
 
   # Everything above happened beside the live template. Only now, with a guest
@@ -504,21 +544,11 @@ prepare() {
   release_template_lock
   print -r -- "PASS: Windows template built unattended"
   print -r -- "TEMPLATE_VMX=$template_vmx"
-  print -r -- "SNAPSHOT=$MACLAB_WINDOWS_TEMPLATE_SNAPSHOT"
+  print -r -- "SNAPSHOT=$EXUVIA_WINDOWS_TEMPLATE_SNAPSHOT"
   print -r -- "SNAPSHOT_UID=$snapshot_uid"
-  print -r -- "Then run: $MACLAB_HOME/bin/exuvia template verify --platform windows"
-}
-
-# The build path talks to vmcli directly rather than through
-# windows_fusion_vmcli. The VM it builds has no encryption, so there is no
-# password to stream, and routing through the encrypted-VM helper would make a
-# locked Keychain able to fail a build that does not depend on it.
-build_power_state() {
-  local output count
-  output=$("$vmcli_bin" "$template_vmx" Power query 2>/dev/null) || return 2
-  count=$(print -r -- "$output" | /usr/bin/grep -Ec '^PowerState: (on|off)$' || true)
-  [[ "$count" == 1 ]] || return 2
-  print -r -- "$output" | /usr/bin/sed -nE 's/^PowerState: (on|off)$/\1/p'
+  local verify_command="$EXUVIA_HOME/bin/exuvia template verify --platform windows"
+  [[ "$replace" != true ]] || verify_command+=" --replace"
+  print -r -- "Then run: $verify_command"
 }
 
 # Starts the template VM through the Fusion application and proves it registered.
@@ -555,7 +585,7 @@ start_and_prove_running() {
   # sampling once.
   deadline=$(( SECONDS + 120 ))
   while (( SECONDS < deadline )); do
-    if [[ $(build_power_state) == on ]]; then
+    if [[ $(windows_fusion_power_state "$template_vmx") == on ]]; then
       print -r -- "STARTED=running and registered with Fusion"
       return 0
     fi
@@ -572,6 +602,33 @@ await_vmx_process_started() {
     /bin/sleep 5
   done
   return 1
+}
+
+# Accept exactly one completed servicing pass for this tools ISO. Keep the LTSC
+# release, advance beyond the pinned media and never downgrade a replacement.
+windows_update_receipt() {
+  /usr/bin/jq -ces --arg id "$1" --arg iso "$EXUVIA_WINDOWS_ISO_BUILD" --argjson previous "$2" '
+    def count: type == "number" and . >= 0 and . == floor;
+    select(length == 1) | .[0] |
+    select(.stage == "2" and .state == "provisioned" and .build_id == $id and ($id | length > 0)) |
+    .servicing |
+    select(.source == "Windows Update" and .pending == 0 and .rebootRequired == false
+      and .currentBuild == ($iso | split(".")[0])
+      and (.ubr | count) and .ubr > ($iso | split(".")[1] | tonumber) and .ubr >= $previous
+      and (.edition | type == "string" and length > 0)
+      and (.checkedAt | type == "string" and length > 0)
+      and (.installed | count) and (.restarts | count and . <= 6)
+      and (.scans | count and . > 0 and . <= 16)) |
+    {source,edition,currentBuild,ubr,installed,restarts,scans,pending,rebootRequired,checkedAt,build_id:$id}'
+}
+
+# Bound each command independently. A guest may restart between lease discovery
+# and SSH. Retain the host key under the unique build ID across address changes.
+build_ssh() {
+  /usr/bin/perl -e 'alarm 15; exec @ARGV or exit 127' /usr/bin/ssh -F /dev/null -n -i "$key" \
+    -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o PreferredAuthentications=publickey \
+    -o ConnectTimeout=5 -o HostKeyAlias="exuvia-build-$build_id" -o UserKnownHostsFile="$known_hosts" \
+    -o StrictHostKeyChecking=accept-new "admin@$1" "$2" 2>> "$logs_dir/build-ssh.log"
 }
 
 # Waits for the guest to power itself off. The build reboots at least twice on
@@ -592,13 +649,15 @@ await_vmx_process_started() {
 # only evidence is a timeout, which says nothing about the cause.
 await_guest_shutdown() {
   local started_at=$1
-  local deadline=$(( SECONDS + ${MACLAB_WINDOWS_BUILD_TIMEOUT_SECONDS:-5400} ))
+  local deadline=$(( SECONDS + ${EXUVIA_WINDOWS_BUILD_TIMEOUT_SECONDS:-9000} ))
   local shots="$logs_dir/build-console"
   local running stable=0 poll=0 observed_lease=false display_pinned=false mac="" identity shot_count=0
+  local processes ip progress phase receipt="" candidate
   mkdir -p "$shots"
   while (( SECONDS < deadline )); do
     poll=$(( poll + 1 ))
-    if [[ -n $(windows_fusion_vmx_processes "$template_vmx") ]]; then
+    processes=$(windows_fusion_vmx_processes "$template_vmx") || return 1
+    if [[ -n "$processes" ]]; then
       running=yes
     else
       running=no
@@ -616,10 +675,31 @@ await_guest_shutdown() {
     if [[ -z "$mac" ]] && identity=$(windows_fusion_vmx_identity "$template_vmx" 2>/dev/null); then
       IFS=$'\t' read -r mac _ <<< "$identity"
     fi
-    if [[ "$observed_lease" != true && -n "$mac" ]] \
-      && windows_fusion_lease_ip "$mac" "$started_at" >/dev/null 2>&1; then
-      observed_lease=true
-      print -r -- "BUILD_NETWORK_UP=guest took a DHCP lease; VMware Tools is installed"
+    if [[ "$running" == yes && -n "$mac" && -z "$receipt" ]] \
+      && ip=$(windows_fusion_lease_ip "$mac" "$started_at" 2>/dev/null); then
+      if [[ "$observed_lease" != true ]]; then
+        observed_lease=true
+        print -r -- "BUILD_NETWORK_UP=guest took a DHCP lease; VMware Tools is installed"
+      fi
+      if progress=$(build_ssh "$ip" "Get-Content -LiteralPath 'C:/ProgramData/exuvia/windows-update.json' -Raw -ErrorAction Stop") \
+        && phase=$(/usr/bin/jq -er --arg id "$build_id" 'select(.build_id == $id) | .state' <<< "$progress" 2>/dev/null); then
+        print -r -- "BUILD_SERVICING=$(/usr/bin/jq -ac '{state,detail}' <<< "$progress")"
+        case "$phase" in
+          failed) print -u2 "BLOCKED: Windows provisioning or servicing failed in staging"; return 1 ;;
+          waiting-for-display) display_pinned=false ;;
+          provisioned)
+            candidate=$(windows_update_receipt "$build_id" "$previous_ubr" <<< "$progress") || {
+              print -u2 "BLOCKED: incomplete Windows Update receipt or Windows version regression"
+              return 1
+            }
+            if [[ "$display_pinned" == true ]] && build_ssh "$ip" \
+                "Set-Content -LiteralPath 'C:/Windows/Temp/exuvia-serviced-$build_id' -Value 'ok' -ErrorAction Stop"; then
+              receipt=$candidate
+              print -r -- "BUILD_WINDOWS_UPDATE=$receipt"
+            fi
+            ;;
+        esac
+      fi
     fi
     # The pinned display can only be set from the host: the Tools resolution
     # plugin answers `vmcli MKS SetGuestResolution` but ignores the in-guest
@@ -629,9 +709,9 @@ await_guest_shutdown() {
     # persists the mode, so once it takes it is captured by the snapshot.
     if [[ "$observed_lease" == true && "$display_pinned" != true ]]; then
       if "$vmcli_bin" "$template_vmx" MKS SetGuestResolution \
-          "${MACLAB_WINDOWS_DISPLAY%x*}" "${MACLAB_WINDOWS_DISPLAY#*x}" >> "$logs_dir/build.log" 2>&1; then
+          "${EXUVIA_WINDOWS_DISPLAY%x*}" "${EXUVIA_WINDOWS_DISPLAY#*x}" >> "$logs_dir/build.log" 2>&1; then
         display_pinned=true
-        print -r -- "BUILD_DISPLAY_PINNED=$MACLAB_WINDOWS_DISPLAY"
+        print -r -- "BUILD_DISPLAY_PINNED=$EXUVIA_WINDOWS_DISPLAY"
       fi
     fi
     print -r -- "BUILD_POLL=$poll RUNNING=$running NETWORK_SEEN=$observed_lease FRAMES=$shot_count ELAPSED=${SECONDS}s"
@@ -652,10 +732,19 @@ await_guest_shutdown() {
         # image through here just moves the failure to `verify`, where it costs
         # another full build to learn the same thing.
         [[ "$display_pinned" == true ]] || {
-          print -u2 "BLOCKED: the Windows template guest powered off before its display was pinned to $MACLAB_WINDOWS_DISPLAY"
+          print -u2 "BLOCKED: the Windows template guest powered off before its display was pinned to $EXUVIA_WINDOWS_DISPLAY"
           print -u2 -r -- "BUILD_CONSOLE_FRAMES=$shots ($shot_count captured)"
           return 1
         }
+        [[ -n "$receipt" ]] || {
+          print -u2 "BLOCKED: Windows powered off without a verified Windows Update receipt"
+          return 1
+        }
+        windows_fusion_app_running && [[ $(windows_fusion_power_state "$template_vmx") == off ]] || {
+          print -u2 "BLOCKED: Fusion could not confirm the serviced Windows VM is powered off"
+          return 1
+        }
+        ( setopt noclobber; print -r -- "$receipt" > "$template_root/windows-update.json" ) || return 1
         print -r -- "BUILD_CONSOLE_FRAMES=$shots ($shot_count captured)"
         return 0
       fi
@@ -713,18 +802,18 @@ detach_build_media() {
 # Keychain password into every clone, power and snapshot call. Windows 11
 # enforces TPM only during setup, and the answer file bypasses that check.
 write_template_vmx() {
-  local boot_iso=$1 maclab_iso=$2 vmware_iso=$3
+  local boot_iso=$1 exuvia_iso=$2 vmware_iso=$3
   "$vmcli_bin" Disk Create -f "$template_root/Virtual Disk.vmdk" -a lsilogic \
-    -s "${MACLAB_WINDOWS_TEMPLATE_DISK_SIZE:-64GB}" -t 1 >> "$logs_dir/build.log" 2>&1 \
+    -s "${EXUVIA_WINDOWS_TEMPLATE_DISK_SIZE:-64GB}" -t 1 >> "$logs_dir/build.log" 2>&1 \
     || { print -u2 "BLOCKED: the Windows template disk could not be created"; exit 2; }
   cat > "$template_vmx" <<VMXEOF
 .encoding = "UTF-8"
 config.version = "8"
 virtualHW.version = "22"
-displayName = "$MACLAB_WINDOWS_TEMPLATE_NAME"
+displayName = "$EXUVIA_WINDOWS_TEMPLATE_NAME"
 guestOS = "arm-windows11-64"
 firmware = "efi"
-nvram = "$MACLAB_WINDOWS_TEMPLATE_NAME.nvram"
+nvram = "$EXUVIA_WINDOWS_TEMPLATE_NAME.nvram"
 bios.bootOrder = "hdd,cdrom"
 bios.hddOrder = "nvme0:0"
 numvcpus = "4"
@@ -761,7 +850,7 @@ sata0:0.fileName = "$boot_iso"
 sata0:0.startConnected = "TRUE"
 sata0:1.present = "TRUE"
 sata0:1.deviceType = "cdrom-image"
-sata0:1.fileName = "$maclab_iso"
+sata0:1.fileName = "$exuvia_iso"
 sata0:1.startConnected = "TRUE"
 sata0:2.present = "TRUE"
 sata0:2.deviceType = "cdrom-image"
@@ -781,7 +870,26 @@ VMXEOF
   [[ -f "$template_vmx" ]] || { print -u2 "BLOCKED: the Windows template VMX was not written"; exit 2; }
 }
 
+# The elevated local provisioning task checks WUA. An OpenSSH logon can be
+# denied access to that COM class. Read both servicing keys on the clone and
+# return no receipt if a key cannot be inspected or a restart is pending.
+clone_update_check() {
+  /usr/bin/tr '\n' ' ' <<'CHECK'
+try {
+  $ErrorActionPreference = 'Stop';
+  $wu = Get-Item -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update';
+  $cbs = Get-Item -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing';
+  if (($wu.GetSubKeyNames() -contains 'RebootRequired') -or ($cbs.GetSubKeyNames() -contains 'RebootPending')) {
+    throw 'Windows servicing still requires a reboot';
+  };
+  Get-Content -LiteralPath 'C:/ProgramData/exuvia/windows-update.json' -Raw;
+} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
+CHECK
+}
+
 verify() {
+  local receipt_file="$template_root/windows-update.json" servicing build_id
+  local -a ssh_options
   claim_template_lock
   if [[ "$replace" == true ]]; then
     [[ -f "$manifest" ]] \
@@ -796,9 +904,9 @@ verify() {
   vmrun=$(windows_fusion_vmrun_bin) || exit $?
   windows_fusion_vmcli_bin >/dev/null || exit $?
   validate_template_vmx
-  verify_input "$windows_iso" "$MACLAB_WINDOWS_ISO_SHA256" "$MACLAB_WINDOWS_ISO_SIZE"
-  verify_input "$winapp_archive" "$MACLAB_WINAPP_ARM64_SHA256" "$MACLAB_WINAPP_ARM64_SIZE"
-  snapshot_uid=$(windows_fusion_snapshot_uid "$template_vmx" "$MACLAB_WINDOWS_TEMPLATE_SNAPSHOT") \
+  verify_input "$windows_iso" "$EXUVIA_WINDOWS_ISO_SHA256" "$EXUVIA_WINDOWS_ISO_SIZE"
+  verify_input "$winapp_archive" "$EXUVIA_WINAPP_ARM64_SHA256" "$EXUVIA_WINAPP_ARM64_SIZE"
+  snapshot_uid=$(windows_fusion_snapshot_uid "$template_vmx" "$EXUVIA_WINDOWS_TEMPLATE_SNAPSHOT") \
     || { print -u2 "BLOCKED: pinned clean Windows snapshot is missing or inaccessible"; exit 2; }
   if [[ "$refresh" == true ]]; then
     # --refresh re-proves the image already recorded, so the snapshot identity
@@ -823,6 +931,19 @@ verify() {
     (( template_running_status == 1 )) || { print -u2 "BLOCKED: Fusion VM inventory could not be read"; exit 2; }
   fi
 
+  # The full clone must use the exact host key learned during this build.
+  [[ -f "$receipt_file" && ! -L "$receipt_file" ]] || {
+    print -u2 "BLOCKED: Windows template servicing receipt is missing or unsafe"
+    exit 2
+  }
+  build_id=$(/usr/bin/jq -ers '
+    select(length == 1) | .[0].build_id |
+    select(type == "string" and length == 36 and test("^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$"))
+  ' "$receipt_file") || { print -u2 "BLOCKED: Windows template build identity is invalid"; exit 2; }
+  ssh_options=(-i "$key" -o BatchMode=yes -o ConnectTimeout=8 -o UserKnownHostsFile="$known_hosts" \
+    -F /dev/null -o IdentitiesOnly=yes -o IdentityAgent=none -o PreferredAuthentications=publickey \
+    -o HostKeyAlias="exuvia-build-$build_id" -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes)
+
   mkdir -p "$template_state_dir/probes"
   [[ ! -L "$template_state_dir/probes" ]] || {
     print -u2 "BLOCKED: Windows template probe directory must not be a symlink"
@@ -834,12 +955,12 @@ verify() {
     exit 2
   }
   probe_root="$template_state_dir/probes/probe-$$"
-  probe_vmx="$probe_root/maclab-windows-probe-$$.vmx"
+  probe_vmx="$probe_root/exuvia-windows-probe-$$.vmx"
   mkdir "$probe_root"
   clone_log="$logs_dir/full-clone-probe.log"
   if ! windows_fusion_vmcli "$template_vmx" Snapshot Clone "$snapshot_uid" "$probe_vmx" \
-      "maclab-windows-probe-$$" > "$clone_log" 2>&1; then
-    print -u2 "BLOCKED: Fusion could not create the Keychain-authorized full-clone probe"
+      "exuvia-windows-probe-$$" > "$clone_log" 2>&1; then
+    print -u2 "BLOCKED: Fusion could not create the full-clone probe"
     exit 2
   fi
   [[ -f "$probe_vmx" ]] || { print -u2 "BLOCKED: Fusion reported clone success without a probe VMX"; exit 2; }
@@ -856,8 +977,6 @@ verify() {
     /bin/sleep 2
   done
 
-  ssh_options=(-i "$key" -o BatchMode=yes -o ConnectTimeout=8 \
-    -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$known_hosts")
   deadline=$(( SECONDS + 300 ))
   until /usr/bin/ssh "${ssh_options[@]}" "admin@$ip" cmd.exe /d /c exit 0 >/dev/null 2>&1; do
     (( SECONDS < deadline )) || { print -u2 "BLOCKED: key-only Windows SSH did not become ready"; exit 2; }
@@ -867,25 +986,25 @@ verify() {
   # Template verification deliberately does not stage run-time helpers. It
   # proves the image exactly as built; `up` proves the helpers it ships. Staging
   # them here also could not work: verify-template.ps1 names the baked
-  # C:\ProgramData\maclab\bridge-client.ps1, and an OpenSSH session cannot
+  # C:\ProgramData\exuvia\bridge-client.ps1, and an OpenSSH session cannot
   # overwrite files the elevated provisioner created there.
   guest_json="$logs_dir/guest-verification.json"
   /usr/bin/scp "${ssh_options[@]}" -- \
-    "$MACLAB_HOME/libexec/template/windows/verify-template.ps1" \
-    "admin@$ip:/C:/Windows/Temp/maclab-verify-template.ps1" || {
+    "$EXUVIA_HOME/libexec/template/windows/verify-template.ps1" \
+    "admin@$ip:/C:/Windows/Temp/exuvia-verify-template.ps1" || {
       print -u2 "BLOCKED: current Windows template verifier could not be staged"
       exit 2
     }
   /usr/bin/ssh "${ssh_options[@]}" "admin@$ip" powershell.exe -NoLogo -NoProfile -NonInteractive \
-    -ExecutionPolicy Bypass -File C:/Windows/Temp/maclab-verify-template.ps1 \
+    -ExecutionPolicy Bypass -File C:/Windows/Temp/exuvia-verify-template.ps1 \
     > "$guest_json" 2> "$logs_dir/guest-verification.stderr.log" || {
       print -u2 "BLOCKED: Windows interactive template verification failed"
       exit 2
     }
   /usr/bin/jq -e \
-    --argjson width "${MACLAB_WINDOWS_DISPLAY%x*}" \
-    --argjson height "${MACLAB_WINDOWS_DISPLAY#*x}" \
-    --arg version "$MACLAB_WINAPP_VERSION" '
+    --argjson width "${EXUVIA_WINDOWS_DISPLAY%x*}" \
+    --argjson height "${EXUVIA_WINDOWS_DISPLAY#*x}" \
+    --arg version "$EXUVIA_WINAPP_VERSION" '
       .success == true
       and .architecture == "ARM64"
       and .winappVersion == $version
@@ -907,11 +1026,21 @@ verify() {
     ' "$guest_json" >/dev/null || { print -u2 "BLOCKED: Windows guest verification JSON is incomplete or drifted"; exit 2; }
 
   /usr/bin/scp "${ssh_options[@]}" -- \
-    "admin@$ip:/C:/Windows/Temp/maclab-template-notepad.png" "$logs_dir/notepad.png" || {
+    "admin@$ip:/C:/Windows/Temp/exuvia-template-notepad.png" "$logs_dir/notepad.png" || {
       print -u2 "BLOCKED: Windows WinApp proof screenshot could not be pulled"
       exit 2
     }
   [[ -s "$logs_dir/notepad.png" ]] || { print -u2 "BLOCKED: Windows WinApp proof screenshot is empty"; exit 2; }
+
+  # Match the signed-in guest's actual build to its pre-snapshot receipt.
+  servicing=$(/usr/bin/ssh "${ssh_options[@]}" "admin@$ip" "$(clone_update_check)" \
+    | windows_update_receipt "$build_id" 0) \
+    && /usr/bin/jq -e --argjson proof "$servicing" --slurpfile saved "$receipt_file" '
+      $saved == [$proof] and .windows.currentBuild == $proof.currentBuild and .windows.ubr == $proof.ubr
+    ' "$guest_json" >/dev/null || {
+      print -u2 "BLOCKED: Windows full clone did not confirm the serviced template build"
+      exit 2
+    }
 
   /usr/bin/ssh "${ssh_options[@]}" "admin@$ip" powershell.exe -NoLogo -NoProfile -NonInteractive \
     -Command 'Stop-Computer -Force' >/dev/null 2>&1 || {
@@ -935,23 +1064,23 @@ verify() {
   manifest_partial="$manifest.partial.$$"
   /bin/rm -f "$manifest_partial"
   /usr/bin/jq -n \
-    --arg template "$MACLAB_WINDOWS_TEMPLATE_NAME" \
+    --arg template "$EXUVIA_WINDOWS_TEMPLATE_NAME" \
     --arg vmx "$template_vmx" \
     --arg vmx_configuration_sha256 "$template_vmx_hash" \
-    --arg snapshot "$MACLAB_WINDOWS_TEMPLATE_SNAPSHOT" \
+    --arg snapshot "$EXUVIA_WINDOWS_TEMPLATE_SNAPSHOT" \
     --arg snapshot_uid "$snapshot_uid" \
     --arg fusion_bundle_version "$(windows_fusion_bundle_version)" \
     --arg fusion_build "$(windows_fusion_bundle_build)" \
-    --arg fusion_minimum "$MACLAB_FUSION_MIN_BUNDLE_VERSION" \
-    --arg iso_release "$MACLAB_WINDOWS_ISO_RELEASE" \
-    --arg iso_build "$MACLAB_WINDOWS_ISO_BUILD" \
-    --arg iso_sha256 "$MACLAB_WINDOWS_ISO_SHA256" \
-    --arg winapp_version "$MACLAB_WINAPP_VERSION" \
-    --arg winapp_sha256 "$MACLAB_WINAPP_ARM64_SHA256" \
-    --arg provision_schema "$MACLAB_WINDOWS_PROVISION_SCHEMA" \
+    --arg fusion_minimum "$EXUVIA_FUSION_MIN_BUNDLE_VERSION" \
+    --arg iso_release "$EXUVIA_WINDOWS_ISO_RELEASE" \
+    --arg iso_build "$EXUVIA_WINDOWS_ISO_BUILD" \
+    --arg iso_sha256 "$EXUVIA_WINDOWS_ISO_SHA256" \
+    --arg winapp_version "$EXUVIA_WINAPP_VERSION" \
+    --arg winapp_sha256 "$EXUVIA_WINAPP_ARM64_SHA256" \
+    --arg provision_schema "$EXUVIA_WINDOWS_PROVISION_SCHEMA" \
     --arg provision_sha256 "$provision_hash" \
     --arg verified_at "$(date -u +%FT%TZ)" \
-    --slurpfile guest "$guest_json" '
+    --argjson servicing "$servicing" --slurpfile guest "$guest_json" '
       {
         platform:"windows", hypervisor:"fusion", template:$template,
         vmx:$vmx, vmx_configuration_sha256:$vmx_configuration_sha256,
@@ -964,7 +1093,7 @@ verify() {
         winapp:{version:$winapp_version,sha256:$winapp_sha256},
         provision:{schema:$provision_schema,sha256:$provision_sha256},
         guest:$guest[0], verified_at:$verified_at, vision_proof:"passed"
-      }
+      } | .guest.windows.servicing = $servicing
   ' > "$manifest_partial"
   [[ -s "$manifest_partial" ]] || { print -u2 "BLOCKED: Windows template manifest was not created"; exit 2; }
   [[ "$refresh" != true ]] || previous_verified_at=$(/usr/bin/jq -r '.verified_at // ""' "$manifest")

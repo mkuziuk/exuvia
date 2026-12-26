@@ -79,7 +79,7 @@
     },
     "fidelity": {
       "type": "string",
-      "description": "State the recorded guest architecture, backend, artifact architecture and applicable limits. Linux uses X11. When x64_emulated_smoke is true, identify x64 app emulation on ARM64 via Rosetta on Linux or Windows on ARM. Never claim native x64 coverage for emulated apps."
+      "description": "State the recorded guest architecture, backend, artifact architecture and applicable limits. Linux uses X11. When application.installation.x64_emulated is true, identify x64 app emulation on ARM64 via Rosetta on Linux or Windows on ARM. Never claim native x64 coverage for emulated apps."
     },
     "secret": {
       "type": "object",
