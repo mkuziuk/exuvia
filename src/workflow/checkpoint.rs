@@ -1,8 +1,10 @@
 use super::{evidence, first, macos, send_ui};
 use crate::{
-    Error, Platform, Result, Run, Status, check_interrupted,
+    Error, Platform, Result, Run, check_interrupted,
     evidence::{Directory, StagedFile},
-    linux, pins, safe_name, transport,
+    linux, pins, safe_name,
+    state::RunState,
+    transport,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -19,14 +21,17 @@ pub fn checkpoint_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn observe(run: &Run, name: &str, app: &str, title: &str, window: &str) -> Result<Value> {
+pub fn observe(
+    run: &Run,
+    state: &RunState,
+    name: &str,
+    app: &str,
+    title: &str,
+    window: &str,
+) -> Result<Value> {
     // Reject a reused or unsafe destination before a focus check could
     // trigger a permission renewal or otherwise change the guest desktop.
     let checkpoint = Checkpoint::new(run, name)?;
-    let state = run.state()?;
-    if state.status() != Status::Running {
-        return Err(Error::blocked("observe requires a running guest"));
-    }
     let app = if app.is_empty() {
         state
             .launch()
@@ -79,7 +84,7 @@ pub fn observe(run: &Run, name: &str, app: &str, title: &str, window: &str) -> R
 /// Drivers can reuse snapshot IDs or even return identical trees across
 /// launches. Give each accepted form a fresh identity and keep only its
 /// digest in run state. The caller publishes that digest after verification.
-pub(super) fn prepare_form(reply: &mut Value) -> Result<Option<(Vec<u8>, String)>> {
+pub(super) fn stamp_form(reply: &mut Value) -> bool {
     if reply["success"] != true
         || reply.get("checkpoint_rejected").is_some()
         || !reply["data"]["ui_elements"]
@@ -90,13 +95,10 @@ pub(super) fn prepare_form(reply: &mut Value) -> Result<Option<(Vec<u8>, String)
                 })
             })
     {
-        return Ok(None);
+        return false;
     }
     reply["exuvia_capture_id"] = json!(uuid::Uuid::new_v4().to_string());
-    let mut bytes = serde_json::to_vec(reply)?;
-    let digest = crate::sha256(&bytes);
-    bytes.push(b'\n');
-    Ok(Some((bytes, digest)))
+    true
 }
 
 pub(super) fn rejected(bytes: &[u8]) -> Value {
@@ -143,8 +145,8 @@ impl Snapshot {
             return None;
         }
         let data = reply.get_mut("data")?;
-        // Move the required control array out of the verified document. Only
-        // the first HWND is needed from the original Windows accessibility tree.
+        // Move the entire control vector. Deserializing it element by element
+        // would rebuild every nested Value from the already verified tree.
         let elements = std::mem::take(data.get_mut("ui_elements")?.as_array_mut()?);
         let mut snapshot: Self = crate::json::object(data)?;
         snapshot.ui_elements = elements;
@@ -234,7 +236,8 @@ impl<'a> Checkpoint<'a> {
             let document = response
                 .as_mut()
                 .map_err(|error| Error::blocked(&error.message))?
-                .prepare_observation(run.platform)?
+                .document
+                .take()
                 .ok_or_else(|| Error::blocked("expected a structured observation"))?;
             let data = Snapshot::from_reply(document)
                 .filter(|d| !d.snapshot_id.is_empty() && d.image() == Some(&remote))
@@ -255,16 +258,26 @@ impl<'a> Checkpoint<'a> {
             // Take both views before the first transfer. A later timeline
             // command must never sample a changed or already deleted guest.
             let stage = Directory::temporary(run, "capture")?;
-            let screen = if desktop {
+            let window = || stage_png(&stage, &remote, expected);
+            let (window, screen) = if desktop {
                 let source = format!("{base}.desktop.png");
                 let size = capture_desktop(run, &source, &data)?;
-                Some(stage_png(&stage, &source, size)?)
+                let (screen, window) =
+                    run.independent(|| stage_png(&stage, &source, size), window)?;
+                (window, Some(screen))
             } else {
-                None
+                (window()?, None)
             };
-            let window = stage_png(&stage, &remote, expected)?;
             directory.verify(&receipt, &file)?;
+            // Both transfers can outlive a policy or ownership change.
+            // Validate the pair before publishing either view.
+            let current = run.state()?;
+            run.check_guest(&current)?;
             if let Some(screen) = screen {
+                if !current.confirmed_nonsecret() {
+                    return Err(Error::blocked("desktop capture is no longer authorized"));
+                }
+                window.verify()?;
                 directory.publish_new(screen, &format!("{name}.desktop.png"))?;
             }
             directory.publish_new(window, &format!("{name}.png"))?;
@@ -282,11 +295,7 @@ impl<'a> Checkpoint<'a> {
             Err(error) => {
                 // Retain the observation for diagnosis, explicitly marked as
                 // rejected even when the driver reported success.
-                let bytes = match &response {
-                    Ok(output) => &output.bytes,
-                    Err(error) => &error.stdout,
-                };
-                serde_json::to_writer(file, &rejected(bytes))?;
+                serde_json::to_writer(file, &rejected(super::ui_bytes(&response)))?;
                 Err(error)
             }
         }
@@ -294,6 +303,9 @@ impl<'a> Checkpoint<'a> {
 }
 
 fn capture_desktop(run: &Run, remote: &str, data: &Snapshot) -> Result<Option<(u64, u64)>> {
+    if run.secret_bearing()? {
+        return Err(Error::blocked("desktop capture requires a non-secret run"));
+    }
     let display = match run.platform {
         Platform::Macos => return macos::capture_desktop(run, remote),
         Platform::Linux => {

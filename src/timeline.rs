@@ -3,15 +3,14 @@
 
 use std::{fs, io::ErrorKind, path::Path};
 
-use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Outcome, Result, Run, atomic_write, now, safe_relative, workflow};
+use crate::{Error, Outcome, Result, Run, Timestamp, atomic_write, now, safe_relative, workflow};
 
 #[derive(Serialize, Deserialize)]
 struct Entry {
     sequence: usize,
-    timestamp: String,
+    timestamp: Timestamp,
     title: String,
     description: String,
     status: Outcome,
@@ -30,7 +29,7 @@ pub struct Evidence {
 }
 
 impl Evidence {
-    pub fn checkpoint(run: &Run, name: &str) -> Result<Self> {
+    pub fn checkpoint(run: &Run, state: &crate::state::RunState, name: &str) -> Result<Self> {
         workflow::checkpoint_name(name)?;
         let accessibility = format!("evidence/{name}.json");
         let path = safe_relative(run.results()?, &accessibility)?;
@@ -46,7 +45,7 @@ impl Evidence {
         }
         // After credential use, the controller retains only the requested
         // window. Never substitute it for the missing desktop in the timeline.
-        let screenshot = if run.secret_bearing()? {
+        let screenshot = if state.secret_bearing()? {
             String::new()
         } else {
             format!("evidence/{name}.desktop.png")
@@ -121,7 +120,11 @@ fn markdown(id: &str, entries: &[Entry]) -> String {
     for entry in entries {
         let title = escape(&entry.title);
         lines.push(format!("## {}. {title}", entry.sequence));
-        lines.push(format!("**{} · {}**", entry.timestamp, entry.status));
+        lines.push(format!(
+            "**{} · {}**",
+            entry.timestamp.as_str(),
+            entry.status
+        ));
         lines.push(escape(&entry.description));
         let evidence = &entry.evidence;
         if !evidence.screenshot.is_empty() {
@@ -163,10 +166,7 @@ fn refresh(id: &str, result: &Path, next: Option<Entry>) -> Result<()> {
             .ok_or_else(|| Error::failed("failed to read the action timeline"))?;
         // Historical files can have been removed. Their links still have to
         // be safe to embed, and untrusted text cannot inject Markdown.
-        if entry.sequence != entries.len() + 1
-            || DateTime::parse_from_rfc3339(&entry.timestamp).is_err()
-            || entry.validate(result, false).is_err()
-        {
+        if entry.sequence != entries.len() + 1 || entry.validate(result, false).is_err() {
             return Err(Error::failed("invalid action timeline entry"));
         }
         entries.push(entry);

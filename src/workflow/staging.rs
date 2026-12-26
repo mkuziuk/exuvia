@@ -3,7 +3,7 @@
 use super::{Format, posix};
 use crate::state::{Installation, RunState};
 use crate::{
-    Error, Platform, Result, Run, Status, atomic_file, atomic_write, checked_path, now,
+    Error, Platform, Result, Run, Status, Timestamp, atomic_file, atomic_write, checked_path, now,
     safe_relative, sha256_file, windows, write_json,
 };
 use serde_json::json;
@@ -42,7 +42,7 @@ pub struct StagedArtifact {
     pub app_name: String,
     host_architecture: Option<String>,
     _staging: tempfile::TempDir,
-    started_at: String,
+    started_at: Timestamp,
     digest: String,
     guest_path: Option<String>,
 }
@@ -168,7 +168,7 @@ impl StagedArtifact {
         state.check_install(self.before_boot)?;
         let require_readback = state.requires_transfer_proof();
         let reply = match self.format {
-            Format::Msi | Format::Exe => windows::install(run, &mut self),
+            Format::Msi | Format::Exe => windows::install(run, &state, &mut self),
             Format::Bundle | Format::Zip | Format::Dmg => posix::macos(run, &self),
             Format::Deb | Format::AppImage => posix::linux(run, &mut self, require_readback),
         }?;

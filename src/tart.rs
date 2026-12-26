@@ -422,12 +422,12 @@ mod tests {
 
     #[test]
     fn start_timestamp_cannot_replace_clone_confirmation() {
-        let at = "2026-01-01T00:00:00Z";
+        let at = crate::now();
         let mut state = RunState::for_test();
-        state.begin(at.into()).unwrap();
+        state.begin(at.clone()).unwrap();
         state.ready(crate::lifecycle::Guest::for_test()).unwrap();
         assert!(!clone_confirmed(&state));
-        state.start_requested_at = Some(at.into());
+        state.start_requested_at = Some(at);
         assert!(!clone_confirmed(&state));
         for invalid in [Value::Null, json!(false), json!("true"), json!(1)] {
             let mut raw = json!(&state);

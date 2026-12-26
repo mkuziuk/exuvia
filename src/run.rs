@@ -105,7 +105,7 @@ impl Run {
         Self::claim(cfg, id, access).map(|(run, _)| run)
     }
 
-    pub fn for_secret(cfg: &Config, id: &str, clearing: bool) -> Result<Self> {
+    pub fn for_secret(cfg: &Config, id: &str, clearing: bool) -> Result<(Self, RunState)> {
         let access = if clearing {
             Access::Guarded
         } else {
@@ -119,7 +119,7 @@ impl Run {
             run.require_complete(clearing)?;
         }
         run.check_guest(&state)?;
-        Ok(run)
+        Ok((run, state))
     }
 
     pub fn for_finish(cfg: &Config, id: &str) -> Result<(Self, Status)> {
@@ -274,15 +274,16 @@ impl Run {
         Ok(record)
     }
 
-    pub fn modify(&self, edit: impl FnOnce(&mut RunState) -> Result<()>) -> Result<()> {
+    pub fn modify<T>(&self, edit: impl FnOnce(&mut RunState) -> Result<T>) -> Result<T> {
         let _guard = self
             .writer
             .lock()
             .map_err(|_| Error::blocked("run state writer failed"))?;
         let mut record = self.state()?;
-        edit(&mut record)?;
+        let value = edit(&mut record)?;
         self.validate(&record)?;
-        write_json(&self.file, &record)
+        write_json(&self.file, &record)?;
+        Ok(value)
     }
 
     pub fn edit(&self, edit: impl FnOnce(&mut RunState)) -> Result<()> {
@@ -294,6 +295,19 @@ impl Run {
 
     pub fn secret_bearing(&self) -> Result<bool> {
         self.state()?.secret_bearing()
+    }
+
+    /// Only local connections can overlap. KVM renews a shared worker lease.
+    pub fn independent<A, B: Send>(
+        &self,
+        first: impl FnOnce() -> Result<A>,
+        second: impl FnOnce() -> Result<B> + Send,
+    ) -> Result<(A, B)> {
+        if self.backend == Backend::Kvm {
+            return Ok((first()?, second()?));
+        }
+        let (a, b) = crate::parallel(first, second)?;
+        Ok((a?, b?))
     }
 
     pub fn check_startup(&self, record: &RunState) -> Result<()> {

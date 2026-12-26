@@ -2,22 +2,18 @@
 //! A clear acknowledges every outstanding use of exactly that field.
 use super::RunState;
 use crate::video::Video;
-use crate::{Error, Result, lowercase_sha256, now, safe_name};
+use crate::{Error, Result, Timestamp, lowercase_sha256, now, safe_name};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CredentialUse {
     alias: String,
-    #[serde(deserialize_with = "super::timestamp")]
-    used_at: String,
+    used_at: Timestamp,
     field: String,
-    #[serde(
-        default,
-        deserialize_with = "super::optional_timestamp",
-        skip_serializing_if = "Option::is_none"
-    )]
-    cleared_at: Option<String>,
+    #[serde(default, deserialize_with = "super::present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cleared_at: Option<Timestamp>,
     #[serde(flatten)]
     extra: Map<String, Value>,
 }
@@ -58,6 +54,8 @@ pub enum Credentials {
     },
 }
 
+use Credentials::*;
+
 impl Credentials {
     fn uses(&self) -> &[CredentialUse] {
         match self {
@@ -78,13 +76,12 @@ fn invalid() -> Error {
 impl RunState {
     pub fn omit_video(&mut self) {
         self.video = Some(Video::Omitted {});
-        if matches!(self.credentials, Some(Credentials::Unused {})) {
-            self.credentials = Some(Credentials::Omitted {});
+        if matches!(self.credentials, Some(Unused {})) {
+            self.credentials = Some(Omitted {});
         }
     }
 
     pub fn secret_bearing(&self) -> Result<bool> {
-        use Credentials::*;
         let credentials = self.credentials.as_ref().ok_or_else(invalid)?;
         let retired = matches!(self.video, Some(Video::Omitted {} | Video::Failed {}));
         let valid = match credentials {
@@ -116,11 +113,10 @@ impl RunState {
     }
 
     pub fn secret_cleanup_safe(&self) -> bool {
-        matches!(self.credentials, Some(Credentials::Cleared { .. }))
+        matches!(self.credentials, Some(Cleared { .. }))
     }
 
     pub fn unconfirmed_credential(&self) -> bool {
-        use Credentials::*;
         matches!(
             self.credentials,
             Some(Entering { .. } | Clearing { .. } | Unsafe { .. })
@@ -128,11 +124,14 @@ impl RunState {
     }
 
     pub fn begin_entry(&mut self, alias: &str, id: &str) -> Result<()> {
-        use Credentials::*;
-        if !safe_name(alias, 64)
-            || !lowercase_sha256(id)
-            || !matches!(self.video, None | Some(Video::Omitted {}))
-        {
+        let entry = CredentialUse {
+            alias: alias.into(),
+            used_at: now(),
+            field: id.into(),
+            cleared_at: None,
+            extra: Map::new(),
+        };
+        if !entry.valid() || !matches!(self.video, None | Some(Video::Omitted {})) {
             return Err(invalid());
         }
         let mut uses = match self.credentials.as_mut().ok_or_else(invalid)? {
@@ -140,46 +139,38 @@ impl RunState {
             Pending { uses } | Cleared { uses } => std::mem::take(uses),
             _ => return Err(invalid()),
         };
-        uses.push(CredentialUse {
-            alias: alias.into(),
-            used_at: now(),
-            field: id.into(),
-            cleared_at: None,
-            extra: Map::new(),
-        });
+        uses.push(entry);
         self.credentials = Some(Entering { uses });
         Ok(())
     }
 
     pub fn confirm_entry(&mut self, id: &str) -> Result<()> {
-        let Some(Credentials::Entering { uses }) = &mut self.credentials else {
-            return Err(invalid());
-        };
-        if !uses.last().is_some_and(|u| u.pending(id)) {
-            return Err(invalid());
+        if let Some(Entering { uses }) = &mut self.credentials
+            && uses.last().is_some_and(|u| u.pending(id))
+        {
+            self.credentials = Some(Pending {
+                uses: std::mem::take(uses),
+            });
+            return Ok(());
         }
-        self.credentials = Some(Credentials::Pending {
-            uses: std::mem::take(uses),
-        });
-        Ok(())
+        Err(invalid())
     }
 
     pub fn begin_clear(&mut self, id: &str) -> Result<()> {
-        let Some(Credentials::Pending { uses }) = &mut self.credentials else {
-            return Err(invalid());
-        };
-        if !uses.iter().any(|u| u.pending(id)) {
-            return Err(invalid());
+        if let Some(Pending { uses }) = &mut self.credentials
+            && uses.iter().any(|u| u.pending(id))
+        {
+            self.credentials = Some(Clearing {
+                uses: std::mem::take(uses),
+                field: id.into(),
+            });
+            return Ok(());
         }
-        self.credentials = Some(Credentials::Clearing {
-            uses: std::mem::take(uses),
-            field: id.into(),
-        });
-        Ok(())
+        Err(invalid())
     }
 
     pub fn confirm_clear(&mut self, id: &str) -> Result<()> {
-        let Some(Credentials::Clearing { uses, field }) = &mut self.credentials else {
+        let Some(Clearing { uses, field }) = &mut self.credentials else {
             return Err(invalid());
         };
         if field != id {
@@ -191,9 +182,9 @@ impl RunState {
             receipt.cleared_at = Some(cleared.clone());
         }
         self.credentials = Some(if uses.iter().any(|u| u.cleared_at.is_none()) {
-            Credentials::Pending { uses }
+            Pending { uses }
         } else {
-            Credentials::Cleared { uses }
+            Cleared { uses }
         });
         Ok(())
     }
@@ -212,7 +203,7 @@ impl RunState {
             .filter(|u| u.valid())
             .cloned()
             .collect();
-        self.credentials = Some(Credentials::Unsafe {
+        self.credentials = Some(Unsafe {
             uses,
             reason: reason.into(),
         });

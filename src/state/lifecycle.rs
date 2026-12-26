@@ -1,7 +1,7 @@
 //! Only the running phase grants desktop access. Teardown retains the
 //! readiness receipt as history without restoring a live session.
-use super::{RunState, timestamp};
-use crate::{Error, Result, Status, lifecycle::Guest, now};
+use super::RunState;
+use crate::{Error, Result, Status, Timestamp, lifecycle::Guest, now};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -13,10 +13,7 @@ use serde::{Deserialize, Serialize};
 )]
 pub(super) enum Lifecycle {
     Created,
-    Starting {
-        #[serde(deserialize_with = "timestamp")]
-        vm_start_at: String,
-    },
+    Starting { vm_start_at: Timestamp },
     Running(Ready),
     Blocked(History),
     Stopping(History),
@@ -28,8 +25,7 @@ pub(super) enum Lifecycle {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Ready {
-    #[serde(deserialize_with = "timestamp")]
-    vm_start_at: String,
+    vm_start_at: Timestamp,
     guest: GuestReceipt,
 }
 
@@ -38,8 +34,7 @@ pub(super) struct Ready {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GuestReceipt {
-    #[serde(deserialize_with = "timestamp")]
-    ready_at: String,
+    ready_at: Timestamp,
     #[serde(flatten)]
     details: Guest,
 }
@@ -50,20 +45,13 @@ struct GuestReceipt {
 #[serde(untagged, deny_unknown_fields)]
 pub(super) enum History {
     Ready(Ready),
-    Unready {
-        #[serde(
-            default,
-            deserialize_with = "super::optional_timestamp",
-            skip_serializing_if = "Option::is_none"
-        )]
-        vm_start_at: Option<String>,
-    },
+    Started { vm_start_at: Timestamp },
+    Empty {},
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Closed {
-    #[serde(deserialize_with = "timestamp")]
-    finished_at: String,
+    finished_at: Timestamp,
     #[serde(flatten)]
     history: History,
 }
@@ -88,8 +76,8 @@ impl RunState {
         self.receipt().map(|r| &r.details)
     }
 
-    pub fn ready_at(&self) -> Option<&str> {
-        self.receipt().map(|r| r.ready_at.as_str())
+    pub fn ready_at(&self) -> Option<&Timestamp> {
+        self.receipt().map(|r| &r.ready_at)
     }
 
     fn receipt(&self) -> Option<&GuestReceipt> {
@@ -101,20 +89,20 @@ impl RunState {
             | Deleted(Closed { history: h, .. })
             | CleanupFailed(Closed { history: h, .. }) => match h {
                 History::Ready(ready) => Some(&ready.guest),
-                History::Unready { .. } => None,
+                History::Started { .. } | History::Empty {} => None,
             },
             Created | Starting { .. } => None,
         }
     }
 
-    pub fn finished_at(&self) -> Option<&str> {
+    pub fn finished_at(&self) -> Option<&Timestamp> {
         match &self.lifecycle {
             Kept(end) | Deleted(end) | CleanupFailed(end) => Some(&end.finished_at),
             _ => None,
         }
     }
 
-    pub fn begin(&mut self, vm_start_at: String) -> Result<()> {
+    pub fn begin(&mut self, vm_start_at: Timestamp) -> Result<()> {
         if !matches!(self.lifecycle, Created) {
             return Err(Error::blocked("only a created run can start"));
         }
@@ -128,11 +116,11 @@ impl RunState {
                 "guest architecture differs from its recorded target",
             ));
         }
-        let Starting { vm_start_at } = &mut self.lifecycle else {
+        let Starting { vm_start_at } = &self.lifecycle else {
             return Err(Error::blocked("cannot mark a guest ready before startup"));
         };
         self.lifecycle = Running(Ready {
-            vm_start_at: std::mem::take(vm_start_at),
+            vm_start_at: vm_start_at.clone(),
             guest: GuestReceipt {
                 ready_at: now(),
                 details: guest,
@@ -143,9 +131,7 @@ impl RunState {
 
     fn take_history(&mut self) -> Result<History> {
         Ok(match std::mem::replace(&mut self.lifecycle, Created) {
-            Starting { vm_start_at } => History::Unready {
-                vm_start_at: Some(vm_start_at),
-            },
+            Starting { vm_start_at } => History::Started { vm_start_at },
             Running(ready) => History::Ready(ready),
             Blocked(h) | Stopping(h) => h,
             Kept(end) | CleanupFailed(end) => end.history,
@@ -178,8 +164,8 @@ impl RunState {
             _ => return Err(Error::blocked("invalid cleanup result")),
         };
         let history = match &mut self.lifecycle {
-            Created if status == Status::Deleted => History::Unready { vm_start_at: None },
-            Stopping(h) => std::mem::replace(h, History::Unready { vm_start_at: None }),
+            Created if status == Status::Deleted => History::Empty {},
+            Stopping(h) => std::mem::replace(h, History::Empty {}),
             _ => return Err(Error::blocked("cannot finish before stopping the guest")),
         };
         self.lifecycle = close(Closed {
@@ -245,7 +231,7 @@ mod tests {
         let receipt = json!(s);
         assert_eq!(
             receipt["session"]["guest"]["ready_at"],
-            s.ready_at().unwrap()
+            json!(s.ready_at().unwrap())
         );
         for malformed in ["ready_at", "architecture"] {
             let mut record = receipt.clone();

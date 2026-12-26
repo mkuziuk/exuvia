@@ -38,9 +38,12 @@ impl Deadline {
             thread::sleep(left.min(self.pause));
             check_interrupted()?;
         }
-        self.pause = (self.pause * 2).clamp(Duration::from_millis(250), Duration::from_secs(1));
+        // Catch a just-started service sooner without polling a slow boot
+        // continuously. Only three retries precede the one-second cadence.
+        self.pause = (self.pause * 3).clamp(Duration::from_millis(100), Duration::from_secs(1));
         Ok(!self.remaining().is_zero())
     }
+
     pub fn output(&self, run: &Run, argv: &[&str]) -> Result<Output> {
         transport::output_until(run, argv, self.end)
     }
@@ -104,23 +107,14 @@ pub enum Startup {
 pub struct Guest {
     pub architecture: String,
     pub guest_version: String,
-    #[serde(
-        default,
-        deserialize_with = "crate::state::present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, deserialize_with = "crate::state::present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub guest_session: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "crate::state::present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, deserialize_with = "crate::state::present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ui_driver_version: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "crate::state::present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, deserialize_with = "crate::state::present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fusion: Option<fusion::GuestDetails>,
 }
 

@@ -390,20 +390,20 @@ fn read_snapshot(
 
 pub fn action(
     run: &Run,
+    state: &RunState,
     app: &str,
     snapshot: &str,
     element_id: &str,
     name: Option<&str>,
 ) -> Result<()> {
-    let state = run.state()?;
-    let snapshot = read_snapshot(run, &state, app, snapshot, element_id);
+    let snapshot = read_snapshot(run, state, app, snapshot, element_id);
     let Some(name) = name else {
         // A stale target is just as uncertain as a failed clear request.
         // Never type into a different window in an attempt to recover.
         let target = snapshot
             .as_ref()
             .ok()
-            .and_then(|v| Field::select(run.platform, &state, v, app, element_id).ok());
+            .and_then(|v| Field::select(run.platform, state, v, app, element_id).ok());
         clear(run, target.as_ref())?;
         run.event(
             "Secure field cleared",
@@ -414,7 +414,7 @@ pub fn action(
     };
 
     let snapshot = snapshot?;
-    let field = Field::select(run.platform, &state, &snapshot, app, element_id)?;
+    let field = Field::select(run.platform, state, &snapshot, app, element_id)?;
     validate_name(name)?;
     let service = service(&state.context()?.secret_scope)?;
     video::before_credential(run)?;

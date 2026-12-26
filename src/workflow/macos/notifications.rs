@@ -38,7 +38,12 @@ fn overlay(reply: &Value) -> Option<u64> {
     window["window_id"].as_u64().filter(|&id| id > 0)
 }
 
-fn notice<'a>(data: &'a Snapshot, window: u64, description: &str) -> Option<&'a Value> {
+enum Target<'a> {
+    Hover(&'a str, &'a str),
+    Close(&'a str, &'a str),
+}
+
+fn notice<'a>(data: &'a Snapshot, window: u64, description: &str) -> Option<Target<'a>> {
     if data.id().as_u64() != Some(window) || data.window_title.as_deref() != Some(CENTER) {
         return None;
     }
@@ -47,8 +52,11 @@ fn notice<'a>(data: &'a Snapshot, window: u64, description: &str) -> Option<&'a 
             .iter()
             .filter(|e| e["role"] == "group" && e["description"] == description),
     )?;
-    dialog_target(data, CENTER, group)?;
-    Some(group)
+    let (snapshot, id) = dialog_target(data, CENTER, group)?;
+    Some(match close_button(data, group) {
+        Some((snapshot, button)) => Target::Close(snapshot, button),
+        None => Target::Hover(snapshot, id),
+    })
 }
 
 // Hovering reveals an xmark and can renumber all subsequent elements. Only
@@ -106,43 +114,35 @@ pub(super) fn dismiss(run: &Run, apps: &Value, timeout: u64) -> Result<()> {
     };
     let mut screen = capture("setup-banners")?;
     for (index, (key, text)) in NOTICES.into_iter().enumerate() {
-        let Some(group) = notice(&screen, window, text) else {
-            continue;
-        };
-        if close_button(&screen, group).is_none() {
-            let Some((snapshot, id)) = dialog_target(&screen, CENTER, group) else {
-                continue;
-            };
-            let moved = saved_ui(
+        let act = |action: &str, suffix: &str, snapshot: &str, id: &str| {
+            saved_ui(
                 run,
-                &format!("setup-{key}-move"),
+                &format!("setup-{key}-{suffix}"),
                 timeout,
-                &["move", "--on", id, "--snapshot", snapshot, "--json"],
-            )?;
-            if !moved.success {
-                continue;
-            }
-            let Some(hover) = refresh(&format!("{key}-hover"), &|s| {
-                notice(s, window, text)
-                    .and_then(|g| close_button(s, g))
-                    .is_some()
-            })?
-            else {
-                break;
-            };
-            screen = hover;
-        }
-        let Some((snapshot, id)) =
-            notice(&screen, window, text).and_then(|group| close_button(&screen, group))
-        else {
-            continue;
+                &[action, "--on", id, "--snapshot", snapshot, "--json"],
+            )
         };
-        let click = saved_ui(
-            run,
-            &format!("setup-{key}-close"),
-            timeout,
-            &["click", "--on", id, "--snapshot", snapshot, "--json"],
-        )?;
+        let (snapshot, id) = match notice(&screen, window, text) {
+            None => continue,
+            Some(Target::Close(snapshot, id)) => (snapshot, id),
+            Some(Target::Hover(snapshot, id)) => {
+                if !act("move", "move", snapshot, id)?.success {
+                    continue;
+                }
+                let Some(hover) = refresh(&format!("{key}-hover"), &|s| {
+                    matches!(notice(s, window, text), Some(Target::Close(..)))
+                })?
+                else {
+                    break;
+                };
+                screen = hover;
+                let Some(Target::Close(snapshot, id)) = notice(&screen, window, text) else {
+                    break;
+                };
+                (snapshot, id)
+            }
+        };
+        let click = act("click", "close", snapshot, id)?;
         let point = &click.data["targetPoint"];
         if !click.success
             || click.data["targetApp"] != CENTER
@@ -206,9 +206,10 @@ mod tests {
         });
         let target = |value| {
             let data: Snapshot = serde_json::from_value(value).unwrap();
-            notice(&data, 13, NOTICES[1].1)
-                .and_then(|group| close_button(&data, group))
-                .map(|(_, id)| id.to_owned())
+            match notice(&data, 13, NOTICES[1].1) {
+                Some(Target::Close(_, id)) => Some(id.to_owned()),
+                _ => None,
+            }
         };
         assert_eq!(target(dialog.clone()).as_deref(), Some("elem_8"));
         for (path, value) in [

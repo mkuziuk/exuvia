@@ -78,14 +78,8 @@ struct Proof {
 }
 
 impl Proof {
-    // WinApp's nested replies travel as strings so PowerShell cannot truncate
-    // a deep UIA tree. A window title may change after typing the marker.
     fn parse(output: &Value, marker: &str, image: &str) -> Result<Self> {
         let invalid = || Error::blocked("inconsistent-input-or-capture");
-        let nested = |key: &str| -> Result<Value> {
-            crate::json::parse_ui(output[key].as_str().ok_or_else(invalid)?.as_bytes())
-                .map_err(|_| invalid())
-        };
         let launch = &output["launch"];
         let pid = launch["processId"].as_u64().unwrap_or_default();
         if pid == 0 || launch["filePath"] != r"C:\ProgramData\exuvia\runs\template\apps\notepad.exe"
@@ -93,30 +87,14 @@ impl Proof {
             return Err(Error::blocked("launch-process-id"));
         }
         let window = &output["window"];
-        let tree = nested("inspect")?;
-        let wait = nested("wait")?;
-        let capture = nested("screenshot")?;
-        let title = window["title"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(invalid)?;
-        let hwnd = windows::hwnd(&window["hwnd"]).map_err(|_| invalid())?;
-        let [inspected] = tree["windows"].as_array().ok_or_else(invalid)?.as_slice() else {
-            return Err(invalid());
-        };
-        let path = capture
-            .get("filePath")
-            .filter(|p| !p.is_null())
-            .unwrap_or(&capture["path"]);
+        let (_, tree, capture) =
+            super::ui::observation(output, window, image).map_err(|_| invalid())?;
+        let wait = super::ui::nested(output, "wait").map_err(|_| invalid())?;
         if window["processId"] != pid
-            || capture["processId"] != pid
-            || windows::hwnd(&inspected["hwnd"]).map_err(|_| invalid())? != hwnd
-            || windows::hwnd(&capture["hwnd"]).map_err(|_| invalid())? != hwnd
-            || inspected["title"] != title
-            || path != image
+            || window["title"].as_str().is_none_or(|s| s.trim().is_empty())
             || wait["found"] != true
             || wait.get("timedOut").is_some_and(|v| v != false)
-            || nested("value")?["text"] != marker
+            || super::ui::nested(output, "value").map_err(|_| invalid())?["text"] != marker
         {
             return Err(invalid());
         }
@@ -276,6 +254,14 @@ mod tests {
             (
                 "inspect",
                 r#"{"windows":[{"hwnd":"0x2b","title":"Notepad"}]}"#,
+            ),
+            (
+                "inspect",
+                r#"{"windows":[{"hwnd":"0x2a","title":"Notepad","processId":42}]}"#,
+            ),
+            (
+                "screenshot",
+                r#"{"hwnd":"0x2a","processId":99,"width":1426,"height":893,"path":"image.png"}"#,
             ),
             ("wait", r#"{"found":true,"timedOut":true}"#),
             ("value", r#"{"text":"old"}"#),

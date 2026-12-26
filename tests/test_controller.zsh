@@ -182,6 +182,20 @@ if [[ "$dest" == /* ]]; then dir=${dest:h}; else dir=$PWD; fi
 [[ "$dir" == "$root"/.* ]] || exit 1
 if [[ $kind == capture ]]; then
   "$EXUVIA_HOME/tests/mocks/scp-recording" "$@"
+  # Both pulls must enter the original staging directory before either
+  # returns. Only one of them replaces it, so the substitute stays put.
+  shot=window
+  [[ "${@[-2]}" == *.desktop.png ]] && shot=desktop
+  : > "$work/$shot"
+  for i in {1..250}; do
+    [[ -e "$work/window" && -e "$work/desktop" ]] && break
+    /bin/sleep 0.02
+  done
+  if [[ ! -e "$work/window" || ! -e "$work/desktop" ]]; then
+    : > "$work/timeout"
+    exit 1
+  fi
+  [[ $shot == desktop ]] || exit 0
 else
   print -r -- incoming > "$dest"
 fi
@@ -213,6 +227,11 @@ for kind in pull nested capture; do
     replacement=$(<"$work/replacement")
     [[ $(<"$replacement") == substitute && $(<"${replacement:h}/unrelated") == other ]]
     [[ $(<"$destination/evidence/last.txt") == complete && ! -e "$destination/evidence/staging-$swap.png" ]]
+    if [[ $kind == capture ]]; then
+      [[ -e "$work/window" && -e "$work/desktop" && ! -e "$work/timeout" ]]
+      [[ ! -e "$destination/evidence/staging-$swap.desktop.png" ]]
+      jq -e '.checkpoint_rejected and (.success | not)' "$destination/evidence/staging-$swap.json" >/dev/null
+    fi
     [[ ! -e "$destination/evidence/pull-$swap.txt" && ! -e "$destination/logs/fresh-$swap" ]]
   done
 done

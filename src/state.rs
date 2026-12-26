@@ -3,11 +3,12 @@ mod application;
 mod credentials;
 mod lifecycle;
 use crate::model::RemoteShell;
-pub use application::{Application, Installation};
+use application::Application;
+pub use application::Installation;
 pub use credentials::Credentials;
 use lifecycle::Lifecycle;
 
-use crate::{Backend, Error, Outcome, Platform, Result, Status, Target, checked_path};
+use crate::{Backend, Error, Outcome, Platform, Result, Status, Target, Timestamp, checked_path};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use serde_json::json;
@@ -26,7 +27,8 @@ pub enum Access {
     OwnershipOnly,
 }
 
-// A missing optional receipt is distinct from a malformed or null receipt.
+// Allow absence without accepting null as a valid receipt. A field that
+// explicitly allows null (such as the retired HWND) uses Option<Option<T>>.
 pub(crate) fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<Option<T>, D::Error> {
@@ -35,20 +37,6 @@ pub(crate) fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
 
 fn zero(n: &u64) -> bool {
     *n == 0
-}
-
-pub(crate) fn timestamp<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> std::result::Result<String, D::Error> {
-    let at = String::deserialize(d)?;
-    chrono::DateTime::parse_from_rfc3339(&at).map_err(serde::de::Error::custom)?;
-    Ok(at)
-}
-
-fn optional_timestamp<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> std::result::Result<Option<String>, D::Error> {
-    timestamp(d).map(Some)
 }
 
 // Missing fields are distinct from explicit nulls. Name the
@@ -138,7 +126,7 @@ macro_rules! run_state {
 
 run_state! {
     context {
-        started_at: String,
+        started_at: Timestamp,
         expected_architecture: String,
         ssh_user: String,
         ssh_authentication: String,
@@ -156,7 +144,7 @@ run_state! {
         ui_driver: String,
     }
     ownership {
-        start_requested_at: String,
+        start_requested_at: Timestamp,
         blocked_reason: String,
 
         tart_clone_confirmed: bool => Tart,
@@ -186,10 +174,10 @@ run_state! {
         windows_app: Option<String>,
 
         secure_snapshot_sha256: String,
-        collect_start_at: String,
-        collected_at: String,
+        collect_start_at: Timestamp,
+        collected_at: Timestamp,
         outcome: Outcome,
-        reported_at: String,
+        reported_at: Timestamp,
     }
 }
 
@@ -201,28 +189,29 @@ pub struct DirectoryId {
 }
 
 impl RunState {
-    // Serde also accepts positional arrays for structs. These receipts are
-    // named objects on disk, never tuples in declaration order.
+    // Serde accepts positional arrays for structs and tagged variants. Check
+    // the original document once, before deserializing any nested receipt.
     fn from_record(record: &Value) -> Option<Self> {
-        for key in [
-            "result_directory",
-            "fusion_directory",
-            "fusion_delete_directory",
-            "session",
-            "application",
-            "credentials",
-        ] {
-            if record.get(key).is_some_and(Value::is_array) {
-                return None;
-            }
+        // A missing directory stamp is explicitly represented by null.
+        if record["result_directory"].is_array() {
+            return None;
         }
-        if let Some(session) = record.get("session") {
-            let session = session.as_object()?;
-            if let Some(guest) = session.get("guest") {
-                let guest = guest.as_object()?;
-                if guest.get("fusion").is_some_and(|v| !v.is_object()) {
-                    return None;
-                }
+        for path in [
+            "/fusion_directory",
+            "/fusion_delete_directory",
+            "/session",
+            "/session/guest",
+            "/session/guest/fusion",
+            "/application",
+            "/application/installation",
+            "/application/previous",
+            "/application/launch",
+            "/application/setup",
+            "/credentials",
+            "/video",
+        ] {
+            if record.pointer(path).is_some_and(|v| !v.is_object()) {
+                return None;
             }
         }
         let state: Self = crate::json::object(record)?;
@@ -238,13 +227,10 @@ impl RunState {
     }
 
     fn ownership_only(mut record: Value) -> Result<Self> {
-        let fields = record
-            .as_object_mut()
-            .ok_or_else(|| Error::blocked("expected a run record"))?;
-        let backend = fields
-            .get("hypervisor")
-            .and_then(|v| Backend::deserialize(v).ok())
-            .ok_or_else(|| Error::blocked("invalid recorded route"))?;
+        let invalid = || Error::blocked("invalid recorded ownership");
+        let backend = Backend::deserialize(&record["hypervisor"]).map_err(|_| invalid())?;
+        let status = Status::deserialize(&record["status"]).map_err(|_| invalid())?;
+        let fields = record.as_object_mut().ok_or_else(invalid)?;
         // A missing or malformed stamp can never authorize evidence I/O.
         if fields
             .get("result_directory")
@@ -255,34 +241,30 @@ impl RunState {
         // A preflight marker matters only while still in Created. A failed
         // Fusion clone also vetoes deletion even if a VMX later appears.
         let mut opaque = Map::new();
-        if fields.get("status").and_then(Value::as_str) != Some(Status::Created.as_str())
-            && let Some(start) = fields.remove("start_requested_at")
-        {
-            opaque.insert("start_requested_at".into(), start);
+        let mut set_aside = |key: &str| {
+            if let Some((key, raw)) = fields.remove_entry(key) {
+                opaque.insert(key, raw);
+            }
+        };
+        if status != Status::Created {
+            set_aside("start_requested_at");
         }
-        if backend != Backend::Fusion
-            && let Some(reason) = fields.remove("blocked_reason")
-        {
-            opaque.insert("blocked_reason".into(), reason);
+        if backend != Backend::Fusion {
+            set_aside("blocked_reason");
         }
-        let other_proofs = PROOFS
-            .iter()
-            .filter_map(|&(adapter, key)| (backend != adapter).then_some(key));
-        for key in OBSERVATIONS.iter().copied().chain(other_proofs) {
-            if let Some(value) = fields.remove(key) {
-                opaque.insert(key.into(), value);
+        for key in OBSERVATIONS {
+            set_aside(key);
+        }
+        for &(adapter, key) in PROOFS {
+            if backend != adapter {
+                set_aside(key);
             }
         }
-        let invalid = || Error::blocked("invalid recorded ownership");
         let mut state = if let Some(state) = Self::from_record(&record) {
             state
         } else {
             // Corrupt session telemetry cannot grant live access, change a
             // preflight collision into an owned VM, or reopen a deleted run.
-            let status = record
-                .get("status")
-                .and_then(|v| Status::deserialize(v).ok())
-                .ok_or_else(invalid)?;
             let fields = record.as_object_mut().ok_or_else(invalid)?;
             if let Some(raw) = fields.remove("session") {
                 fields.entry("damaged_session").or_insert(raw);
@@ -533,6 +515,33 @@ mod tests {
     }
 
     #[test]
+    fn receipt_times_preserve_spelling_and_compare_instants() {
+        let mut raw = json!(RunState::for_test());
+        raw["started_at"] = json!("2026-01-01T04:30:12.123400+04:30");
+        raw["collected_at"] = json!("2026-01-01T00:00:17.1234Z");
+        let (state, _) = RunState::decode(raw.clone(), "fixture", Access::Normal).unwrap();
+        let start = &state.context().unwrap().started_at;
+        let end = state.collected_at.as_ref().unwrap();
+        assert_eq!(end.seconds_since(start), Some(5));
+        assert_eq!(start.seconds_since(end), None);
+        assert_eq!(json!(state), raw);
+        for key in [
+            "started_at",
+            "collect_start_at",
+            "collected_at",
+            "reported_at",
+        ] {
+            let mut damaged = raw.clone();
+            damaged[key] = json!("2026-02-31T12:00:00Z");
+            assert!(RunState::decode(damaged.clone(), "fixture", Access::Normal).is_err());
+            let (recovered, access) =
+                RunState::decode(damaged.clone(), "fixture", Access::Guarded).unwrap();
+            assert_eq!(access, Access::OwnershipOnly);
+            assert_eq!(recovered.extra[key], damaged[key]);
+        }
+    }
+
+    #[test]
     fn receipts_require_named_fields_even_when_every_value_is_valid() {
         for (key, value) in [
             ("result_directory", json!(["12", "345"])),
@@ -540,6 +549,7 @@ mod tests {
             ("fusion_delete_directory", json!(["12", "345"])),
             ("application", json!(["idle"])),
             ("credentials", json!(["unused"])),
+            ("video", json!(["requested"])),
             (
                 "video",
                 json!({"status":"recording","console":["1".repeat(32),123]}),

@@ -96,11 +96,10 @@ pub fn collect(run: &Run, app: &str, bundle_id: &str) -> Result<()> {
             .then(|| Directory::open(run, "crashes"))
             .transpose()?,
         sensitive,
-        parallel: matches!(run.backend, Backend::Tart | Backend::Fusion),
     };
     let description = match run.platform {
         Platform::Macos => diagnostics.macos(app, bundle_id, transport::user(&state)?)?,
-        Platform::Linux => diagnostics.linux(&state.context()?.started_at)?,
+        Platform::Linux => diagnostics.linux(&state)?,
         Platform::Windows => diagnostics.windows()?,
     };
     check_interrupted()?;
@@ -122,7 +121,6 @@ struct Diagnostics<'a> {
     logs: Directory<'a>,
     crashes: Option<Directory<'a>>,
     sensitive: bool,
-    parallel: bool,
 }
 
 type Task<'a> = &'a (dyn Fn() -> Result<()> + Sync);
@@ -194,7 +192,7 @@ impl Diagnostics<'_> {
             without_credentials
         };
         let tasks = [always, extra].concat();
-        if !self.parallel {
+        if self.run.backend == Backend::Kvm {
             return tasks.into_iter().try_for_each(|task| task());
         }
         // As each connection finishes, pick up the next independent task.
@@ -320,25 +318,13 @@ impl Diagnostics<'_> {
         Ok("Collected guest version, process, network, permission, log, and crash evidence.")
     }
 
-    fn linux_session(&self) -> Result<()> {
+    fn linux_session(&self, uid: Option<u64>) -> Result<()> {
         let login = "/usr/bin/loginctl";
         if let Some(sessions) =
             self.optional(&[login, "list-sessions", "--no-legend", "--no-pager"])?
+            && let Some(id) = linux::admin_session(&sessions, uid)
         {
-            let mut candidates = sessions.lines().filter_map(|line| {
-                let mut fields = line.split_whitespace();
-                let id = fields.next()?;
-                (fields.nth(1)? == "admin" && fields.next()? == "seat0").then_some(id)
-            });
-            if let Some(session) = candidates.next()
-                && candidates.next().is_none()
-                && crate::safe_name(session, 64)
-            {
-                self.probe(
-                    "login-session.txt",
-                    &[login, "show-session", session, "--all"],
-                )?;
-            }
+            self.probe("login-session.txt", &[login, "show-session", id, "--all"])?;
         }
         Ok(())
     }
@@ -360,7 +346,8 @@ impl Diagnostics<'_> {
         Ok(())
     }
 
-    fn linux(&self, since: &str) -> Result<&'static str> {
+    fn linux(&self, state: &crate::state::RunState) -> Result<&'static str> {
+        let since = state.context()?.started_at.as_str();
         let unit = format!("exuvia-app-{}", self.run.id);
         let journal = "/usr/bin/journalctl";
         let recent = |name, args: &[&str]| {
@@ -374,7 +361,7 @@ impl Diagnostics<'_> {
                 &|| self.probe("dpkg-architecture.txt", &architecture),
                 &|| self.processes("/usr/bin/ps"),
                 &|| self.probe("listening-ports.txt", &["/usr/bin/ss", "-lntp"]),
-                &|| self.linux_session(),
+                &|| self.linux_session(state.desktop_uid),
             ],
             &[
                 // Health takes a desktop screenshot, even without a path.

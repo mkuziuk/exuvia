@@ -1,4 +1,4 @@
-use super::{GUEST_ROOT, INSTALLER, absolute_path, helper, helpers::powershell};
+use super::{GUEST_ROOT, INSTALLER, absolute_path, helpers::powershell};
 use crate::{
     Backend, Error, Result, Run, safe_name, transport,
     workflow::{Format, InstallerReply, StagedArtifact, installed_field},
@@ -16,13 +16,6 @@ const PREPARE: &str = r#"
     if (-not $slot.PSIsContainer -or ($slot.Attributes -band [IO.FileAttributes]::ReparsePoint)) { exit 1 }
 "#;
 
-struct Installed<'a> {
-    path: &'a str,
-    kind: &'a str,
-    arch: &'a str,
-    emulated: bool,
-}
-
 /// Installation and subsequent reports require the same package and CPU.
 pub fn emulation(backend: Backend, format: Format, kind: &str, arch: &str) -> Option<bool> {
     if !matches!(
@@ -38,7 +31,7 @@ pub fn emulation(backend: Backend, format: Format, kind: &str, arch: &str) -> Op
     }
 }
 
-fn parse_install(output: &str, format: Format, backend: Backend) -> Result<Installed<'_>> {
+fn parse_install(output: &str, format: Format, backend: Backend) -> Result<InstallerReply> {
     let path = installed_field(output, "INSTALLED_APP=")?;
     let kind = installed_field(output, "ARTIFACT_TYPE=")?;
     let arch = installed_field(output, "ARTIFACT_ARCHITECTURE=")?;
@@ -50,11 +43,14 @@ fn parse_install(output: &str, format: Format, backend: Backend) -> Result<Insta
             "Windows installer did not return one deterministic executable and architecture",
         ));
     }
-    Ok(Installed {
-        path,
-        kind,
-        arch,
-        emulated,
+    Ok(InstallerReply {
+        token: path.to_owned(),
+        architecture: arch.to_owned(),
+        artifact_type: Some(kind.to_owned()),
+        x64_emulated: Some(emulated),
+        output: format!(
+            "INSTALLED_APP={path}\nARTIFACT_TYPE={kind}\nARTIFACT_ARCHITECTURE={arch}\nX64_EMULATED_SMOKE={emulated}\n"
+        ),
     })
 }
 
@@ -180,10 +176,14 @@ pub fn inspect(
     }
 }
 
-pub fn install(run: &Run, staged: &mut StagedArtifact) -> Result<InstallerReply> {
+pub fn install(
+    run: &Run,
+    state: &crate::state::RunState,
+    staged: &mut StagedArtifact,
+) -> Result<InstallerReply> {
     let extension = staged.format.extension();
-    let sensitive = run.secret_bearing()?;
-    let installer = helper(run, INSTALLER)?;
+    let sensitive = state.secret_bearing()?;
+    let installer = state.windows_helper(INSTALLER)?;
     let root = format!(r"{GUEST_ROOT}\runs\{}", run.id);
     // Only the artifact staged by this same start can use the fresh directory
     // reserved during up. An interrupted upload cannot alias a later install.
@@ -221,12 +221,7 @@ pub fn install(run: &Run, staged: &mut StagedArtifact) -> Result<InstallerReply>
         let _ = crate::collect::msi_log(run, &format!(r"{root}\install\msiexec.log"));
     }
     let text = output?;
-    let Installed {
-        path,
-        kind,
-        arch,
-        emulated,
-    } = parse_install(&text, staged.format, run.backend)?;
+    let reply = parse_install(&text, staged.format, run.backend)?;
     if staged.format == Format::Exe {
         // The helper strips one optional .exe suffix, then appends .exe
         // under this run's apps directory. No other path can be its output.
@@ -235,22 +230,17 @@ pub fn install(run: &Run, staged: &mut StagedArtifact) -> Result<InstallerReply>
         } else {
             app_name
         };
-        if !path.eq_ignore_ascii_case(&format!(r"{root}\apps\{name}.exe")) {
+        if !reply
+            .token
+            .eq_ignore_ascii_case(&format!(r"{root}\apps\{name}.exe"))
+        {
             return Err(Error::blocked(
                 "unexpected portable Windows application path",
             ));
         }
     }
     staged.verify(installed_field(&text, "ARTIFACT_SHA256=")?, &remote)?;
-    Ok(InstallerReply {
-        token: path.to_owned(),
-        architecture: arch.to_owned(),
-        artifact_type: Some(kind.to_owned()),
-        x64_emulated: Some(emulated),
-        output: format!(
-            "INSTALLED_APP={path}\nARTIFACT_TYPE={kind}\nARTIFACT_ARCHITECTURE={arch}\nX64_EMULATED_SMOKE={emulated}\n"
-        ),
-    })
+    Ok(reply)
 }
 
 #[cfg(test)]
@@ -381,7 +371,7 @@ mod tests {
         assert_eq!(
             parse_install(&output, Format::Msi, Backend::Fusion)
                 .unwrap()
-                .path,
+                .token,
             path
         );
         assert!(parse_install(&output, Format::Exe, Backend::Fusion).is_err());

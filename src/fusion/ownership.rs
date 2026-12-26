@@ -1,6 +1,7 @@
 //! A Fusion destination belongs to one run. Disk identity, process state,
 //! vmcli power state and Fusion's list prove different facts during recovery.
 use super::{Fusion, append_log};
+use crate::lifecycle::Deadline;
 use crate::{
     Backend, Error, Platform, Result, Run, Status, checked_path, run::directory_id, safe_relative,
     state::RunState, transport,
@@ -12,8 +13,6 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Command,
-    thread,
-    time::{Duration, Instant},
 };
 
 fn open_directory(dir: &Path) -> Result<File> {
@@ -182,17 +181,15 @@ impl Fusion<'_> {
     }
 
     fn stop(&self, run: &Run, vmx: &Path, log: &Path) -> Result<()> {
-        let limit = Duration::from_secs(run.config.vm_timeout().unwrap_or(30).min(30));
+        let limit = run.config.vm_timeout().unwrap_or(30).min(30);
         if run.state()?.ip.is_some() && self.has_process(vmx)? {
             let _ = transport::output(
                 run,
                 &transport::windows_script("Stop-Computer -Force"),
                 Some(30),
             );
-            let started = Instant::now();
-            while started.elapsed() < limit && self.has_process(vmx)? {
-                thread::sleep(Duration::from_secs(1));
-            }
+            let mut wait = Deadline::new(limit);
+            while wait.next_attempt()? && self.has_process(vmx)? {}
         }
         if self.power(vmx, log)? == Power::On {
             let soft = self.cli(
@@ -200,23 +197,28 @@ impl Fusion<'_> {
                 &["Power", "Stop", "--opType", "requireSoft"],
                 Some(log),
             );
-            let started = Instant::now();
-            while self.power(vmx, log)? == Power::On {
-                if soft.is_err() || started.elapsed() >= limit {
-                    self.cli(vmx, &["Power", "Stop", "--opType", "hard"], Some(log))?;
-                    if self.power(vmx, log)? != Power::Off {
-                        return Err(Error::blocked(
-                            "Fusion failed to stop the recorded Windows VM",
-                        ));
-                    }
+            let mut wait = Deadline::new(limit);
+            let mut stopped = false;
+            while soft.is_ok() && wait.next_attempt()? {
+                if self.power(vmx, log)? == Power::Off {
+                    stopped = true;
                     break;
                 }
-                thread::sleep(Duration::from_secs(1));
+            }
+            // Recheck after a rejected soft stop or a timeout. The VM can
+            // power off between the last observation and the deadline.
+            if !stopped && self.power(vmx, log)? == Power::On {
+                self.cli(vmx, &["Power", "Stop", "--opType", "hard"], Some(log))?;
+                if self.power(vmx, log)? != Power::Off {
+                    return Err(Error::blocked(
+                        "Fusion failed to stop the recorded Windows VM",
+                    ));
+                }
             }
         }
         if self.has_process(vmx)? {
             // The shared routine rechecks PowerState before bounded TERM/KILL.
-            self.shared(&["clear", checked_path(vmx)?, &limit.as_secs().to_string()])?;
+            self.shared(&["clear", checked_path(vmx)?, &limit.to_string()])?;
         }
         Ok(())
     }
@@ -362,9 +364,9 @@ mod tests {
 
     #[test]
     fn a_reserved_directory_is_not_clone_confirmation() {
-        let at = "2026-01-01T00:00:00Z";
+        let at = crate::now();
         let mut state = RunState::for_test();
-        state.begin(at.into()).unwrap();
+        state.begin(at.clone()).unwrap();
         state.ready(crate::lifecycle::Guest::for_test()).unwrap();
         assert!(!clone_confirmed(&state));
         state.clone_type = Some("full".into());

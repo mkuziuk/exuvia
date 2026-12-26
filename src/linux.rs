@@ -51,7 +51,7 @@ fn with_env<'a>(env: &'a [String], args: &[&'a str]) -> Vec<&'a str> {
         .collect()
 }
 
-fn admin_session(listing: &str, uid: u64) -> Option<&str> {
+pub fn admin_session(listing: &str, uid: Option<u64>) -> Option<&str> {
     let mut matched = listing.lines().filter_map(|line| {
         let mut fields = line.split_whitespace();
         let id = fields.next()?;
@@ -60,7 +60,8 @@ fn admin_session(listing: &str, uid: u64) -> Option<&str> {
     });
     let (id, user) = matched.next()?;
     (matched.next().is_none()
-        && user.parse::<u64>().ok()? == uid
+        && uid.is_none_or(|uid| user.parse::<u64>() == Ok(uid))
+        && id.len() <= 64
         && id.bytes().all(|c| c.is_ascii_alphanumeric()))
     .then_some(id)
 }
@@ -115,7 +116,7 @@ fn session(run: &Run) -> Result<u64> {
             return Ok(false);
         };
         Ok(observed == expected
-            && admin_session(listing, expected) == Some(queried.as_str())
+            && admin_session(listing, Some(expected)) == Some(queried.as_str())
             && session_valid(&properties))
     })?;
 
@@ -328,8 +329,8 @@ pub fn readiness(run: &Run, machine: &[u8]) -> Result<crate::lifecycle::Guest> {
         }
     }
     let env = session_env(session(run)?);
-    stack(run, &env)?;
-    capture(run, &env)?;
+    // Both probes use the confirmed login session. Neither sends input.
+    run.independent(|| stack(run, &env), || capture(run, &env))?;
     let output = Deadline::new(run.config.session_timeout()?).output(
         run,
         &with_env(
@@ -433,10 +434,10 @@ mod tests {
     #[test]
     fn exact_local_session_only() {
         let session = "c1 1000 admin seat0 tty2";
-        assert_eq!(admin_session(session, 1000), Some("c1"));
-        assert_eq!(admin_session(session, 1001), None);
+        assert_eq!(admin_session(session, Some(1000)), Some("c1"));
+        assert_eq!(admin_session(session, Some(1001)), None);
         assert_eq!(
-            admin_session(&format!("{session}\n2 1000 admin seat0 tty3"), 1000),
+            admin_session(&format!("{session}\n2 1000 admin seat0 tty3"), Some(1000)),
             None
         );
         let properties = "Active=yes\nName=admin\nType=x11\nState=active\nRemote=no\nSeat=seat0";

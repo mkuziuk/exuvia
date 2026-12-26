@@ -10,7 +10,7 @@ use crate::{Error, Result, Run, env_or, pins, transport};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
-pub use helpers::{Helper, helper, ship_helpers};
+pub use helpers::{Helper, ship_helpers};
 pub use install::{emulation, inspect, install};
 pub use normalize::normalize;
 pub use readiness::{prepare_console, readiness};
@@ -116,7 +116,7 @@ pub fn bridge(
         return Err(Error::blocked("invalid bridge credential request"));
     }
     let state = run.state()?;
-    let client = helpers::resolve(&run.id, state.windows_runtime_helpers.as_deref(), BRIDGE)?;
+    let client = state.windows_helper(BRIDGE)?;
     let root = env_or("EXUVIA_WINDOWS_GUEST_ROOT", GUEST_ROOT);
     let winapp = env_or("EXUVIA_WINDOWS_UI", &format!(r"{root}\winapp.exe"));
     let expected_user = transport::user(&state)?;

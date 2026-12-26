@@ -1,6 +1,6 @@
 //! Host staging and evidence. Installation itself belongs to the guest helpers.
 
-use super::{Format, InstallerReply, StagedArtifact, installed_field};
+use super::{Format, InstallerReply, StagedArtifact, installed_field, macos};
 use crate::{Error, Result, Run, env_or, safe_name, transport};
 
 const STAGING: &str = "/tmp/exuvia-artifacts";
@@ -17,7 +17,20 @@ fn destination(run: &Run, staged: &StagedArtifact) -> Result<(String, String)> {
 }
 
 pub(super) fn macos(run: &Run, staged: &StagedArtifact) -> Result<InstallerReply> {
-    let (directory, remote) = destination(run, staged)?;
+    // A private upload cannot change focus. Wait for both it and the
+    // fresh desktop proof before dispatching any installer or application.
+    let upload = || {
+        let (directory, remote) = destination(run, staged)?;
+        let installer = run.config.home.join("libexec/install-artifact.zsh");
+        transport::push_files(run, &[staged.payload.clone(), installer], &directory)?;
+        Ok((format!("{directory}/install-artifact.zsh"), remote))
+    };
+    let (helper, remote) = if staged.before_boot {
+        run.independent(|| macos::setup(run, macos::Stage::Desktop), upload)?
+            .1
+    } else {
+        upload()?
+    };
     let app_name = staged.app_name.as_str();
     let guest_name = if app_name.is_empty() && staged.format == Format::Bundle {
         staged
@@ -28,9 +41,6 @@ pub(super) fn macos(run: &Run, staged: &StagedArtifact) -> Result<InstallerReply
     } else {
         app_name
     };
-    let installer = run.config.home.join("libexec/install-artifact.zsh");
-    transport::push_files(run, &[staged.payload.clone(), installer], &directory)?;
-    let helper = format!("{directory}/install-artifact.zsh");
     let output = staged.invoke(run, || {
         transport::output(run, &["/bin/zsh", &helper, &remote, guest_name], None)
     })?;

@@ -33,15 +33,13 @@ fn destination(id: &str, name: &str) -> (String, &'static str) {
     }
 }
 
-pub fn helper(run: &Run, name: &str) -> Result<String> {
-    resolve(
-        &run.id,
-        run.state()?.windows_runtime_helpers.as_deref(),
-        name,
-    )
+impl crate::state::RunState {
+    pub fn windows_helper(&self, name: &str) -> Result<String> {
+        resolve(&self.run_id, self.windows_runtime_helpers.as_deref(), name)
+    }
 }
 
-pub(super) fn resolve(id: &str, helpers: Option<&[Helper]>, name: &str) -> Result<String> {
+fn resolve(id: &str, helpers: Option<&[Helper]>, name: &str) -> Result<String> {
     if !matches!(name, BRIDGE | INSTALLER) {
         return Err(Error::blocked("unknown Windows guest helper"));
     }

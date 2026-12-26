@@ -71,6 +71,33 @@ jq -e '.checkpoint_rejected and (.success | not)' "$result/evidence/no-desktop.j
 MOCK_WRONG_DESKTOP_SIZE=1 expect_exit 2 exuvia observe --run-id "$id" --name cropped
 [[ ! -e "$result/evidence/cropped.png" && ! -e "$result/evidence/cropped.desktop.png" ]]
 expect_exit 64 exuvia timeline add --run-id "$id" --name cropped --title Cropped --description Failed --status PASS
+
+# Delay these changes until after the window arrives. A complete image in
+# the original descriptor cannot vouch for a substitute or a retired policy.
+cat > "$temp/changed-scp" <<'MOCK'
+#!/bin/zsh
+set -eu
+"$EXUVIA_HOME/tests/mocks/scp-recording" "$@"
+[[ "${@[-2]}" == *.desktop.png ]] && exit 0
+if [[ $change == policy ]]; then
+  jq '.video = {status:"omitted"} | .credentials = {status:"omitted"}' "$record" > "$record.changed"
+  mv "$record.changed" "$record"
+else
+  mv "${@[-1]}" "${@[-1]}.original"
+  print -r -- replacement > "${@[-1]}"
+fi
+MOCK
+chmod +x "$temp/changed-scp"
+for change in policy window; do
+  record=$(state_path "$id")
+  cp "$record" "$temp/unchanged"
+  expect_exit 2 env change="$change" record="$record" EXUVIA_SCP_BIN="$temp/changed-scp" \
+    "$EXUVIA_HOME/bin/exuvia" observe --run-id "$id" --name "changed-$change"
+  [[ ! -e "$result/evidence/changed-$change.png" && ! -e "$result/evidence/changed-$change.desktop.png" ]]
+  jq -e '.checkpoint_rejected and (.success | not)' "$result/evidence/changed-$change.json" >/dev/null
+  cp "$temp/unchanged" "$record"
+done
+
 expect_exit 2 exuvia observe --run-id "$id" --name other-app --app Unrelated
 jq -e '.success == false and .checkpoint_rejected' "$result/evidence/other-app.json" >/dev/null
 [[ ! -e "$result/evidence/other-app.png" ]]
@@ -121,6 +148,7 @@ jq -e '.success == false and .checkpoint_rejected and .data.snapshot_id' "$resul
 cat > "$temp/redirect-scp" <<'MOCK'
 #!/bin/zsh
 set -eu
+[[ "${@[-2]}" == *.desktop.png ]] || exec "$EXUVIA_HOME/tests/mocks/scp-recording" "$@"
 mv "$root/evidence" "$root/old"
 if [[ "$swap" == link ]]; then
   ln -s "$outside" "$root/evidence"
@@ -135,7 +163,7 @@ for swap in link directory; do
   expect_exit 2 env root="$result" swap="$swap" outside="$temp/outside" EXUVIA_SCP_BIN="$temp/redirect-scp" \
     "$EXUVIA_HOME/bin/exuvia" observe --run-id "$id" --name "swap-$swap"
   [[ -d "$result/old" && -z $(ls -A "$result/evidence/") && -z $(ls -A "$temp/outside") ]]
-  [[ ! -e "$result/old/swap-$swap.png" ]]
+  [[ ! -e "$result/old/swap-$swap.png" && ! -e "$result/old/swap-$swap.desktop.png" ]]
   if [[ $swap == link ]]; then unlink "$result/evidence"; else rmdir "$result/evidence"; fi
   mv "$result/old" "$result/evidence"
 done
@@ -533,12 +561,29 @@ for fault in wrong-pid lost-focus other-dialog; do
   id=$(new_run_for macos "desktop-$fault")
   consent=none
   [[ $fault != other-dialog ]] || consent=other
+  : > "$mock_root/ssh-commands"
+  : > "$mock_root/scp-commands"
   MOCK_MAC_LOGIN=$fault MOCK_CONSENT=$consent expect_exit 2 exuvia start --run-id "$id" --artifact "$temp/fixture.zip"
+  # A completed upload does not authorize installation after failed setup.
+  assert_file_contains "$mock_root/scp-commands" "install-artifact.zsh"
+  if grep -Fq 'install-artifact.zsh' "$mock_root/ssh-commands"; then exit 1; fi
   [[ -e "$mock_root/finder-open" && ! -e "$mock_root/consent-clicked" ]]
   jq -e '.application | .status == "preparing" and .requested_at and (has("installation") or has("launch") | not)' "$(state_path "$id")" >/dev/null
   exuvia finish --run-id "$id" --status BLOCKED --summary "Desktop unavailable" >/dev/null
 done
 /bin/rm "$mock_root/finder-open"
+
+cat > "$temp/reject-upload" <<'MOCK'
+#!/bin/zsh
+[[ "$*" != *install-artifact.zsh* ]] || exit 1
+exec "$EXUVIA_HOME/tests/mocks/scp-recording" "$@"
+MOCK
+chmod +x "$temp/reject-upload"
+id=$(new_run_for macos upload-failed)
+EXUVIA_SCP_BIN="$temp/reject-upload" expect_exit 2 exuvia start --run-id "$id" --artifact "$temp/fixture.zip"
+[[ -s "$(result_for "$id")/evidence/setup-desktop.png" ]]
+jq -e '.application.status == "preparing"' "$(state_path "$id")" >/dev/null
+exuvia finish --run-id "$id" --status BLOCKED --summary "Upload unavailable" >/dev/null
 
 # Clearing the two stock macOS notices must not click an unrelated banner,
 # turn a setup action into an app launch, or act again at prelaunch.

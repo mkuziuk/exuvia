@@ -62,10 +62,6 @@ fn confirm_start(run: &Run, app: &str) -> Result<()> {
 }
 
 fn install_and_launch(run: &Run, artifact: StagedArtifact) -> Result<String> {
-    if run.platform == Platform::Macos {
-        macos::setup(run, macos::Stage::Desktop)?;
-    }
-
     check_interrupted()?;
     let installed = artifact.install(run);
     check_interrupted()?;
@@ -120,7 +116,6 @@ pub fn ui(run: &Run, timeout: u64, args: &[&str]) -> Result<Vec<u8>> {
         error
     })?;
     if see {
-        response.prepare_observation(run.platform)?;
         response.commit_observation(run)?;
     }
     Ok(response.bytes)
@@ -145,35 +140,52 @@ impl UiOutput {
         }
     }
 
-    pub(crate) fn windows(
-        bytes: Vec<u8>,
-        document: Option<Value>,
-        target: Option<(windows::Window, String)>,
-    ) -> Self {
-        Self {
-            bytes,
-            document,
+    pub(crate) fn windows(reply: Value, target: Option<(windows::Window, String)>) -> Result<Self> {
+        if !crate::json::fits_ui(&reply) {
+            return Err(Error::blocked(
+                "Windows UI response exceeds the nesting limit",
+            ));
+        }
+        Ok(Self {
+            document: Some(reply),
             target,
             ..Self::default()
-        }
+        })
     }
 
-    fn prepare_observation(&mut self, platform: Platform) -> Result<Option<Value>> {
-        let mut reply = match self
-            .document
-            .take()
-            .map_or_else(|| crate::json::parse_ui(&self.bytes), Ok)
-        {
-            Ok(reply) => reply,
-            // Plain POSIX output can be displayed but cannot authorize a field.
-            Err(_) if platform != Platform::Windows => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        if let Some((bytes, digest)) = checkpoint::prepare_form(&mut reply)? {
-            self.digest = Some(digest);
-            self.bytes = bytes;
+    // Keep POSIX stdout intact unless it needs a fresh secure-field stamp.
+    // Windows already supplies a tree, so encode it once, after stamping.
+    fn prepare(mut self, see: bool) -> Result<Self> {
+        if see && self.document.is_none() {
+            self.document = crate::json::parse_ui(&self.bytes).ok();
         }
-        Ok(Some(reply))
+        if let Some(reply) = &mut self.document {
+            let secure = see && checkpoint::stamp_form(reply);
+            if secure || self.bytes.is_empty() {
+                self.bytes = serde_json::to_vec(reply)?;
+                self.digest = secure.then(|| crate::sha256(&self.bytes));
+                self.bytes.push(b'\n');
+            }
+        }
+        Ok(self)
+    }
+
+    fn launch_identity(&mut self) -> Result<String> {
+        let reply = match self.document.take() {
+            Some(tree) => tree,
+            None => crate::json::parse_ui(&self.bytes)?,
+        };
+        if reply["success"] != true {
+            return Err(Error::blocked("guest failed to confirm launch"));
+        }
+        let data = &reply["data"];
+        match first([&data["app_name"], &data["app"]]) {
+            Value::String(name) if valid_identity(name) => Ok(name.clone()),
+            Value::Null if data["processId"].as_u64().is_some_and(|id| id > 0) => {
+                Ok(data["processId"].to_string())
+            }
+            _ => Err(Error::blocked("launch did not identify one app")),
+        }
     }
 
     fn record_target(&mut self, state: &mut crate::state::RunState) {
@@ -195,6 +207,25 @@ impl UiOutput {
     }
 }
 
+fn ui_bytes(response: &Result<UiOutput>) -> &[u8] {
+    match response {
+        Ok(reply) => &reply.bytes,
+        Err(error) => &error.stdout,
+    }
+}
+
+// Reserve before dispatch. The writer holds both inodes across the guest
+// call and can publish exactly one reply, including a failed command's stdout.
+fn reserve_ui<'a>(run: &'a Run, name: &'a str) -> Result<impl FnOnce(&[u8]) -> Result<()> + 'a> {
+    let directory = crate::evidence::Directory::pin(run, "evidence")?;
+    let mut file = directory.reserve(name)?;
+    Ok(move |bytes: &[u8]| {
+        directory.verify(name, &file)?;
+        file.write_all(bytes)?;
+        directory.verify(name, &file)
+    })
+}
+
 fn send_ui(run: &Run, timeout: u64, args: &[&str], save: Option<&str>) -> Result<UiOutput> {
     check_interrupted()?;
     if args.is_empty() || !(1..=999).contains(&timeout) {
@@ -212,18 +243,11 @@ fn send_ui(run: &Run, timeout: u64, args: &[&str], save: Option<&str>) -> Result
         }
         _ => None,
     };
-    // Reserve before dispatch and hold both inodes across the guest call.
-    let saved = if let Some(name) = save {
-        let directory = crate::evidence::Directory::pin(run, "evidence")?;
-        let file = directory.reserve(name)?;
-        Some((directory, name, file))
-    } else {
-        None
-    };
     // Even a plain Peekaboo launch can change the active application.
     // Only a structured reply can establish a fresh launch receipt.
     let confirm_launch =
         launch.filter(|_| run.platform != Platform::Macos || args.contains(&"--json"));
+    let save = save.map(|name| reserve_ui(run, name)).transpose()?;
     if let Some(token) = launch
         && run.platform != Platform::Windows
     {
@@ -233,19 +257,15 @@ fn send_ui(run: &Run, timeout: u64, args: &[&str], save: Option<&str>) -> Result
         Platform::Macos => macos::ui(run, timeout, args).map(UiOutput::raw),
         Platform::Linux => linux_ui(run, timeout, args).map(UiOutput::raw),
         Platform::Windows => windows::ui(run, timeout, args),
-    };
-    if let Some((directory, name, mut file)) = saved {
-        directory.verify(name, &file)?;
-        file.write_all(match &response {
-            Ok(reply) => &reply.bytes,
-            Err(error) => &error.stdout,
-        })?;
-        directory.verify(name, &file)?;
+    }
+    .and_then(|output| output.prepare(args[0] == "see"));
+    if let Some(write) = save {
+        write(ui_bytes(&response))?;
     }
     check_interrupted()?;
     let response = response.and_then(|mut response| {
         if let Some(token) = confirm_launch {
-            let app = match launch_identity(&response.bytes) {
+            let app = match response.launch_identity() {
                 Ok(app) => app,
                 Err(error) => return Err(error.with_stdout(response.bytes)),
             };
@@ -265,21 +285,6 @@ fn send_ui(run: &Run, timeout: u64, args: &[&str], save: Option<&str>) -> Result
         let _ = failed_ui(run, launch.is_some());
     }
     response
-}
-
-pub(crate) fn launch_identity(bytes: &[u8]) -> Result<String> {
-    let reply = crate::json::parse_ui(bytes)?;
-    if reply["success"] != true {
-        return Err(Error::blocked("guest failed to confirm launch"));
-    }
-    let data = &reply["data"];
-    match first([&data["app_name"], &data["app"]]) {
-        Value::String(name) if valid_identity(name) => Ok(name.clone()),
-        Value::Null if data["processId"].as_u64().is_some_and(|id| id > 0) => {
-            Ok(data["processId"].to_string())
-        }
-        _ => Err(Error::blocked("launch did not identify one app")),
-    }
 }
 
 fn linux_ui(run: &Run, timeout: u64, args: &[&str]) -> Result<Vec<u8>> {
@@ -323,14 +328,13 @@ fn failed_ui(run: &Run, launch: bool) -> Result<()> {
     }
 
     if run.platform == Platform::Linux {
-        let mut index = 0;
-        run.modify(|state| {
-            index = state
+        let index = run.modify(|state| {
+            let index = state
                 .ui_failure_evidence_count
                 .checked_add(1)
                 .ok_or_else(|| Error::blocked("invalid evidence count"))?;
             state.ui_failure_evidence_count = index;
-            Ok(())
+            Ok(index)
         })?;
         let budget = run.config.ui_timeout()?.min(run.config.ssh_timeout()?);
         transport::with_timeout(std::time::Duration::from_secs(budget), || {
@@ -384,7 +388,10 @@ mod tests {
             (json!({"processId":5150}), "5150"),
         ] {
             let reply = json!({"success":true,"data":data}).to_string();
-            assert_eq!(launch_identity(reply.as_bytes()).unwrap(), expected);
+            assert_eq!(
+                UiOutput::raw(reply.into_bytes()).launch_identity().unwrap(),
+                expected
+            );
         }
         for input in [
             r#"{"success":false,"data":{"app":"Demo"}}"#,
@@ -395,7 +402,11 @@ mod tests {
             r#"{"success":true,"data":{"app_name":"Fake\nAPP=Other"}}"#,
             r#"{"success":true,"data":{"app":"One","app":"Two"}}"#,
         ] {
-            assert!(launch_identity(input.as_bytes()).is_err());
+            assert!(
+                UiOutput::raw(input.as_bytes().to_vec())
+                    .launch_identity()
+                    .is_err()
+            );
         }
     }
 }

@@ -6,15 +6,62 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, FixedOffset, SecondsFormat, SubsecRound, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
 use crate::{Error, Result};
 
-pub fn now() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+/// Join both operations before the caller handles either outcome. Some
+/// startup probes can be retried only after the other gate succeeds.
+pub fn parallel<A, B: Send>(
+    first: impl FnOnce() -> A,
+    second: impl FnOnce() -> B + Send,
+) -> Result<(A, B)> {
+    std::thread::scope(|scope| {
+        let job = std::thread::Builder::new().spawn_scoped(scope, second)?;
+        let a = first();
+        let b = job.join().map_err(|_| Error::blocked("worker failed"))?;
+        Ok((a, b))
+    })
+}
+
+/// Keep the original receipt spelling for round trips and exact attempt
+/// matching. Reports can compare instants without parsing the same text again.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct Timestamp {
+    text: Box<str>,
+    #[serde(skip)]
+    instant: DateTime<FixedOffset>,
+}
+
+impl<'de> Deserialize<'de> for Timestamp {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let text = Box::<str>::deserialize(d)?;
+        let instant = DateTime::parse_from_rfc3339(&text).map_err(serde::de::Error::custom)?;
+        Ok(Self { text, instant })
+    }
+}
+
+impl Timestamp {
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    pub fn seconds_since(&self, start: &Self) -> Option<i64> {
+        (self.instant >= start.instant).then(|| (self.instant - start.instant).num_seconds())
+    }
+}
+
+pub fn now() -> Timestamp {
+    let instant = Utc::now().fixed_offset().trunc_subsecs(0);
+    Timestamp {
+        text: instant.to_rfc3339_opts(SecondsFormat::Secs, true).into(),
+        instant,
+    }
 }
 
 pub fn epoch() -> u64 {

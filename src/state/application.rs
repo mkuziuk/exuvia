@@ -1,11 +1,11 @@
 //! Keep installation proof, the active launch and the outcome of `start`
 //! together. A lost guest reply must leave a durable, non-passing state.
-use super::{RunState, present, timestamp};
+use super::{RunState, present};
 use crate::{
-    Backend, Error, Platform, Result, Target, lowercase_sha256, now,
+    Backend, Error, Platform, Result, Target, Timestamp, lowercase_sha256, now,
     workflow::{Format, valid_identity},
 };
-use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::path::Path;
 
 fn identity<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
@@ -18,51 +18,26 @@ fn identity<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::E
     Ok(value)
 }
 
-// Serde otherwise accepts positional arrays in place of named receipts.
-fn receipt<'de, T: DeserializeOwned, D: Deserializer<'de>>(
-    d: D,
-) -> std::result::Result<T, D::Error> {
-    crate::json::object(&serde_json::Value::deserialize(d)?)
-        .ok_or_else(|| serde::de::Error::custom("invalid application receipt"))
-}
-
-fn optional_receipt<'de, D: Deserializer<'de>>(
-    d: D,
-) -> std::result::Result<Option<Installation>, D::Error> {
-    receipt(d).map(Some)
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Installation {
     #[serde(deserialize_with = "identity")]
     pub artifact: String,
     pub sha256: String,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, deserialize_with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub transferred_sha256: Option<String>,
     pub architecture: String,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, deserialize_with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub artifact_type: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, deserialize_with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub x64_emulated: Option<bool>,
     #[serde(deserialize_with = "identity")]
     pub token: String,
-    #[serde(deserialize_with = "timestamp")]
-    pub started_at: String,
-    #[serde(deserialize_with = "timestamp")]
-    pub installed_at: String,
+    pub started_at: Timestamp,
+    pub installed_at: Timestamp,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -72,8 +47,7 @@ pub struct Launch {
     pub token: String,
     #[serde(deserialize_with = "identity")]
     pub app: String,
-    #[serde(deserialize_with = "timestamp")]
-    pub launched_at: String,
+    pub launched_at: Timestamp,
 }
 
 /// A manual retry can prove a new launch. Only the original `start` can
@@ -84,28 +58,21 @@ pub enum Setup {
     Manual {},
     RelaunchRequired {},
     Requested {
-        #[serde(deserialize_with = "timestamp")]
-        requested_at: String,
+        requested_at: Timestamp,
     },
     Confirmed {
-        #[serde(deserialize_with = "timestamp")]
-        requested_at: String,
-        #[serde(deserialize_with = "timestamp")]
-        completed_at: String,
+        requested_at: Timestamp,
+        completed_at: Timestamp,
     },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstallAttempt {
-    #[serde(deserialize_with = "timestamp")]
-    started_at: String,
+    started_at: Timestamp,
     installer_exited: bool,
-    #[serde(
-        default,
-        deserialize_with = "optional_receipt",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, deserialize_with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     previous: Option<Installation>,
     setup: Setup,
 }
@@ -113,11 +80,8 @@ pub struct InstallAttempt {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LaunchAttempt {
-    #[serde(
-        default,
-        deserialize_with = "optional_receipt",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, deserialize_with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     installation: Option<Installation>,
     #[serde(deserialize_with = "identity")]
     token: String,
@@ -129,27 +93,22 @@ pub struct LaunchAttempt {
 pub enum Application {
     Idle {},
     Preparing {
-        #[serde(deserialize_with = "timestamp")]
-        requested_at: String,
+        requested_at: Timestamp,
     },
     Installing(InstallAttempt),
     Installed {
-        #[serde(deserialize_with = "receipt")]
         installation: Installation,
         setup: Setup,
     },
     Launching(LaunchAttempt),
     Launched {
-        #[serde(deserialize_with = "receipt")]
         installation: Installation,
-        #[serde(deserialize_with = "receipt")]
         launch: Launch,
         setup: Setup,
     },
     // A built-in POSIX app has no installer. Dropping the installation from
     // a Launched receipt must never turn it into a valid standalone launch.
     Standalone {
-        #[serde(deserialize_with = "receipt")]
         launch: Launch,
         setup: Setup,
     },
@@ -181,7 +140,7 @@ impl RunState {
         }
     }
 
-    pub fn request_app_start(&mut self, requested_at: String) -> Result<()> {
+    pub fn request_app_start(&mut self, requested_at: Timestamp) -> Result<()> {
         if !matches!(self.application, Some(Idle {})) {
             return Err(Error::blocked("application setup was already requested"));
         }
@@ -200,7 +159,7 @@ impl RunState {
             && launch.token == installation.token
         {
             *setup = Confirmed {
-                requested_at: std::mem::take(requested_at),
+                requested_at: requested_at.clone(),
                 completed_at: now(),
             };
             return Ok(());
@@ -251,7 +210,7 @@ impl RunState {
         Ok(())
     }
 
-    pub fn begin_install(&mut self, started_at: &str, before_boot: bool) -> Result<()> {
+    pub fn begin_install(&mut self, started_at: &Timestamp, before_boot: bool) -> Result<()> {
         self.check_install(before_boot)?;
         let launched = matches!(
             self.application,
@@ -262,7 +221,7 @@ impl RunState {
             setup = RelaunchRequired {};
         }
         self.application = Some(Installing(InstallAttempt {
-            started_at: started_at.into(),
+            started_at: started_at.clone(),
             installer_exited: false,
             previous,
             setup,
@@ -270,9 +229,9 @@ impl RunState {
         Ok(())
     }
 
-    pub fn installer_exited(&mut self, started: &str) -> Result<()> {
+    pub fn installer_exited(&mut self, started: &Timestamp) -> Result<()> {
         if let Some(Installing(attempt)) = &mut self.application
-            && attempt.started_at == started
+            && &attempt.started_at == started
             && !attempt.installer_exited
         {
             attempt.installer_exited = true;
@@ -363,18 +322,6 @@ impl RunState {
             || self.linux_x64 == Some(true)
     }
 
-    /// Only a committed receipt associates the digest with a particular
-    /// build. Staging files may belong to a newer, unsuccessful attempt.
-    pub fn artifact_checksum(&self) -> Option<&str> {
-        let receipt = self.installation()?;
-        let digest = &receipt.sha256;
-        match &receipt.transferred_sha256 {
-            None if self.requires_transfer_proof() => None,
-            Some(guest) if guest != digest => None,
-            _ => lowercase_sha256(digest).then_some(digest),
-        }
-    }
-
     pub fn application_blocker(&self, target: &Target) -> Option<&'static str> {
         let installation = match self.application.as_ref() {
             Some(Idle {}) => return None,
@@ -393,7 +340,10 @@ impl RunState {
             }) if launch.token == installation.token => installation,
             _ => return Some("Application setup did not complete."),
         };
-        if self.artifact_checksum().is_none() {
+        if installation
+            .checksum(self.requires_transfer_proof())
+            .is_none()
+        {
             return Some("The installed artifact checksum could not be verified.");
         }
         (!installation.matches_target(target, self.linux_x64))
@@ -402,6 +352,16 @@ impl RunState {
 }
 
 impl Installation {
+    /// Only a committed receipt associates the digest with a particular
+    /// build. Staging files may belong to a newer, unsuccessful attempt.
+    pub fn checksum(&self, requires_readback: bool) -> Option<&str> {
+        match &self.transferred_sha256 {
+            None if requires_readback => None,
+            Some(guest) if guest != &self.sha256 => None,
+            _ => lowercase_sha256(&self.sha256).then_some(&self.sha256),
+        }
+    }
+
     fn matches_target(&self, target: &Target, linux_x64: Option<bool>) -> bool {
         let Ok(format) = Format::from_path(target.platform, Path::new(&self.artifact)) else {
             return false;
@@ -434,6 +394,10 @@ mod tests {
     use serde_json::json;
 
     const AT: &str = "2026-01-01T00:00:00Z";
+    fn at() -> Timestamp {
+        Timestamp::deserialize(json!(AT)).unwrap()
+    }
+
     const TOKEN: &str = "/Applications/Fixture.app";
 
     fn package() -> Installation {
@@ -445,14 +409,14 @@ mod tests {
             artifact_type: None,
             x64_emulated: None,
             token: TOKEN.into(),
-            started_at: AT.into(),
-            installed_at: AT.into(),
+            started_at: at(),
+            installed_at: at(),
         }
     }
 
     fn install(s: &mut RunState) {
-        s.begin_install(AT, false).unwrap();
-        s.installer_exited(AT).unwrap();
+        s.begin_install(&at(), false).unwrap();
+        s.installer_exited(&at()).unwrap();
         s.confirm_install(package()).unwrap();
     }
 
@@ -494,19 +458,20 @@ mod tests {
         let mut s = RunState::for_test();
         install(&mut s);
         launch(&mut s);
-        s.begin_install(AT, false).unwrap();
+        s.begin_install(&at(), false).unwrap();
         assert_eq!(s.installation().unwrap().token, TOKEN);
         assert!(s.launch().is_none() && !s.can_target_form());
         assert!(!passes(&s));
         assert!(s.confirm_install(package()).is_err());
-        assert!(s.installer_exited("other-attempt").is_err());
+        let other = Timestamp::deserialize(json!("2026-01-01T00:01:00Z")).unwrap();
+        assert!(s.installer_exited(&other).is_err());
         assert!(s.begin_launch(TOKEN).is_err());
-        assert!(s.begin_install(AT, false).is_err());
-        s.installer_exited(AT).unwrap();
-        assert!(s.installer_exited(AT).is_err());
+        assert!(s.begin_install(&at(), false).is_err());
+        s.installer_exited(&at()).unwrap();
+        assert!(s.installer_exited(&at()).is_err());
         assert!(s.begin_launch(TOKEN).is_err());
         let mut wrong = package();
-        wrong.started_at = "2026-01-01T00:01:00Z".into();
+        wrong.started_at = other;
         assert!(s.confirm_install(wrong).is_err());
         install(&mut s);
         assert!(!passes(&s));
@@ -517,8 +482,8 @@ mod tests {
     #[test]
     fn individual_retries_cannot_confirm_combined_start() {
         let mut s = RunState::for_test();
-        s.request_app_start(AT.into()).unwrap();
-        assert!(s.request_app_start(AT.into()).is_err());
+        s.request_app_start(at()).unwrap();
+        assert!(s.request_app_start(at()).is_err());
         assert!(!passes(&s));
         install(&mut s);
         assert!(!passes(&s));
@@ -530,7 +495,7 @@ mod tests {
         assert!(!passes(&s));
 
         let mut started = RunState::for_test();
-        started.request_app_start(AT.into()).unwrap();
+        started.request_app_start(at()).unwrap();
         install(&mut started);
         launch(&mut started);
         started.confirm_app_start("Fixture").unwrap();
@@ -595,42 +560,67 @@ mod tests {
     #[test]
     fn receipt_fields_must_be_named_nonempty_and_complete() {
         let mut s = RunState::for_test();
-        s.request_app_start(AT.into()).unwrap();
+        s.request_app_start(at()).unwrap();
         install(&mut s);
         launch(&mut s);
         s.confirm_app_start("Fixture").unwrap();
         let current = json!(s.application);
-        assert!(Application::deserialize(&current).is_ok());
+        let decode = |application: serde_json::Value| {
+            let mut raw = json!(s);
+            raw["application"] = application;
+            RunState::decode(raw, "fixture", crate::state::Access::Normal).map(|(state, _)| state)
+        };
+        assert!(decode(current.clone()).is_ok());
+        let positional = json!([
+            "/tmp/Fixture.zip",
+            "a".repeat(64),
+            "b".repeat(64),
+            "arm64",
+            "zip",
+            false,
+            TOKEN,
+            AT,
+            AT
+        ]);
+        let mut retry = json!({
+            "status":"installing", "started_at":AT, "installer_exited":false,
+            "previous":current["installation"], "setup":{"status":"relaunch_required"}
+        });
+        assert!(decode(retry.clone()).is_ok());
+        retry["previous"] = positional.clone();
+        assert!(decode(retry).is_err());
         for (field, invalid) in [
             ("/launch", json!([TOKEN, "Fixture", AT])),
             ("/launch/token", json!("  ")),
             ("/launch/app", json!("Fake\napplication")),
             ("/launch/launched_at", json!("today")),
             ("/installation", json!({})),
+            ("/installation", positional),
             ("/installation/token", json!("")),
             ("/installation/started_at", json!(null)),
             ("/installation/installed_at", json!("now")),
             ("/setup/status", json!("manual")),
+            ("/setup", json!(["confirmed", AT, AT])),
             ("/setup/requested_at", json!("bad")),
             ("/setup/completed_at", json!("bad")),
         ] {
             let mut raw = current.clone();
             *raw.pointer_mut(field).unwrap() = invalid;
-            assert!(Application::deserialize(&raw).is_err(), "{field}");
+            assert!(decode(raw).is_err(), "{field}");
         }
         for field in ["installation", "launch", "setup"] {
             let mut raw = current.clone();
             raw.as_object_mut().unwrap().remove(field);
-            assert!(Application::deserialize(&raw).is_err(), "{field}");
+            assert!(decode(raw).is_err(), "{field}");
         }
         for optional in ["transferred_sha256", "artifact_type", "x64_emulated"] {
             let mut raw = current.clone();
             raw["installation"][optional] = json!(null);
-            assert!(Application::deserialize(&raw).is_err(), "{optional}");
+            assert!(decode(raw).is_err(), "{optional}");
         }
         let mut raw = current;
         raw["launch"]["token"] = json!("prior-token");
-        s.application = Some(Application::deserialize(&raw).unwrap());
+        let s = decode(raw).unwrap();
         assert!(s.launch().is_none() && !s.can_target_form() && !passes(&s));
     }
 

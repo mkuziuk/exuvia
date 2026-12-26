@@ -9,7 +9,7 @@ use super::{
 use crate::{Error, Outcome, Result, Run, check_interrupted, timeline};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{fs::File, io::Write, thread, time::Duration};
+use std::{fs::File, thread, time::Duration};
 
 const CENTER: &str = "UserNotificationCenter";
 const RENEWAL: &str = "“Peekaboo” is requesting to bypass the system private window picker and directly access your screen and audio.";
@@ -28,10 +28,7 @@ fn saved_ui(run: &Run, name: &str, timeout: u64, args: &[&str]) -> Result<Reply>
     let filename = format!("{name}.json");
     let path = evidence(run, &filename)?;
     let result = send_ui(run, timeout, args, Some(&filename));
-    let bytes = match &result {
-        Ok(output) => &output.bytes,
-        Err(error) => &error.stdout,
-    };
+    let bytes = super::ui_bytes(&result);
     check_interrupted()?;
     let mut reply: Reply = crate::json::parse_ui(bytes)
         .ok()
@@ -212,27 +209,17 @@ fn prepare_desktop(run: &Run) -> Result<bool> {
     };
     // This is guest setup. Dispatch directly to Peekaboo so Finder can never
     // issue a product launch receipt or change the recorded installer token.
-    let dir = crate::evidence::Directory::pin(run, "evidence")?;
-    let file = "setup-finder.json";
-    let mut receipt = dir.reserve(file)?;
-    let result = ui(
-        run,
-        timeout,
-        &[
-            "app",
-            "launch",
-            "com.apple.finder",
-            "--wait-until-ready",
-            "--json",
-        ],
-    );
-    dir.verify(file, &receipt)?;
-    receipt.write_all(match &result {
-        Ok(bytes) => bytes,
-        Err(error) => &error.stdout,
-    })?;
-    dir.verify(file, &receipt)?;
-    let reply = crate::json::parse_ui(&result?)?;
+    let args = [
+        "app",
+        "launch",
+        "com.apple.finder",
+        "--wait-until-ready",
+        "--json",
+    ];
+    let write = super::reserve_ui(run, "setup-finder.json")?;
+    let result = ui(run, timeout, &args).map(super::UiOutput::raw);
+    write(super::ui_bytes(&result))?;
+    let reply = crate::json::parse_ui(&result?.bytes)?;
     if reply["success"] != true
         || reply["data"]["action"] != "launch"
         || reply["data"]["bundle_id"] != "com.apple.finder"

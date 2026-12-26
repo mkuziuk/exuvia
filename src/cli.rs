@@ -281,9 +281,10 @@ impl Secret {
         };
         // A missing snapshot, even a missing result directory, must enter
         // the safety handler if the caller is trying to clear a field.
-        let run = Run::for_secret(cfg, &field.run_id, name.is_none())?;
+        let (run, state) = Run::for_secret(cfg, &field.run_id, name.is_none())?;
         secret::action(
             &run,
+            &state,
             &field.app,
             &field.snapshot,
             &field.element_id,
@@ -293,9 +294,10 @@ impl Secret {
 }
 
 impl Report {
-    fn write(&self, run: &Run) -> Result<()> {
+    fn write(&self, run: &Run, state: &crate::state::RunState) -> Result<()> {
         report::report(
             run,
+            state,
             self.status,
             &self.summary,
             self.request_file.as_deref(),
@@ -343,7 +345,7 @@ impl Report {
             self.summary = format!("{} {}", problems.join(" "), self.summary);
         }
         if run.has_results() {
-            self.write(&run)?;
+            self.write(&run, &run.state()?)?;
         } else {
             run.edit(|s| s.outcome = Some(Outcome::Blocked))?;
         }
@@ -558,11 +560,10 @@ impl Command {
                 window_title,
                 window_id,
             } => {
-                writeln!(
-                    io::stdout(),
-                    "{}",
-                    workflow::observe(&guest(&run_id)?, &name, &app, &window_title, &window_id)?
-                )?;
+                let (run, state) = Run::guest(&cfg, &run_id)?;
+                let summary =
+                    workflow::observe(&run, &state, &name, &app, &window_title, &window_id)?;
+                writeln!(io::stdout(), "{summary}")?;
             }
             Self::Push {
                 run_id,
@@ -593,9 +594,9 @@ impl Command {
                 screenshot,
                 accessibility,
             }) => {
-                let (run, _) = Run::open(&cfg, &run_id)?;
+                let (run, state) = Run::open(&cfg, &run_id)?;
                 let evidence = match name {
-                    Some(name) => timeline::Evidence::checkpoint(&run, &name)?,
+                    Some(name) => timeline::Evidence::checkpoint(&run, &state, &name)?,
                     None => timeline::Evidence {
                         screenshot,
                         accessibility,
@@ -613,9 +614,9 @@ impl Command {
                 writeln!(io::stdout(), "{}/timeline.md", run.results()?.display())?;
             }
             Self::Report(report) => {
-                let (run, _) = Run::open(&cfg, &report.run_id)
+                let (run, state) = Run::open(&cfg, &report.run_id)
                     .map_err(|e| Error::failed(format!("failed to prepare report: {e}")))?;
-                report.write(&run)?;
+                report.write(&run, &state)?;
             }
             Self::Finish { report, logs } => report.finish(&cfg, logs)?,
             Self::Down {

@@ -8,7 +8,7 @@ use std::{
     path::Path,
 };
 
-use chrono::DateTime;
+use crate::Timestamp;
 
 use crate::{
     Backend, Error, Outcome, Platform, Result, Run, Status, atomic_write, create, lock, now,
@@ -127,7 +127,9 @@ fn metadata(run: &Run, s: &RunState, secret: Option<bool>) -> Result<Vec<String>
         }
         lines.push(field(
             "Artifact checksum",
-            s.artifact_checksum().unwrap_or("unverified"),
+            receipt
+                .checksum(s.requires_transfer_proof())
+                .unwrap_or("unverified"),
         ));
     } else {
         lines.push(field("Artifact", "not installed"));
@@ -159,16 +161,13 @@ fn metadata(run: &Run, s: &RunState, secret: Option<bool>) -> Result<Vec<String>
 }
 
 fn timings(s: &RunState) -> Vec<String> {
-    let started = s.context().map_or("", |ctx| ctx.started_at.as_str());
-    let start = DateTime::parse_from_rfc3339(started).ok();
-    let started = start.map_or("unknown", |_| started);
+    let start = s.context().ok().map(|ctx| &ctx.started_at);
+    let started = start.map_or("unknown", Timestamp::as_str);
     let mut lines = vec![format!("- Artifact-ready/run-created: {started}")];
-    let mut add = |name: &str, time: Option<&str>, suffix: &str| {
-        let at = time.filter(|t| !t.is_empty())?;
-        let elapsed = start
-            .zip(DateTime::parse_from_rfc3339(at).ok())
-            .filter(|(from, to)| to >= from)
-            .map(|(from, to)| (to - from).num_seconds());
+    let mut add = |name: &str, time: Option<&Timestamp>, suffix: &str| {
+        let time = time?;
+        let elapsed = start.and_then(|start| time.seconds_since(start));
+        let at = time.as_str();
         lines.push(match elapsed {
             Some(seconds) => format!("- {name}: {at} ({seconds}s{suffix})"),
             None => format!("- {name}: unavailable"),
@@ -178,19 +177,15 @@ fn timings(s: &RunState) -> Vec<String> {
     add("VM ready", s.ready_at(), "");
     add(
         "Artifact installed",
-        s.installation().map(|r| r.installed_at.as_str()),
+        s.installation().map(|r| &r.installed_at),
         " cumulative",
     );
     add(
         "App launched",
-        s.launch().map(|r| r.launched_at.as_str()),
+        s.launch().map(|r| &r.launched_at),
         " cumulative",
     );
-    add(
-        "Evidence collected",
-        s.collected_at.as_deref(),
-        " cumulative",
-    );
+    add("Evidence collected", s.collected_at.as_ref(), " cumulative");
     if let Some(seconds) = add("Cleanup finished", s.finished_at(), " total") {
         lines.push(
             if seconds > 720 {
@@ -247,11 +242,7 @@ fn pass_blocker(s: &RunState, video_valid: bool, secret: Option<bool>) -> Option
     if secret.is_none() || s.unconfirmed_credential() {
         return Some("Credential safety could not be proved.");
     }
-    if s.collect_start_at.is_some()
-        && s.collected_at
-            .as_deref()
-            .is_none_or(|t| DateTime::parse_from_rfc3339(t).is_err())
-    {
+    if s.collect_start_at.is_some() && s.collected_at.is_none() {
         return Some("Diagnostic collection did not complete.");
     }
     if !video_valid {
@@ -262,6 +253,7 @@ fn pass_blocker(s: &RunState, video_valid: bool, secret: Option<bool>) -> Option
 
 pub fn report(
     run: &Run,
+    s: &RunState,
     mut outcome: Outcome,
     summary: &str,
     request: Option<&Path>,
@@ -280,7 +272,6 @@ pub fn report(
             )));
         }
     }
-    let s = run.state()?;
     let video_valid = if s.video.is_some() {
         video::check(run)
     } else {
@@ -288,7 +279,7 @@ pub fn report(
     };
     timeline::render(&run.id, run.results()?)?;
     let secret = s.secret_bearing().ok();
-    let blocked = pass_blocker(&s, video_valid, secret)
+    let blocked = pass_blocker(s, video_valid, secret)
         .or_else(|| {
             (!matches!(
                 lock::reserved(&run.config, run.platform, &run.id),
@@ -307,9 +298,9 @@ pub fn report(
         format!("# Exuvia report: {outcome}"),
         summary,
         "## Run".into(),
-        metadata(run, &s, secret)?.join("\n"),
+        metadata(run, s, secret)?.join("\n"),
         "## Timings".into(),
-        timings(&s).join("\n"),
+        timings(s).join("\n"),
     ];
     sections.push(match details {
         Some(path) => format!(
@@ -325,7 +316,7 @@ pub fn report(
         atomic_write(&saved, &fs::read(path)?)?;
     }
     let mut links = vec!["- [Action timeline](timeline.md)".into()];
-    links.extend(recording(&s, video_valid, secret));
+    links.extend(recording(s, video_valid, secret));
     if saved.is_file() {
         links.push("- [Executed request](executed-request.md)".into());
     }
@@ -354,7 +345,7 @@ mod tests {
 
     fn ready() -> RunState {
         let mut state = RunState::for_test();
-        state.begin(AT.into()).unwrap();
+        state.begin(now()).unwrap();
         state.ready(crate::lifecycle::Guest::for_test()).unwrap();
         state
     }

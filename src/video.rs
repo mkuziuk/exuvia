@@ -2,7 +2,7 @@
 //! Only the controller can publish its result or authorize credential entry.
 use crate::{
     Backend, Config, Error, Platform, Result, Run, Status, env_or, fusion, need_command,
-    safe_relative, state::RunState, transport, windows,
+    safe_relative, state::RunState, transport,
 };
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
@@ -144,17 +144,7 @@ pub fn start(run: &Run) -> Result<()> {
         }
         (Platform::Windows, Backend::Fusion) => {
             fusion::recorded_vmx(run)?;
-            let bridge = windows::helper(run, "bridge-client.ps1")?;
-            // This is a binary stream. Only the exact, verified, run-scoped
-            // bridge can own it, with no intermediate PowerShell wrapper.
-            if bridge
-                != format!(
-                    r"C:\ProgramData\exuvia\runs\{}\helpers\bridge-client.ps1",
-                    run.id
-                )
-            {
-                return Err(Error::blocked("unverified Windows video helper"));
-            }
+            let bridge = state.windows_helper("bridge-client.ps1")?;
             args.push(format!(
                 "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File {bridge} -Command exuvia-video"
             ));

@@ -2,7 +2,6 @@
 use super::Fusion;
 use crate::{
     Error, Result, Run, append_log, atomic_write, checked_path, pins, safe_relative, transport,
-    windows,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -59,7 +58,7 @@ pub(super) fn diagnostics(run: &Run, fusion: &Fusion<'_>, vmx: &Path) -> Result<
             )
         });
     }
-    let client = windows::helper(run, "bridge-client.ps1")?;
+    let client = run.state()?.windows_helper("bridge-client.ps1")?;
     let mut command = transport::windows_script(CONSOLE).to_vec();
     command.push(&client);
     let output = transport::output(run, &command, Some(15))?;

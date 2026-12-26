@@ -1,10 +1,11 @@
 use super::{active_session, bridge, hwnd, normalize, normalize::unwrap_output, scp_path};
+use crate::lifecycle::Deadline;
 use crate::{Error, Result, Run, safe_relative, state::RunState, workflow::UiOutput};
 use serde_json::{Value, json};
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::time::{Duration, Instant};
 
+#[derive(Eq, PartialEq)]
 pub(crate) struct Window {
     handle: String,
     title: String,
@@ -37,6 +38,47 @@ fn one_window(windows: &Value) -> Result<&Value> {
         Some([one]) => Ok(one),
         _ => Err(Error::blocked("WinApp requires one unambiguous window")),
     }
+}
+
+// Keep WinApp's nested replies as strings across PowerShell so deep
+// accessibility trees survive both serializers.
+pub(super) fn nested(output: &Value, key: &str) -> Result<Value> {
+    let raw = output[key]
+        .as_str()
+        .ok_or_else(|| Error::blocked("missing WinApp output"))?;
+    Ok(crate::json::parse_ui(raw.as_bytes())?)
+}
+
+// Both readiness and ordinary observations require one inspected window and
+// a capture of that same handle. Readiness edits the document between the
+// two, so only an ordinary observation can also pin the screenshot title.
+pub(super) fn observation(
+    output: &Value,
+    selected: &Value,
+    path: &str,
+) -> Result<(Window, Value, Value)> {
+    let tree = nested(output, "inspect")?;
+    let image = nested(output, "screenshot")?;
+    let window = Window::parse(selected)?;
+    let node = one_window(&tree["windows"])?;
+    if window != Window::parse(node)?
+        || hwnd(&image["hwnd"])? != window.handle
+        || [node, selected].iter().any(|source| {
+            source
+                .get("processId")
+                .is_some_and(|id| Some(id) != image.get("processId"))
+        })
+        || image
+            .get("filePath")
+            .filter(|p| !p.is_null())
+            .unwrap_or(&image["path"])
+            != path
+    {
+        return Err(Error::blocked(
+            "inconsistent Windows window or screenshot evidence",
+        ));
+    }
+    Ok((window, tree, image))
 }
 
 fn see(run: &Run, timeout: u64, args: &[&str]) -> Result<UiOutput> {
@@ -88,15 +130,7 @@ fn see(run: &Run, timeout: u64, args: &[&str]) -> Result<UiOutput> {
         .map_err(|_| Error::blocked("WinApp could not observe one exact visible window"))?;
     let output = &response["output"];
     let invalid = || Error::blocked("inconsistent Windows window or screenshot evidence");
-    let decode = |key: &str| {
-        crate::json::parse_ui(output[key].as_str().ok_or_else(invalid)?.as_bytes())
-            .map_err(|_| invalid())
-    };
-    let mut tree = decode("inspect")?;
-    let image = decode("screenshot")?;
-    let window = Window::parse(output)?;
-    let node = one_window(&tree["windows"])?;
-    let inspected = Window::parse(node)?;
+    let (window, mut tree, image) = observation(output, output, path).map_err(|_| invalid())?;
     let pid = image["processId"].as_u64().filter(|n| *n > 0);
     let state = run.state()?;
     // A no-wait launch has no proven window. A name match alone could
@@ -110,19 +144,7 @@ fn see(run: &Run, timeout: u64, args: &[&str]) -> Result<UiOutput> {
     if (!title.is_empty() && title != window.title)
         || (app.bytes().all(|c| c.is_ascii_digit())
             && !pid.is_some_and(|n| app.parse::<u64>() == Ok(n)))
-        || [node, output].iter().any(|source| {
-            source
-                .get("processId")
-                .is_some_and(|id| Some(id) != image.get("processId"))
-        })
-        || window.handle != inspected.handle
-        || window.title != inspected.title
-        || hwnd(&image["hwnd"])? != window.handle
         || image["windowTitle"] != window.title
-        || image["filePath"]
-            .as_str()
-            .or_else(|| image["path"].as_str())
-            != Some(path)
         || !["width", "height"]
             .iter()
             .all(|&key| image[key].as_u64().is_some_and(|v| v > 0))
@@ -134,10 +156,10 @@ fn see(run: &Run, timeout: u64, args: &[&str]) -> Result<UiOutput> {
     if desktop {
         tree["desktop"] = output["desktop"].clone();
     }
-    let reply = normalize(run, "see", tree, true)?;
-    let bytes = line(&reply)?;
-    let cached = crate::json::fits_ui(&reply).then_some(reply);
-    Ok(UiOutput::windows(bytes, cached, Some((window, app.into()))))
+    UiOutput::windows(
+        normalize(run, "see", tree, true)?,
+        Some((window, app.into())),
+    )
 }
 
 /// This file is also retained after an unsuccessful launch. Select only
@@ -167,18 +189,12 @@ fn launch_window(window: &Value, pid: &Value) -> Result<Window> {
 
 // For waits longer than one bridge request, only the read-only PID query may
 // repeat. A changed console, ambiguous list or unexpected PID ends the wait.
-fn wait_for_window(run: &Run, pid: &Value, session: u64, deadline: Instant) -> Result<Window> {
+fn wait_for_window(run: &Run, pid: &Value, session: u64, mut deadline: Deadline) -> Result<Window> {
     let app = pid.to_string();
-    loop {
-        let budget = deadline
-            .saturating_duration_since(Instant::now())
-            .as_secs()
-            .saturating_sub(5)
-            .min(30);
+    while deadline.next_attempt()? {
+        let budget = deadline.remaining().as_secs().saturating_sub(5).min(30);
         if budget == 0 {
-            return Err(Error::blocked(
-                "launched Windows application did not expose one exact window",
-            ));
+            break;
         }
         let query = bridge(
             run,
@@ -211,8 +227,10 @@ fn wait_for_window(run: &Run, pid: &Value, session: u64, deadline: Instant) -> R
         if count != 0 {
             return launch_window(one_window(&windows)?, pid);
         }
-        std::thread::sleep(Duration::from_secs(1));
     }
+    Err(Error::blocked(
+        "launched Windows application did not expose one exact window",
+    ))
 }
 
 fn launch(run: &Run, timeout: u64, args: &[&str]) -> Result<UiOutput> {
@@ -231,7 +249,7 @@ fn launch(run: &Run, timeout: u64, args: &[&str]) -> Result<UiOutput> {
     } else {
         "exec"
     };
-    let deadline = Instant::now() + Duration::from_secs(timeout);
+    let deadline = Deadline::new(timeout);
     run.modify(|state| state.begin_launch(executable))?;
     let response = bridge(run, timeout, action, &[executable], None);
     if action == "launch" {
@@ -279,7 +297,7 @@ fn launch(run: &Run, timeout: u64, args: &[&str]) -> Result<UiOutput> {
         None
     };
     let reply = json!({"success":true,"platform":"windows","command":"launch","data":data,"session":response["session"]});
-    Ok(UiOutput::windows(line(&reply)?, None, target))
+    UiOutput::windows(reply, target)
 }
 
 fn bind_target<'a>(args: &mut Vec<&'a str>, handle: &'a str) -> Result<()> {

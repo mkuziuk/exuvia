@@ -4,7 +4,6 @@
 use std::{
     path::{Path, PathBuf},
     process::Command,
-    thread,
     time::Duration,
 };
 
@@ -104,22 +103,21 @@ pub(super) fn host(cfg: &Config, platform: Platform) -> Result<(PathBuf, String)
         ));
     }
     let codex = command_path("codex")?;
-    let (codex, tart) = thread::scope(|scope| -> Result<_> {
-        let tart_version = thread::Builder::new().spawn_scoped(scope, || -> Result<_> {
+    let limit = Duration::from_secs(cfg.vm_timeout().unwrap_or(30));
+    let (codex, tart) = crate::parallel(
+        || transport::exchange(Command::new(codex).arg("--version"), None, Some(limit)),
+        || -> Result<_> {
             let path = binary(cfg)?;
             let output = transport::vm_probe(cfg, Command::new(&path).arg("--version"))?;
             Ok((path, output))
-        })?;
-        let limit = Duration::from_secs(cfg.vm_timeout().unwrap_or(30));
-        let codex = transport::exchange(Command::new(codex).arg("--version"), None, Some(limit));
-        let tart = tart_version
-            .join()
-            .map_err(|_| Error::blocked("Tart version probe failed"))?;
-        match codex {
-            Err(error) if error.code == 124 => Err(Error::blocked("Codex version probe timed out")),
-            _ => Ok((codex?, tart)),
+        },
+    )?;
+    let codex = match codex {
+        Err(error) if error.code == 124 => {
+            return Err(Error::blocked("Codex version probe timed out"));
         }
-    })?;
+        other => other?,
+    };
     let text = String::from_utf8_lossy(&codex.stdout);
     let found = text.split_whitespace().next_back().unwrap_or_default();
     if !codex.status.success()

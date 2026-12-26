@@ -246,19 +246,14 @@ pub fn up(run: &Run, startup: Startup) -> Result<()> {
     lifecycle::verify_guest(run, ip.into(), |_| {
         // The system inventory uses only built-in OS tools. It can run while
         // the helpers are shipped. Join both gates before any UI input.
-        let guest = std::thread::scope(|scope| {
-            let system =
-                std::thread::Builder::new().spawn_scoped(scope, || readiness::system(run))?;
-            let console =
-                windows::prepare_console(run, Some(&|| readiness::diagnostics(run, &fusion, &vmx)));
-            let guest = system
-                .join()
-                .map_err(|_| Error::blocked("Windows system probe failed"))?;
-            console?;
-            // sshd can answer while VMware Tools and the display are still
-            // starting. Repeat a failed inventory once on the ready desktop.
-            guest.or_else(|_| readiness::system(run))
-        })?;
+        let diagnose = || readiness::diagnostics(run, &fusion, &vmx);
+        let (console, system) = crate::parallel(
+            || windows::prepare_console(run, Some(&diagnose)),
+            || readiness::system(run),
+        )?;
+        console?;
+        // sshd can answer before VMware Tools and the display are ready.
+        let guest = system.or_else(|_| readiness::system(run))?;
         windows::readiness(run).map_err(|_| {
             Error::blocked(
                 "per-clone WinApp inspect, real input, and nonblank screenshot proof failed",

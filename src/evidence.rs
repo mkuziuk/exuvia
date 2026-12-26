@@ -131,7 +131,7 @@ impl<'a> Directory<'a> {
         check_interrupted()?;
         let dest = safe_relative(&self.path()?, name)?;
         let stage = temp.directory;
-        stage.verify(&temp.name, &temp.file)?;
+        temp.verify()?;
         let to = dest.file_name().unwrap();
         if exclusive {
             renameat_with(&stage.fd, &temp.name, &self.fd, to, RenameFlags::NOREPLACE)
@@ -152,6 +152,10 @@ pub(crate) struct StagedFile<'a> {
 }
 
 impl StagedFile<'_> {
+    pub fn verify(&self) -> Result<()> {
+        self.directory.verify(&self.name, &self.file)
+    }
+
     pub fn path(&self) -> Result<PathBuf> {
         Ok(self.directory.path()?.join(&self.name))
     }
@@ -159,7 +163,7 @@ impl StagedFile<'_> {
 
 impl Drop for StagedFile<'_> {
     fn drop(&mut self) {
-        if self.directory.verify(&self.name, &self.file).is_ok() {
+        if self.verify().is_ok() {
             let _ = unlinkat(&self.directory.fd, &self.name, AtFlags::empty());
         }
     }
