@@ -16,6 +16,24 @@ The [hosted checks](../CONTRIBUTING.md#check-a-change) report elapsed time and e
 
 ## Live results
 
+### Local screenshot transfers on December 26, 2026
+
+One Apple M4 Max ran the same five protocols on `a26176c` and `2ba129d` with identical templates and application hashes. All ten checks passed without retries. Exuvia deleted every guest and released each platform lock. The tests used neither credentials nor video. Each cell shows before → after.
+
+| Guest and artifact | Start (s) | Observe (s) | Two PNGs (ms) | Creation to deletion (s) |
+| --- | ---: | ---: | ---: | ---: |
+| macOS, ARM64 ZIP | 26.30 → 26.01 | 1.79 → 1.73 | 214 → 134 | 93 → 94 |
+| Ubuntu, architecture-independent DEB | 17.62 → 16.89 | 0.76 → 0.66 | 257 → 137 | 54 → 54 |
+| Ubuntu, amd64 L3afpad via Rosetta | 18.29 → 18.12 | 0.81 → 0.69 | 263 → 137 | 67 → 55 |
+| Windows, ARM64 EXE | 73.66 → 50.61 | 5.61 → 4.95 | 1622 → 990 | 155 → 129 |
+| Windows, emulated x64 EXE | 52.53 → 52.39 | 6.07 → 5.10 | 1789 → 988 | 136 → 129 |
+
+`/usr/bin/time -p` measured one `start` (clone through launch) and three `observe` calls per guest. Observe and PNG times are medians. The PNG interval estimates transfer, decoding and publication from the first temporary PNG’s creation to the JSON receipt’s final write. It falls inside `observe`. The final column includes screenshot review, diagnostics and teardown.
+
+On Windows ARM64 the interval from VM start to the clone log’s creation fell from about 29 to 7 seconds. Both guests in a second pair passed in reverse build order and were deleted. With both clones near five seconds, `start` went from 49.77 to 59.37 seconds and median `observe` from 5.61 to 5.17 seconds. The screenshot interval fell from 1,633 to 990 ms. Observation improved in both pairs. Startup varied in both directions.
+
+The [Rillo 1.12.0 protocol](../tests/exuvia/rillo-macos.md) also passed on `d83e0dc`. The saved plot survived reopening *The Time Machine*. The [pixel check](example/replay.py) found the expected curve within four pixels in every sampled column, 366 before saving and 527 after reopening. During the transition to Settings the desktop showed the panel while the earlier window image still showed the shelf. The guest was deleted.
+
 ### Rust controller
 
 On December 24–25, 2026, one Mac ran 24 fresh clones. **21 passed, two failed a visual assertion and one was blocked.** All 24 guests were deleted. A separate executor ran each case without recording or credentials.
@@ -224,6 +242,8 @@ To include trusted artifact files, set `artifacts` to a directory containing `ma
 ```sh
 python3 -B tests/compare_workflows.py "$baseline" --artifacts "$artifacts" --samples 12 --json
 ```
+
+With `a26176c` as the baseline, `d83e0dc` finished first in 181 of 185 alternating workflow pairs on the same Apple M4 Max. Across the five simulated profiles, median elapsed time fell 4.6–5.3% for small inputs (20 pairs each), 24.7–34.7% with one missed SSH probe (5 pairs) and 3.7–5.3% with the Rillo DMG, both DEBs and the two portable EXEs (12 pairs). SSH and SCP counts stayed the same. In 12 pairs per [Windows UI tree](#windows-accessibility-trees), `observe` was 1.52–1.61× as fast. The normalized accessibility trees and summaries matched.
 
 ### Repeat measurements against the first Rust version
 
