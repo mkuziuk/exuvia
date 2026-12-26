@@ -241,25 +241,22 @@ pub(super) fn setup(run: &Run, stage: Stage) -> Result<()> {
     let opened_finder = stage == Stage::Desktop && prepare_desktop(run)?;
     let screen = checkpoint.capture(&["--mode", "screen"])?;
     if stage != Stage::Focus && desktop_clear(&screen) {
-        if stage == Stage::Desktop {
-            if opened_finder && screen.application_name.as_deref() != Some("Finder") {
+        if stage == Stage::Prelaunch {
+            return Ok(());
+        }
+        // The snapshot identifies the active app. A separate updater or
+        // other overlay can still be visible on the desktop.
+        let description = if opened_finder {
+            if screen.application_name.as_deref() != Some("Finder") {
                 return Err(Error::blocked(
                     "expected Finder in the fresh desktop capture",
                 ));
             }
-            attach(
-                run,
-                "Desktop ready",
-                if opened_finder {
-                    "Opened the guest Finder because Accessibility had no window. Confirmed Finder with no dialog."
-                } else {
-                    "Captured the guest desktop with no capture dialog."
-                },
-                Outcome::Pass,
-                name,
-            )?;
-        }
-        return Ok(());
+            "Opened the guest Finder after a windowless login. Accessibility identified Finder as the active app."
+        } else {
+            "Captured the guest desktop before installation."
+        };
+        return attach(run, "Desktop ready", description, Outcome::Pass, name);
     }
     if screen.application_name.as_deref() != Some(CENTER)
         || screen.is_dialog != Some(true)

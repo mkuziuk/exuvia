@@ -276,6 +276,28 @@ mod tests {
     }
 
     #[test]
+    fn empty_history_cannot_hide_a_malformed_boot_or_guest_receipt() {
+        let mut raw = json!(RunState::for_test());
+        for status in ["stopping", "deleted"] {
+            raw["status"] = json!(status);
+            raw["session"] = if status == "deleted" {
+                json!({"finished_at":now()})
+            } else {
+                json!({})
+            };
+            let decode = |record| RunState::decode(record, "fixture", Access::Normal);
+            let (state, _) = decode(raw.clone()).unwrap();
+            assert!(state.guest().is_none());
+            assert_eq!(json!(state), raw);
+            for key in ["vm_start_at", "guest"] {
+                let mut damaged = raw.clone();
+                damaged["session"][key] = json!(null);
+                assert!(decode(damaged).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn damaged_session_never_synthesizes_readiness_or_ownership() {
         let good = json!(running());
         let mut wire = good.clone();
