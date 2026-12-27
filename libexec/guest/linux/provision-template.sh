@@ -255,11 +255,17 @@ RestartSec=2
 [Install]
 WantedBy=default.target
 USER_UNIT
-as_root /usr/bin/install -d -o admin -g admin -m 0755 /home/admin/.config/systemd/user
+# install -d only applies the requested ownership to the named directory.
+# An implicit root-owned .config prevents GNOME and fresh apps saving settings.
+for directory in /home/admin/.config{,/systemd,/systemd/user,/systemd/user/default.target.wants}; do
+  if [[ -L "$directory" || ( -e "$directory" && ! -d "$directory" ) ]]; then
+    printf 'unsafe configuration directory: %s\n' "$directory" >&2
+    exit 65
+  fi
+  as_root /usr/bin/install -d -o admin -g admin -m 0700 "$directory"
+done
 as_root /usr/bin/install -o admin -g admin -m 0644 "$user_unit" \
   /home/admin/.config/systemd/user/exuvia-session.service
-as_root /usr/bin/install -d -o admin -g admin -m 0755 \
-  /home/admin/.config/systemd/user/default.target.wants
 as_root /usr/bin/ln -sfn ../exuvia-session.service \
   /home/admin/.config/systemd/user/default.target.wants/exuvia-session.service
 

@@ -302,6 +302,7 @@ def linux_proof(runner, s):
         try:
             health = json.loads(ssh(runner, s, *env, '/usr/local/bin/exuvia-linux-ui', 'health', '--json'))
             data = health['data']
+            check(data.get('profile_writable') is True, 'Linux admin profile write probe failed')
             check(health['success'] and all(data[x] for x in ('atspi', 'capture', 'input'))
                   and data['resolution'] == '1440x900', 'Linux UI health failed')
             break

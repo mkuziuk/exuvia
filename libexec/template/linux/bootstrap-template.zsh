@@ -425,6 +425,8 @@ UPDATES
     /bin/sleep 2
   done
   print -r -- "$health" > "$LINUX_TEMPLATE_DIR/linux-ui-health.json"
+  print -r -- "$health" | "$EXUVIA_JQ_BIN" -e '.data.profile_writable == true' >/dev/null \
+    || fail "BLOCKED: Linux staging could not prove a writable /home/admin/.config as admin" 2
   print -r -- "$health" | "$EXUVIA_JQ_BIN" -e --arg display "$EXUVIA_LINUX_DISPLAY" \
     '.success == true and .data.atspi and .data.capture and .data.input and .data.session_type == "x11" and .data.resolution == $display' >/dev/null \
     || fail "BLOCKED: Linux UI health verification failed" 2

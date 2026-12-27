@@ -129,11 +129,31 @@ After a successful application launch, a failed Linux UI command triggers best-e
 
 Both Ubuntu templates use ARM64, GNOME, X11, `1440x900`, English locale, and the `admin` account. `up` must prove GDM, an unlocked local X11 session, D-Bus, AT-SPI, nonblank capture, input, and the fixed resolution before reporting ready. Missing readiness is `BLOCKED` and invokes Linux teardown.
 
+The desktop user must own `/home/admin/.config` and be able to create and remove a temporary app profile there. A missing or failed `profile_writable` proof in `linux-ui-ready.json` blocks installation. [Rebuild the affected template](template-setup.md#replacing-a-verified-template). Do not mask a broken guest with an app-specific profile workaround.
+
 SSH normally answers before the graphical session is ready. `EXUVIA_SESSION_TIMEOUT_SECONDS` (default 180) separately bounds the GDM/session, D-Bus/X11/AT-SPI, and painted-capture waits. A timeout retains the last observation in `linux-session-blocked.txt`, `linux-stack-blocked.txt`, or `linux-capture-blocked.txt`, respectively. Windows uses the same timeout for its post-SSH InteractiveToken console-bridge wait.
 
 The guest leaves GNOME's login overview before launching an app. If the registered application name differs from the desktop name and executable, the app must belong to the transient systemd unit for this launch. Before input, it checks that the X11 window has keyboard focus. A click on a text field also checks AT-SPI focus on that exact control. Stop on a focus error and inspect the saved desktop and window inventory before considering the one permitted action retry. A successful input command still requires fresh evidence of the expected result.
 
 Record the guest and artifact architectures separately. For `--linux-x64`, expect an `aarch64` guest, an `amd64` DEB or `x86_64` AppImage, and `application.installation.x64_emulated = true` in the installed run state. Rosetta translates user-space instructions. This checks application behavior under translation and cannot establish native x64 kernel or performance behavior. Both Linux modes force X11 and leave Wayland and GPU acceleration untested.
+
+### Use a Linux file chooser
+
+Observe the chooser itself and use its own `--app`, `--window-title` and AT-SPI `--window-id`. When the location field is visible and focused, replace a nonsecret path in one edit to avoid character-by-character completion.
+
+```sh
+bin/exuvia ui --run-id "$id" -- set-text "$guest_path" --element-id "$field" \
+  --app "$chooser" --window-id "$window" --window-title "$title" --json
+```
+
+The helper checks the focused editable control and compares its full value with the requested text. It omits both values from the reply and never submits the form. Inspect the result before opening anything. Use `secret` for credentials.
+
+If AT-SPI supplies no usable action or reports every position as `(0, 0)`, inspect the client image for a unique row. Pass its center relative to that image. The helper checks the X11 client, process, bounds, pointer location and focus before clicking.
+
+```sh
+bin/exuvia ui --run-id "$id" -- click --coords "$x,$y" \
+  --app "$chooser" --window-id "$window" --window-title "$title" --json
+```
 
 ## Windows UI command syntax
 

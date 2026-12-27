@@ -10,7 +10,10 @@ case "$command" in
       --argjson atspi "$([[ ${MOCK_LINUX_FAIL_ATSPI:-0} == 1 ]] && print false || print true)" \
       --argjson capture "$([[ ${MOCK_LINUX_FAIL_HEALTH_CAPTURE:-0} == 1 ]] && print false || print true)" \
       --argjson input "$([[ ${MOCK_LINUX_FAIL_HEALTH_INPUT:-0} == 1 ]] && print false || print true)" \
-      '{success:true,data:{session_type:"x11",display:":0",atspi:$atspi,capture:$capture,input:$input,resolution:"1440x900"}}'
+      --argjson writable "$([[ ${MOCK_LINUX_FAIL_PROFILE:-0} == 1 ]] && print false || print true)" \
+      '{success:true,data:{session_type:"x11",display:":0",atspi:$atspi,capture:$capture,input:$input,
+        profile_writable:$writable,resolution:"1440x900"}}
+        | if env.MOCK_LINUX_OLD_PROFILE == "1" then del(.data.profile_writable) else . end'
     ;;
   see)
     [[ ${MOCK_LINUX_UI_FAIL_SEE:-0} != 1 ]] || {

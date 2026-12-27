@@ -163,18 +163,25 @@ fn or_none(text: &str) -> &str {
     if text.is_empty() { "<no answer>" } else { text }
 }
 
-fn healthy(raw: &str) -> bool {
+fn healthy(raw: &str) -> Result<bool> {
     let Ok(value) = crate::json::parse(raw.as_bytes()) else {
-        return false;
+        return Ok(false);
     };
     let data = &value["data"];
-    value["success"] == true
+    // A successful older helper has no profile proof. Waiting for the
+    // desktop cannot upgrade it or repair the permissions in a clone.
+    if value["success"] == true && data["profile_writable"] != true {
+        return Err(Error::blocked(
+            "could not prove a writable /home/admin/.config as admin. Please rebuild the Linux template",
+        ));
+    }
+    Ok(value["success"] == true
         && data["session_type"] == "x11"
         && data["display"] == ":0"
         && data["atspi"] == true
         && data["capture"] == true
         && data["input"] == true
-        && data["resolution"] == pins::LINUX_DISPLAY
+        && data["resolution"] == pins::LINUX_DISPLAY)
 }
 
 fn stack(run: &Run, env: &[String]) -> Result<()> {
@@ -201,7 +208,10 @@ fn stack(run: &Run, env: &[String]) -> Result<()> {
             0 | 15 => {
                 health = response;
                 stage = 15;
-                Ok(status == 0 && healthy(&health))
+                if status != 0 {
+                    return Ok(false);
+                }
+                healthy(&health)
             }
             _ => {
                 // Transport errors leave even the first check unproved.
@@ -209,14 +219,20 @@ fn stack(run: &Run, env: &[String]) -> Result<()> {
                 Ok(false)
             }
         }
-    })?;
+    });
     if !health.is_empty() {
         atomic_write(
             &run.results()?.join("linux-ui-ready.json"),
             health.as_bytes(),
         )?;
     }
-    if !ready {
+    if let Err(error) = &ready {
+        atomic_write(
+            &run.results()?.join("linux-stack-blocked.txt"),
+            error.message.as_bytes(),
+        )?;
+    }
+    if !ready? {
         let note = format!(
             "waited {seconds}s for the session bus, X display and AT-SPI stack\nlast failing stage: {stage} (13=D-Bus, 14=X11, 15=AT-SPI UI health)\nlast UI health answer:\n{}\n",
             or_none(&health)
@@ -448,13 +464,20 @@ mod tests {
     #[test]
     fn a_health_response_cannot_override_a_failed_input_check() {
         let valid = format!(
-            r#"{{"success":true,"data":{{"session_type":"x11","display":":0","atspi":true,"capture":true,"input":true,"resolution":"{}"}}}}"#,
+            r#"{{"success":true,"data":{{"session_type":"x11","display":":0","atspi":true,"capture":true,"input":true,"profile_writable":true,"resolution":"{}"}}}}"#,
             pins::LINUX_DISPLAY,
         );
-        assert!(healthy(&valid));
-        assert!(!healthy(
-            &valid.replace(r#""input":true"#, r#""input":false,"input":true"#)
-        ));
+        assert!(healthy(&valid).unwrap());
+        for replacement in [
+            "",
+            r#""profile_writable":false,"#,
+            r#""profile_writable":1,"#,
+        ] {
+            assert!(healthy(&valid.replace(r#""profile_writable":true,"#, replacement)).is_err());
+        }
+        assert!(
+            !healthy(&valid.replace(r#""input":true"#, r#""input":false,"input":true"#)).unwrap()
+        );
     }
 
     #[test]

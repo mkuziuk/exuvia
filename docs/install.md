@@ -212,5 +212,6 @@ Use the `RESULT_DIR` printed by `new-run` or read `.result_dir` from `bin/exuvia
 | `executor_failed` | Inspect `process.json` and `codex.err` under the printed output directory. Confirm CLI sign-in and model access. |
 | Interrupted run | Check `bin/exuvia status --run-id ID` with the exact ID from `launch.json`. For your own interrupted guest, run `bin/exuvia cleanup --run-id ID` from the same checkout and confirm `deleted`. Never delete locks or VMs manually. |
 | Unsupported run state version | Return to the original checkout and state root for cleanup. Never edit a schema number or owner to make a record load. |
+| Linux cannot prove a writable profile | [Rebuild the template](template-setup.md#replacing-a-verified-template), including the separate Rosetta profile if installed. Older Linux helpers lack this proof. |
 
 Keep `.tools/`, `.state/`, `results/` and SSH keys private. When the harness is idle, update a clean main checkout with `git pull --ff-only`. The repo skill updates with the code. Review [template changes](template-setup.md) before testing again because some guest helpers are baked into images.

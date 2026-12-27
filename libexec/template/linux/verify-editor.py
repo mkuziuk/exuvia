@@ -29,6 +29,17 @@ for _ in range(10):
             pixels = image.get_pixels()
             if len(set(pixels[::image.get_n_channels()])) < 2:
                 sys.exit(1)
+            # GTK can return zero screen positions for every widget. Prove
+            # the explicit client-relative path and exact editable readback
+            # independently of the original keyboard marker.
+            args.coords = f"{image.get_width() // 2},{image.get_height() // 2}"
+            args.require_password = False
+            ui["cmd_click"](args)
+            args.element_id = ref.element_id
+            args.text = "/home/admin/Exuvia proof.pdf"
+            ui["cmd_set_text"](args)
+            args.text = "exuvia linux ui proof"
+            ui["cmd_set_text"](args)
             print(f"{image.get_width()}x{image.get_height()}")
             sys.exit(0)
     time.sleep(0.1)
