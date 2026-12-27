@@ -152,6 +152,18 @@ elif [[ "$joined" == *'click --app UserNotificationCenter --on elem_4 --snapshot
   print -r -- '{"success":true}'
 elif [[ "$joined" == *'peekaboo click '* ]]; then
   jq -cn --arg app "${MOCK_MACOS_CLICK_TARGET:-Exuvia Fixture}" '{success:true,data:{targetApp:$app,targetWindowId:49}}'
+elif [[ "$joined" == *'peekaboo move --coords '* ]]; then
+  touch "$MOCK_EXUVIA_ROOT/moved"
+  [[ "$joined" == *'move --coords 84,34 '* && "$joined" != *'--foreground'* ]] || exit 1
+  jq -cn --argjson x "${MOCK_MOVE_X:-84}" '{success:true,data:{success:true,targetLocation:{x:$x,y:34}}}'
+elif [[ "$joined" == *'peekaboo drag '* || "$joined" == *'peekaboo swipe '* ]]; then
+  print -r -- "$joined" >> "$MOCK_EXUVIA_ROOT/gestures"
+  [[ "$joined" == *'--from-coords 84,34 --to-coords 244,34 '* && "$joined" != *'--foreground'* ]] || exit 1
+  if [[ "$joined" == *'peekaboo drag '* ]]; then
+    jq -cn --argjson x "${MOCK_DRAG_X:-244}" '{success:true,data:{success:true,from:{x:84,y:34},to:{x:$x,y:34}}}'
+  else
+    print -r -- '{"success":true,"data":{"success":true,"fromLocation":{"x":84,"y":34},"toLocation":{"x":244,"y":34}}}'
+  fi
 elif [[ "$joined" == *'peekaboo type '* ]]; then
   touch "$MOCK_EXUVIA_ROOT/mac-typed"
   print -r -- '{"success":true}'
@@ -180,12 +192,16 @@ elif [[ "$joined" == *'peekaboo list windows '* ]]; then
     front=false
   fi
   window=49
+  origin=${MOCK_MAC_ORIGIN_X:-64}
+  if [[ ${MOCK_MAC_MOVED:-0} == 1 && -e "$MOCK_EXUVIA_ROOT/moved" ]]; then origin=80; fi
+  if [[ ${MOCK_MAC_LOST_FOCUS:-0} == 1 && -e "$MOCK_EXUVIA_ROOT/gestures" ]]; then front=false; fi
   if [[ ${MOCK_FINDER_RETRY:-0} != 0 && -e "$MOCK_EXUVIA_ROOT/activation-retry" ]]; then
     front=true
     window=$MOCK_FINDER_RETRY
   fi
-  jq -cn --argjson front "$front" --argjson window "$window" --arg duplicate "${MOCK_MACOS_DUPLICATE_WINDOW:-0}" '
-    {window_id:$window,title:"Exuvia Fixture",layer:0,isOnScreen:true,isMinimized:false,isFrontmost:$front,isKeyWindow:true,subrole:"AXStandardWindow"} as $w |
+  jq -cn --argjson front "$front" --argjson window "$window" --argjson x "$origin" --arg duplicate "${MOCK_MACOS_DUPLICATE_WINDOW:-0}" '
+    {window_id:$window,title:"Exuvia Fixture",layer:0,isOnScreen:true,isMinimized:false,isFrontmost:$front,isKeyWindow:true,
+      screenIndex:0,bounds:[[$x,4],[320,240]],subrole:"AXStandardWindow"} as $w |
     {success:true,data:{windows:([
       {window_id:48,title:"",layer:0,isOnScreen:true},
       ($w + {window_id:47,isOnScreen:false}),

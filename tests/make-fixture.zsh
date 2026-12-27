@@ -24,9 +24,55 @@ source_file="$output_dir/main.swift"
 /bin/rm -rf "$app" "$dmg_root"
 /bin/rm -f "$zip" "$dmg"
 
+cat > "$source_file" <<'SWIFT'
+import AppKit
+import CryptoKit
+
+// Require the app to receive a continuous stroke. A tap, a cursor overlay
+// or a pair of clicks must never count as a successful drag.
+final class DragProbe: NSView {
+    weak var status: NSTextField?
+    private var stroke: NSBezierPath?
+    private var crossed = false
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.controlBackgroundColor.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
+        if let stroke {
+            NSColor.controlAccentColor.setStroke()
+            stroke.stroke()
+        } else {
+            ("Drag left to right" as NSString).draw(at: NSPoint(x: 12, y: 10),
+                withAttributes: [.foregroundColor: NSColor.secondaryLabelColor])
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        crossed = false
+        stroke = point.x < bounds.width / 3 ? NSBezierPath() : nil
+        stroke?.lineWidth = 4
+        stroke?.move(to: point)
+        status?.stringValue = "exuvia fixture pressed"
+        needsDisplay = true
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        stroke?.line(to: point)
+        if bounds.contains(point) && point.x >= bounds.width * 2 / 3 { crossed = true }
+        needsDisplay = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let end = convert(event.locationInWindow, from: nil)
+        let complete = stroke != nil && crossed && bounds.contains(end) && end.x >= bounds.width * 2 / 3
+        status?.stringValue = complete ? "exuvia fixture dragged" : "exuvia fixture incomplete"
+    }
+}
+SWIFT
+
 printf '%s\n' \
-  'import AppKit' \
-  'import CryptoKit' \
   '' \
   'final class AppDelegate: NSObject, NSApplicationDelegate {' \
   '    private var window: NSWindow!' \
@@ -54,6 +100,13 @@ printf '%s\n' \
   '        button.frame = NSRect(x: 368, y: 184, width: 120, height: 32)' \
   '        button.bezelStyle = .rounded' \
   '        button.setAccessibilityIdentifier("fixture-change-state")' \
+  '        let probe = DragProbe(frame: NSRect(x: 32, y: 182, width: 290, height: 36))' \
+  '        probe.status = statusLabel' \
+  '        probe.setAccessibilityElement(true)' \
+  '        probe.setAccessibilityRole(.group)' \
+  '        probe.setAccessibilityLabel("Drag left to right")' \
+  '        probe.setAccessibilityIdentifier("fixture-drag")' \
+  '        window.contentView?.addSubview(probe)' \
   '' \
   '        secretInput = NSSecureTextField(frame: NSRect(x: 32, y: 112, width: 456, height: 30))' \
   '        secretInput.placeholderString = "Authorized test credential"' \
@@ -97,7 +150,7 @@ printf '%s\n' \
   'let delegate = AppDelegate()' \
   'app.delegate = delegate' \
   'app.setActivationPolicy(.regular)' \
-  'app.run()' > "$source_file"
+  'app.run()' >> "$source_file"
 
 mkdir -p "$app/Contents/MacOS"
 swiftc=$(/usr/bin/xcrun --find swiftc)

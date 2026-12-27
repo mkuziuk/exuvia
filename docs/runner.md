@@ -86,6 +86,19 @@ On the Tahoe image with Peekaboo 3.10, the Apple Accessibility service can hold 
 
 If Finder retains focus after the renewal during activation, the harness can retry once. It first captures the desktop, rules out another dialog and verifies that the same application window is still present. The retry targets that window’s numeric ID. It must confirm that the original window is frontmost and has keyboard focus before input. Include the retry in the verdict if it was needed. Review the saved setup and consent evidence. For foreground input use the launched name with `--app`, exact `--window-title` and `--window-id`, `--foreground --no-auto-focus --json`. Stop if the click recipient differs or the window loses keyboard focus.
 
+### Check a macOS drag or swipe
+
+For a straight stroke inside one window, take both points from the exact window image in guest points. Use Exuvia's `--foreground` form with a fresh title and window ID. For example, when the protocol permits dragging between these two positions, run
+
+```sh
+bin/exuvia ui --run-id "$id" -- drag --from-coords 80,160 --to-coords 270,160 \
+  --app "$app" --window-title "$title" --window-id "$window" --foreground --no-auto-focus --json
+```
+
+`swipe` takes the same arguments. Exuvia translates both points to the guest screen, moves to the start, checks that the same window still has focus and dispatches once. It checks the returned endpoints and the window again. The pinned Peekaboo driver uses screen coordinates for raw gestures without `--foreground`.
+
+The receipt says `exuvia.delivery = "unverified"`. Inspect a fresh observation for an app change such as a persistent stroke or selection. A cursor trail can be a driver overlay. Before interpreting a failed product gesture, use a visible control gesture if authorized by the protocol. If delivery remains uncertain, preserve the first evidence and report `BLOCKED`.
+
 ## Vision and actions
 
 Use `observe --name ready` for a checkpoint. It takes two successive views of the guest without moving the window or starting a recording. Check `evidence/ready.desktop.png` for dialogs, other windows and obstructions. Use `evidence/ready.png` and `evidence/ready.json` for detail and exact targeting. If the desktop and window disagree, describe the difference before assigning a verdict. A window capture alone cannot prove that the window was visible to a user.

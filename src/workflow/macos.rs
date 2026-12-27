@@ -1,5 +1,6 @@
 //! Peekaboo's guest desktop setup, consent renewal and exact-window focus checks.
 
+mod gesture;
 mod notifications;
 
 use super::{
@@ -45,9 +46,16 @@ fn saved_ui(run: &Run, name: &str, timeout: u64, args: &[&str]) -> Result<Reply>
 }
 
 pub(super) fn ui(run: &Run, timeout: u64, args: &[&str]) -> Result<Vec<u8>> {
+    let gesture = matches!(args[0], "drag" | "swipe");
+    if gesture && args.contains(&"--foreground") {
+        return crate::transport::with_timeout(Duration::from_secs(timeout), || {
+            gesture::dispatch(run, timeout, args)
+        });
+    }
     let mut verify_click = None;
-    if matches!(args[0], "click" | "type" | "scroll" | "hotkey" | "press")
-        && args.contains(&"--foreground")
+    if (gesture
+        || (matches!(args[0], "click" | "type" | "scroll" | "hotkey" | "press")
+            && args.contains(&"--foreground")))
         && args.contains(&"--no-auto-focus")
     {
         let app = option(args, "--app")?;
@@ -61,14 +69,7 @@ pub(super) fn ui(run: &Run, timeout: u64, args: &[&str]) -> Result<Vec<u8>> {
         }
     }
 
-    // Both observation and subsequent actions must use the GUI-owned snapshot store.
-    let socket = format!("PEEKABOO_BRIDGE_SOCKET={}", run.config.bridge);
-    let mut command = vec!["/usr/bin/env", &socket, &run.config.peekaboo];
-    command.extend_from_slice(args);
-    if !args.contains(&"--bridge-socket") {
-        command.extend(["--bridge-socket", &run.config.bridge]);
-    }
-    let bytes = posix_ui(run, timeout, &command)?;
+    let bytes = bridge(run, timeout, args)?;
     if let Some((app, window)) = verify_click {
         let response = crate::json::parse_ui(&bytes)?;
         if response["success"] != true
@@ -81,6 +82,17 @@ pub(super) fn ui(run: &Run, timeout: u64, args: &[&str]) -> Result<Vec<u8>> {
         }
     }
     Ok(bytes)
+}
+
+fn bridge(run: &Run, timeout: u64, args: &[&str]) -> Result<Vec<u8>> {
+    // Both observation and subsequent actions must use the GUI-owned snapshot store.
+    let socket = format!("PEEKABOO_BRIDGE_SOCKET={}", run.config.bridge);
+    let mut command = vec!["/usr/bin/env", &socket, &run.config.peekaboo];
+    command.extend_from_slice(args);
+    if !args.contains(&"--bridge-socket") {
+        command.extend(["--bridge-socket", &run.config.bridge]);
+    }
+    posix_ui(run, timeout, &command)
 }
 
 pub(super) fn capture_desktop(run: &Run, path: &str) -> Result<Option<(u64, u64)>> {
@@ -98,6 +110,10 @@ pub(super) fn capture_desktop(run: &Run, path: &str) -> Result<Option<(u64, u64)
     ];
     ui(run, run.config.ui_timeout()?, &args)
         .map_err(|_| Error::blocked("could not capture the macOS desktop"))?;
+    desktop_size(run)
+}
+
+fn desktop_size(run: &Run) -> Result<Option<(u64, u64)>> {
     // Tart chooses the Mac display size. When start captured the login
     // desktop, require the same dimensions for every app checkpoint.
     let setup = evidence(run, "setup-desktop.png")?;
@@ -361,10 +377,12 @@ fn renewal_target(data: &Snapshot) -> Option<(&str, &str)> {
     dialog_target(data, CENTER, button)
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, PartialEq, Eq)]
 struct Window {
     id: u64,
     front: bool,
+    #[serde(skip)]
+    bounds: Option<[[u32; 2]; 2]>,
 }
 
 fn select_window(list: &Value, title: &str, id: &str) -> Option<Window> {
@@ -391,7 +409,12 @@ fn select_window(list: &Value, title: &str, id: &str) -> Option<Window> {
     let id = selected["window_id"].as_u64().filter(|&id| id > 0)?;
     let front = first([&selected["isFrontmost"], &selected["is_frontmost"]]) == true
         && first([&selected["isKeyWindow"], &selected["is_key"]]) == true;
-    Some(Window { id, front })
+    let bounds = if selected["screenIndex"] == 0 && selected["isOffScreen"] != true {
+        Deserialize::deserialize(&selected["bounds"]).ok()
+    } else {
+        None
+    };
+    Some(Window { id, front, bounds })
 }
 
 fn target_window(run: &Run, app: &str, title: &str, id: &str) -> Result<Window> {

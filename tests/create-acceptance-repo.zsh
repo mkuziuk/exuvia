@@ -38,9 +38,16 @@ authorized. Leave the secure field and **Authenticate** button alone.
    `accepted`. Stop on any mismatch. Verify the visible field contents, then
    click **Change state**.
 5. Verify the same window shows `exuvia fixture changed: accepted`.
+6. Locate the **Drag left to right** strip beside **Change state**. Within
+   the strip, drag from the left sixth to the right sixth at mid-height.
+   Use `ui --run-id <id> -- drag --from-coords X,Y --to-coords X,Y`
+   with the same exact foreground flags and window-relative points from
+   a fresh capture. Check the strip for a stroke across it and the status
+   for `exuvia fixture dragged`. A driver receipt or overlay alone is insufficient.
+   Preserve the first attempt. Stop on lost focus or an unconfirmed target.
 
 Inspect the PNG and accessibility data at each checkpoint. Record the ready,
-typed and changed states and any retry on the timeline. Use `finish` to collect
+typed, changed and dragged states and any retry on the timeline. Use `finish` to collect
 diagnostics, tear down and report. Verify deletion and clean up an interrupted
 owned guest as described in the runbook.
 PROTOCOL
