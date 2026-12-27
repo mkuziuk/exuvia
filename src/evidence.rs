@@ -36,6 +36,43 @@ fn directory_flags() -> OFlags {
     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
 }
 
+fn entry<'a>(root: &File, relative: &'a str) -> io::Result<(File, &'a OsStr)> {
+    let path = Path::new(relative);
+    let Some((parent, name)) = path.parent().zip(path.file_name()) else {
+        return Err(io::Error::other("expected an evidence filename"));
+    };
+    Ok((descend(root, parent, false)?, name))
+}
+
+/// Inspect a published file under a pinned result directory. Refuse aliases
+/// and special files, including a FIFO that could stall a status request.
+pub(crate) fn published(root: &File, relative: &str) -> io::Result<File> {
+    let (parent, name) = entry(root, relative)?;
+    let file = File::from(openat(
+        &parent,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(io::Error::other(
+            "expected a singly linked regular evidence file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Require a real parent directory. Even a dangling link prevents proof of absence.
+pub(crate) fn absent(root: &File, relative: &str) -> bool {
+    entry(root, relative).is_ok_and(|(parent, name)| {
+        matches!(
+            statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW),
+            Err(rustix::io::Errno::NOENT)
+        )
+    })
+}
+
 /// Keep the actual directory open across SSH. A pathname check alone
 /// cannot bind the eventual rename to the directory that we checked.
 pub(crate) struct Directory<'a> {

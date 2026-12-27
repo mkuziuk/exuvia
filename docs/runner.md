@@ -13,7 +13,7 @@ This Apple Silicon Mac runs all three local targets by default. Keep VMware Fusi
 | `linux` with `--linux-x64` | Ubuntu 24.04 ARM64, Tart, GNOME/X11, Rosetta | amd64 DEB, x86_64 AppImage |
 | `windows` | Windows 11 ARM, Fusion, WinApp | ARM64 or x64 MSI, known portable PE |
 
-For explicitly requested x64 Linux apps, use `--platform linux --linux-x64` on the `exuvia` launcher or `bin/exuvia new-run`. This selects a [separately verified template](template-setup.md). The default Linux template remains native ARM64. Both modes share one Linux lock. Never switch modes to work around an incompatible artifact or missing template.
+For explicitly requested x64 Linux apps, use `--platform linux --linux-x64` on `bin/exuvia executor launch` or `bin/exuvia new-run`. This selects a [separately verified template](template-setup.md). The default Linux template remains native ARM64. Both modes share one Linux lock. Never switch modes to work around an incompatible artifact or missing template.
 
 ## Boundaries
 
@@ -64,7 +64,7 @@ bin/exuvia finish --run-id "$id" --status PASS --summary 'The requested checks p
 
 ## Optional guest video
 
-When requested, pass `--record-video` to the `exuvia` launcher or add it to `bin/exuvia new-run` only. It works on local macOS, Windows and both Linux modes. The Mac needs `python3`, `ffmpeg` with `libx264` and `ffprobe` for recording. Leave it off for timing measurements.
+When requested, pass `--record-video` to `bin/exuvia executor launch` or add it to `bin/exuvia new-run` only. It works on local macOS, Windows and both Linux modes. The Mac needs `python3`, `ffmpeg` with `libx264` and `ffprobe` for recording. Leave it off for timing measurements.
 
 The recorder samples the full guest desktop after `up` proves readiness and stops just before shutdown. It captures no host desktop, microphone or guest audio. Continue to inspect each PNG, check the accessibility data and record each checkpoint in the timeline. Sampling may miss short-lived states.
 

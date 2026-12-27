@@ -11,8 +11,8 @@ use uuid::Uuid;
 
 use crate::{
     Backend, Config, Error, Outcome, Platform, Result, Run, Status, check_interrupted, collect,
-    config, create, lifecycle, lock, read_json, report, safe_name, secret, signals, template,
-    timeline, transport, workflow,
+    config, create, executor, lifecycle, lock, read_json, report, safe_name, secret, signals,
+    template, timeline, transport, workflow,
 };
 
 #[derive(Parser)]
@@ -28,6 +28,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Launch a Codex test or inspect its local progress and verified result
+    Executor(Box<executor::Options>),
     /// Print the configured state directory without starting a guest
     StateDir,
     /// Check host tools and template readiness
@@ -326,7 +328,8 @@ impl Report {
             Status::Created if !lock::owns(&run).unwrap_or(false) => {
                 problems.push("Startup never acquired a guest. No VM was removed.")
             }
-            Status::Deleted if matches!(lock::reserved(cfg, run.platform, &run.id), Ok(false)) => {}
+            Status::Deleted
+                if matches!(lock::reserved(&cfg.state, run.platform, &run.id), Ok(false)) => {}
             _ => match lifecycle::down(&run, false) {
                 Err(e) => {
                     let _ = writeln!(io::stderr(), "BLOCKED: {e}");
@@ -424,7 +427,7 @@ fn doctor(
     for &platform in platforms {
         if all {
             writeln!(io::stdout(), "[{platform}]")?;
-            if let Some(owner) = lock::busy(cfg, platform)? {
+            if let Some(owner) = lock::busy(&cfg.state, platform)? {
                 writeln!(io::stdout(), "BUSY: {owner}")?;
             }
         }
@@ -460,12 +463,20 @@ pub fn run() -> Result<()> {
                 "invalid secret options. See exuvia secret --help",
             ));
         }
+        Err(e) if std::env::args_os().nth(1).is_some_and(|s| s == "executor") => {
+            return Err(Error::new(2, e.to_string().trim_end()));
+        }
         Err(e) => return Err(Error::usage(e.to_string().trim_end())),
     };
     let Some(command) = args.command else {
         Cli::command().print_help()?;
         return Ok(());
     };
+    // Executor status and detached workers use the saved launch paths. They
+    // do not need today's configuration, VM access or controller signal hooks.
+    if let Command::Executor(options) = command {
+        return options.execute();
+    }
     let home = config::checkout()?;
     if matches!(
         command,
@@ -497,7 +508,7 @@ impl Command {
     fn execute(self, cfg: Config) -> Result<()> {
         let guest = |id: &str| Run::guest(&cfg, id).map(|(run, _)| run);
         match self {
-            Self::StateDir | Self::FusionProbe(_) => unreachable!(),
+            Self::StateDir | Self::FusionProbe(_) | Self::Executor(_) => unreachable!(),
             Self::NewRun { platform, options } => new_run(cfg, platform, options)?,
             Self::Doctor {
                 host_only,

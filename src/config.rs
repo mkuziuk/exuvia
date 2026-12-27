@@ -102,6 +102,24 @@ pub fn state_dir(home: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Check the *original* path as well as the resolved path. The stable
+/// system spellings /tmp and /var on macOS point into /private.
+pub(crate) fn validate_fusion_state_root(raw: &Path) -> Result<()> {
+    if !raw.is_absolute() || raw.parent().is_none() {
+        return Err(Error::blocked(
+            "expected an absolute, non-root Windows state directory",
+        ));
+    }
+    let base = ["/tmp", "/var"]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| cfg!(target_os = "macos") && raw.starts_with(p) && raw != *p)
+        .unwrap_or(Path::new("/"));
+    let relative = checked_path(raw.strip_prefix(base).expect("absolute state path"))?;
+    safe_relative(base, relative).map_err(|_| Error::blocked("unsafe Windows state root"))?;
+    Ok(())
+}
+
 impl Config {
     #[cfg(not(feature = "ci-fixtures"))]
     pub fn supports_local_host(&self, _backend: Backend) -> bool {
@@ -213,23 +231,8 @@ impl Config {
         })
     }
 
-    /// Check the *original* path as well as the resolved path. The stable
-    /// system spellings /tmp and /var on macOS point into /private.
     pub fn validate_state_root(&self) -> Result<()> {
-        let raw = &self.state_input;
-        if !raw.is_absolute() || raw.parent().is_none() {
-            return Err(Error::blocked(
-                "expected an absolute, non-root Windows state directory",
-            ));
-        }
-        let base = ["/tmp", "/var"]
-            .into_iter()
-            .map(Path::new)
-            .find(|p| cfg!(target_os = "macos") && raw.starts_with(p) && raw != p)
-            .unwrap_or(Path::new("/"));
-        let relative = checked_path(raw.strip_prefix(base).expect("absolute state path"))?;
-        safe_relative(base, relative).map_err(|_| Error::blocked("unsafe Windows state root"))?;
-        Ok(())
+        validate_fusion_state_root(&self.state_input)
     }
 
     /// Only creation needs a writable results root. In-flight runs use their

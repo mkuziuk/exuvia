@@ -1,14 +1,14 @@
 //! Persistent platform reservations are also understood by the shell template
 //! builders. Publish the entire directory (including its owner) in one move.
 //! A process dying halfway through setup cannot leave an ownerless live lock.
-use std::fs;
+use std::{fs, path::Path};
 
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 
-use crate::{Config, Error, Platform, Result, Run, safe_name, safe_relative};
+use crate::{Error, Platform, Result, Run, safe_name, safe_relative};
 
-fn slot(cfg: &Config, platform: Platform) -> Result<std::path::PathBuf> {
-    safe_relative(&cfg.state, &format!("active/{platform}"))
+fn slot(state: &Path, platform: Platform) -> Result<std::path::PathBuf> {
+    safe_relative(state, &format!("active/{platform}"))
 }
 
 fn valid_owner(owner: &str, platform: Platform) -> bool {
@@ -19,12 +19,12 @@ fn valid_owner(owner: &str, platform: Platform) -> bool {
     }
 }
 
-pub fn busy(cfg: &Config, platform: Platform) -> Result<Option<String>> {
+pub fn busy(state: &Path, platform: Platform) -> Result<Option<String>> {
     // An unscoped reservation is an obstruction, never an ownership token.
-    if platform == Platform::Macos && safe_relative(&cfg.state, "active/owner")?.try_exists()? {
+    if platform == Platform::Macos && safe_relative(state, "active/owner")?.try_exists()? {
         return Err(Error::blocked("cannot verify unscoped macOS reservation"));
     }
-    let dir = slot(cfg, platform)?;
+    let dir = slot(state, platform)?;
     if !dir.try_exists()? {
         return Ok(None);
     }
@@ -42,10 +42,10 @@ pub fn busy(cfg: &Config, platform: Platform) -> Result<Option<String>> {
 
 pub fn acquire(run: &Run) -> Result<()> {
     let platform = run.platform;
-    let slot = slot(&run.config, platform)?;
+    let slot = slot(&run.config.state, platform)?;
     let parent = slot.parent().unwrap();
     fs::create_dir_all(parent)?;
-    if let Some(owner) = busy(&run.config, platform)? {
+    if let Some(owner) = busy(&run.config.state, platform)? {
         return Err(Error::blocked(format!(
             "{owner} already owns the {platform} VM lock"
         )));
@@ -61,7 +61,7 @@ pub fn acquire(run: &Run) -> Result<()> {
 }
 
 pub fn owns(run: &Run) -> Result<bool> {
-    match busy(&run.config, run.platform)? {
+    match busy(&run.config.state, run.platform)? {
         None => Ok(false),
         Some(owner) if owner.strip_prefix("run:") == Some(run.id.as_str()) => Ok(true),
         Some(owner) => Err(Error::blocked(format!(
@@ -73,8 +73,8 @@ pub fn owns(run: &Run) -> Result<bool> {
 
 /// A report for a deleted guest can coexist with a later run on this
 /// platform. Only an outstanding claim for this ID needs reconciliation.
-pub fn reserved(cfg: &Config, platform: Platform, id: &str) -> Result<bool> {
-    Ok(busy(cfg, platform)?.is_some_and(|owner| owner.strip_prefix("run:") == Some(id)))
+pub fn reserved(state: &Path, platform: Platform, id: &str) -> Result<bool> {
+    Ok(busy(state, platform)?.is_some_and(|owner| owner.strip_prefix("run:") == Some(id)))
 }
 
 pub fn require_owner(run: &Run) -> Result<()> {
@@ -88,7 +88,7 @@ pub fn release(run: &Run) -> Result<()> {
     if !owns(run)? {
         return Ok(());
     }
-    let slot = slot(&run.config, run.platform)?;
+    let slot = slot(&run.config.state, run.platform)?;
     let parent = slot.parent().unwrap();
     for entry in fs::read_dir(&slot)? {
         if entry?.file_name() != "owner" {

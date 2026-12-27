@@ -4,6 +4,7 @@ mod config;
 mod create;
 mod error;
 mod evidence;
+mod executor;
 mod fusion;
 mod json;
 mod kvm;

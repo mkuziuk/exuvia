@@ -23,7 +23,7 @@ codex --version
 codex exec --help | grep -E -- '--effort|--output-schema'
 ```
 
-Expect `Darwin arm64`, a working system `/usr/bin/jq` and both Codex options. The harness requires Codex 0.145.0 or later. Use a current CLI if an option is missing. The launcher defaults to `gpt-6-astra` with low reasoning. Pass `--model` with an available model if your account uses a different one.
+Expect `Darwin arm64`, a working system `/usr/bin/jq` and both Codex options. The harness requires Codex 0.145.0 or later. Use a current CLI if an option is missing. The launcher defaults to `gpt-6.3-astra` with `medium` reasoning. You can [override either setting](#test-another-repository) for a single run.
 
 For the editor walkthrough, check that [Apple's Linux translation runtime](template-setup.md#linux-x64-apps-on-apple-silicon) is available. If your Mac requires a separate Rosetta installation, complete it first. Have `zstd` on your PATH if the system tar needs it to read the DEB. Video is optional and requires `ffmpeg` with `libx264` and `ffprobe`.
 
@@ -68,10 +68,10 @@ Open Codex and look for `$exuvia`. [Codex follows skill directory symlinks](http
 
 ```zsh
 test .agents/skills/exuvia/SKILL.md -ef skills/exuvia/SKILL.md
-python3 skills/exuvia/scripts/run.py --help
+bin/exuvia executor launch --help
 ```
 
-The help should list `--linux-x64` and `--record-video`. The Python launcher also works directly.
+The help should list `--linux-x64` and `--record-video`. The Rust controller runs both `executor launch` and `executor status`. Existing commands that use `skills/exuvia/scripts/run.py` or `status.py` forward to the built controller. Rebuild after upgrading, including before a preview. A built launcher can preview another checkout with `--harness /path/to/exuvia --dry-run` before that checkout is built.
 
 ## 3. Prepare Ubuntu for x64 apps
 
@@ -95,7 +95,7 @@ In the same zsh session, preview the request. This checks paths and prints JSON 
 ```zsh
 state_dir=$(bin/exuvia state-dir) &&
 editor_check=(
-  python3 skills/exuvia/scripts/run.py --repo "$PWD"
+  bin/exuvia executor launch --repo "$PWD"
   --platform linux --linux-x64
   --artifact "$state_dir/template-linux-x64/fixture-amd64.deb"
   --protocol tests/exuvia/linux-x64.md
@@ -108,16 +108,18 @@ Check that `harness` points to this checkout, `state_dir` matches the output of 
 ```zsh
 out=$("${editor_check[@]}" | /usr/bin/jq -er .output_dir) &&
   printf 'Executor output: %s\n' "$out" &&
-  python3 skills/exuvia/scripts/status.py "$out" --wait-seconds 30
+  bin/exuvia executor status "$out" --wait-seconds 30
 ```
 
-Repeat **only the `python3 …/status.py` line** while the executor is starting or running. A completed executor can report a failed test. For a successful check, verify the following in the status JSON.
+Repeat **only the `bin/exuvia executor status` line** while the executor is starting or running. A completed executor can report a failed test. For a successful check, verify the following in the status JSON.
 
 - `result.status` is `PASS` or `PASS_WITH_RETRY` and `run.status` is `deleted`.
 - Open `result.timeline_path`. The document should start empty, show `exuvia x64 input`, then be empty again.
 - Open `result.report_path`. Check the ARM64 guest and amd64 application details and, if requested, play the recording.
 
-The launcher verifies the original result directory, report and timeline before accepting a pass. It records the SHA-256 of `result.json` in `process.json`. If status shows `result_error`, the result is missing, unreadable or has changed since verification. Treat the verdict as unverified.
+The launcher verifies the original result directory, report and timeline before accepting a pass. It records the SHA-256 of `result.json` in `process.json`. Keep the original artifact available until the executor finishes. Status checks the result digest and rechecks passing verdicts against the recorded run, installation, cleanup and evidence, including any requested video. If status shows `result_error`, treat the verdict as unverified.
+
+`executor status` reads local files without claiming the run or contacting a guest. Add `--events 0` to omit recent messages or `--events 10` to show up to ten from the last 4 MiB of the event log. Use `bin/exuvia status --run-id ID` to inspect the full controller record.
 
 ## Other guests
 
@@ -167,13 +169,16 @@ Use $exuvia on native Ubuntu for /path/to/app. Test its existing
 dist/App.deb and verify that the Settings window opens. Stop at sign-in.
 ```
 
-You can also use the launcher from the harness root. `--repo` selects the application. The harness still comes from this checkout.
+To choose the executor settings, include the model name or reasoning level in the skill request. For instance, “Use `gpt-6.3-astra` with high reasoning for this check.” From the harness root, the equivalent launcher options are `--model gpt-6.3-astra --reasoning high`. Each option works independently. `--repo` selects the application.
 
 ```zsh
-python3 skills/exuvia/scripts/run.py --repo /path/to/app \
+bin/exuvia executor launch --repo /path/to/app \
   --platform linux --artifact dist/App.deb \
+  --model gpt-6.3-astra --reasoning high \
   --request 'Open Settings and verify that its window appears.'
 ```
+
+By default the launcher starts one background worker. Add `--foreground` to wait for Codex or `--dry-run` to inspect the exact arguments and prompt without writing files. The launcher passes `--reasoning` to Codex as `--effort`. Both launch and status show the selected model and reasoning level.
 
 ## Switching from an earlier controller
 

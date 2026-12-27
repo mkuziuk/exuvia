@@ -4,8 +4,12 @@ set -euo pipefail
 typeset -gr EXUVIA_HOME=${0:A:h:h}
 temp=$(mktemp -d /tmp/exuvia-secret.XXXXXX)
 trap '/bin/rm -rf "$temp"' EXIT
+trap 'if [[ -o errexit ]]; then print -ru2 -- "Credential test failed for ${id:-setup}"; fi' ZERR
 source "$EXUVIA_HOME/tests/platform_test_helpers.zsh"
 platform_test_setup
+# Allow version probes and mock SSH helpers time to start on a busy CI runner.
+# The lost-delivery and stalled-clear cases set their own shorter deadlines.
+export EXUVIA_VM_TIMEOUT_SECONDS=5 EXUVIA_SSH_TIMEOUT_SECONDS=5
 export EXUVIA_TARGETS_FILE="$EXUVIA_HOME/config/targets.local.json"
 
 new_form() {
@@ -164,6 +168,7 @@ new_form linux lost-delivery
 cat > "$temp/lost-delivery" <<'MOCK'
 #!/bin/zsh
 set -eu
+[[ $1 != --check ]] || exit 0
 if [[ "$*" == *'type-secret.sh type '* ]]; then
   /bin/cat >/dev/null
   touch "$MOCK_EXUVIA_ROOT/input-received"
@@ -172,6 +177,8 @@ fi
 exec "$EXUVIA_HOME/tests/mocks/ssh-linux" "$@"
 MOCK
 chmod +x "$temp/lost-delivery"
+# Run the new script once before timing the missing acknowledgement.
+"$temp/lost-delivery" --check
 EXUVIA_SSH_TIMEOUT_SECONDS=1 EXUVIA_SSH_BIN="$temp/lost-delivery" expect_exit 2 enter_field ControlA
 [[ -e "$mock_root/input-received" && ! -s "$mock_root/secret-clear-argv" ]]
 assert_unsafe_deletion

@@ -62,6 +62,7 @@ update_state() {
   source "$EXUVIA_HOME/libexec/windows-fusion.zsh"
   cat > "$temp/query" <<'MOCK'
 #!/bin/zsh
+[[ $1 != --check ]] || exit 0
 [[ "$*" == '/mock.vmx Power query' ]] || exit 1
 if [[ "$fake_power" == stalled ]]; then
   /bin/sleep 4
@@ -70,6 +71,8 @@ fi
 print -r -- "$fake_power"
 MOCK
   chmod +x "$temp/query"
+  # Keep the new script's first launch outside the one-second power probe.
+  "$temp/query" --check
   export EXUVIA_VMCLI_BIN="$temp/query" fake_power
   windows_fusion_app_running() { [[ "$service" == running ]]; }
   windows_fusion_vmx_processes() { print -r -- "$fake_pid"; }
