@@ -6,7 +6,8 @@ temp=$(mktemp -d /tmp/exuvia-workflow.XXXXXX)
 trap '/bin/rm -rf "$temp"' EXIT INT TERM
 source "$EXUVIA_HOME/tests/platform_test_helpers.zsh"
 platform_test_setup
-export EXUVIA_UI_TIMEOUT_SECONDS=5 EXUVIA_SSH_TIMEOUT_SECONDS=5
+# The initial Codex and Tart version probes use the VM startup timeout.
+export EXUVIA_VM_TIMEOUT_SECONDS=5 EXUVIA_UI_TIMEOUT_SECONDS=5 EXUVIA_SSH_TIMEOUT_SECONDS=5
 touch "$temp/fixture.zip"
 for arch in all amd64; do
   print -r -- "Architecture: $arch" > "$temp/control"
