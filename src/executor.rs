@@ -8,7 +8,7 @@ use std::{
     env,
     fs::{self, File},
     io::{self, Read, Write},
-    os::unix::process::ExitStatusExt,
+    os::unix::process::{CommandExt, ExitStatusExt},
     path::{Path, PathBuf},
     process::{self, Command},
 };
@@ -130,7 +130,6 @@ impl Options {
             }
             Action::Status(options) => options.execute(),
             Action::Worker => {
-                rustix::process::setsid().map_err(io::Error::from)?;
                 // Only the launcher's private pipe supplies the command. Never
                 // execute an argv recovered from an old output directory.
                 let launch: Launch = serde_json::from_reader(io::stdin().lock())?;
@@ -168,12 +167,23 @@ impl Plan {
 
         let log = File::create_new(dir.join("launcher.log"))?;
         let (input, writer) = io::pipe()?;
-        let mut child = Command::new(env::current_exe()?)
+        let mut worker = Command::new(env::current_exe()?);
+        worker
             .args(["executor", "__worker"])
             .stdin(input)
             .stdout(log.try_clone()?)
-            .stderr(log)
-            .spawn()?;
+            .stderr(log);
+        // The caller can tear down its process group as soon as launch exits.
+        // Detach before spawn returns, without waiting for the worker to start.
+        // SAFETY: setsid is async-signal-safe and the error conversion uses
+        // only the raw OS error number. No allocation or locks after fork.
+        unsafe {
+            worker.pre_exec(|| {
+                rustix::process::setsid()?;
+                Ok(())
+            });
+        }
+        let mut child = worker.spawn()?;
         let pid = child.id();
         let launcher = json!({"worker_pid": pid, "started_at": now()});
         // Publish the worker identity before allowing it to start Codex.

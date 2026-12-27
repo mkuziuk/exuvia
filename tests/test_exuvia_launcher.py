@@ -371,6 +371,20 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(self.status(legacy=True), self.status())
         self.assertEqual(self.status()['result']['status'], 'PASS')
 
+    def test_background_worker_is_detached_when_launch_returns(self):
+        launched = self.launch()
+        self.assertEqual(launched.returncode, 0, launched.stderr)
+        worker = json.loads(launched.stdout)['worker_pid']
+        # A command runner can tear down the caller's process group as soon
+        # as it sees the launcher exit. Check before waiting for Codex.
+        try:
+            session = os.getsid(worker)
+        except ProcessLookupError:
+            # A short run may already be finished. The stub recorded its SID.
+            session = json.loads((self.output / 'observed.json').read_text())['session']
+        self.assertEqual(self.status()['state'], 'completed')
+        self.assertEqual(session, worker)
+
     def test_background_defaults_and_literal_paths(self):
         launched = self.launch()
         self.assertEqual(launched.returncode, 0, launched.stderr)
