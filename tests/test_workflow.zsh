@@ -676,6 +676,16 @@ MOCK_CONSENT=none exuvia start --run-id "$id" --artifact "$temp/fixture.zip" >/d
 MOCK_CONSENT=known exuvia observe --run-id "$id" --name ready --window-title 'Exuvia Fixture' >/dev/null
 [[ -s "$(result_for "$id")/evidence/reactivate.json" && -e "$mock_root/consent-clicked" ]]
 flags=(--app 'Exuvia Fixture' --window-title 'Exuvia Fixture' --window-id 49 --foreground --no-auto-focus --json)
+# A transition warning must preserve both original captures. No automatic
+# second observation or repeat of the action is allowed.
+for view in aligned transition blank; do
+  summary=$(MOCK_MAC_CAPTURE="$view" exuvia observe --run-id "$id" --name "$view")
+  jq -e --arg view "$view" 'if $view == "aligned" then .capture_warnings == []
+    elif $view == "transition" then .capture_warnings[0] | contains("differ")
+    else .capture_warnings[0] | contains("uniform") end' <<< "$summary" >/dev/null
+  [[ -s "$(jq -r .screenshot <<< "$summary")" && -s "$(jq -r .desktop_screenshot <<< "$summary")" ]]
+  [[ $(grep -c "peekaboo see .*$id-$view.png" "$mock_root/ssh-commands") == 1 ]]
+done
 MOCK_MACOS_CLICK_TARGET=UserNotificationCenter expect_exit 2 exuvia ui --run-id "$id" -- click --on elem_2 "${flags[@]}"
 exuvia ui --run-id "$id" -- click --on elem_2 "${flags[@]}" >/dev/null
 MOCK_MACOS_BACKGROUND=1 expect_exit 2 exuvia ui --run-id "$id" -- type accepted "${flags[@]}"

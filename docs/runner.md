@@ -90,6 +90,8 @@ If Finder retains focus after the renewal during activation, the harness can ret
 
 Use `observe --name ready` for a checkpoint. It takes two successive views of the guest without moving the window or starting a recording. Check `evidence/ready.desktop.png` for dialogs, other windows and obstructions. Use `evidence/ready.png` and `evidence/ready.json` for detail and exact targeting. If the desktop and window disagree, describe the difference before assigning a verdict. A window capture alone cannot prove that the window was visible to a user.
 
+`observe` returns `capture_warnings` for a uniform sampled window interior or a large difference between a Mac window and the same desktop region. The comparison needs an on-screen window at matching pixel scale. A warning can reflect a transition, obstruction or an intentionally empty view. An empty list cannot prove readiness. Keep the first evidence. If the view is inconclusive, observe again under a fresh name without replaying the action. Never retry a failed product assertion automatically.
+
 `timeline add --name ready` embeds the saved desktop and links the app window and accessibility snapshot. It never takes a new screenshot. After credential use, Exuvia skips the wider capture, returns `null` for `desktop_screenshot` and provides links only. Follow the [credential rules](#keychain-backed-authentication) before taking any observation.
 
 For manual window diagnostics, use the lower-level commands below. An explicit `timeline add --screenshot` embeds exactly the file you supply. Prefer named observations for the action timeline.

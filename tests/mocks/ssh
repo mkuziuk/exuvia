@@ -145,7 +145,7 @@ elif [[ "$joined" == *'peekaboo see '* ]]; then
       '{success:true,data:{screenshot_raw:$image,snapshot_id:"1234-56",application_name:$app,is_dialog:$dialog,ui_elements:$elements}}'
   else
     jq -cn --arg image "$image" '{success:true,data:{screenshot_raw:$image,snapshot_id:"1234-78",application_name:"Exuvia Fixture",
-      window_title:"Exuvia Fixture",observation:{target:{window_id:49}},ui_elements:[{id:"elem_2",role:"button",label:"Change state"}]}}'
+      window_title:"Exuvia Fixture",observation:{target:{window_id:49,bounds:[[64,4],[320,240]]}},ui_elements:[{id:"elem_2",role:"button",label:"Change state"}]}}'
   fi
 elif [[ "$joined" == *'click --app UserNotificationCenter --on elem_4 --snapshot 1234-56 '* ]]; then
   touch "$MOCK_EXUVIA_ROOT/consent-clicked"

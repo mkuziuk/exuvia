@@ -67,7 +67,7 @@ if [[ "$destination" != *:* && "$destination" != /dev/null ]]; then
       | /usr/bin/base64 -D > "$destination"
   elif [[ "$destination" == *.png ]]; then
     [[ ${MOCK_FAIL_PULL:-0} != 1 ]] || exit 1
-    if [[ "${@[-2]}" == *(.desktop|-setup-desktop).png || ( "${@[-2]}" == *':C:/'* && ${MOCK_WRONG_PNG_SIZE:-0} != 1 ) ]]; then
+    if [[ -n ${MOCK_MAC_CAPTURE:-} || "${@[-2]}" == *(.desktop|-setup-desktop).png || ( "${@[-2]}" == *':C:/'* && ${MOCK_WRONG_PNG_SIZE:-0} != 1 ) ]]; then
       # Match the WinApp capture and variance proofs with a real grayscale PNG.
       python3 - "$destination" "${@[-2]}" <<'PY'
 import os, struct, sys, zlib
@@ -79,8 +79,14 @@ def chunk(name, data):
 width, height = 1426, 893
 if sys.argv[2].endswith((".desktop.png", "-setup-desktop.png")) and os.environ.get("MOCK_WRONG_DESKTOP_SIZE") != "1":
     width, height = 1440, 900
+elif os.environ.get("MOCK_MAC_CAPTURE"):
+    width, height = 320, 240
 header = struct.pack('>IIBBBBB', width, height, 8, 0, 0, 0, 0)
 row = b'\0' + bytes(x % 256 for x in range(width))
+if width == 320 and os.environ["MOCK_MAC_CAPTURE"] == "aligned":
+    row = b'\0' + bytes((x + 64) % 256 for x in range(width))
+if os.environ.get("MOCK_MAC_CAPTURE") == "blank":
+    row = bytes(width + 1)
 pixels = zlib.compress(row * height)
 if os.environ.get('MOCK_INVALID_PNG_DATA') == '1':
     pixels = bytes(len(pixels))  # Valid chunk CRC, invalid compressed stream.
