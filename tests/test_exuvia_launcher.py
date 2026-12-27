@@ -52,15 +52,23 @@ class LauncherTests(unittest.TestCase):
         self.fake()
 
     def fake(self, exit_code=0, result='verified', cleanup='deleted', run_fields=None, result_fields=None,
-             recording=None, installation=None, guest=None):
+             recording=None, installation=None, guest=None, create_run=False):
         write_result = f'output.write_text({result!r})\n' if result is not None else ''
         if result == 'verified':
             write_result = (
                 'launch = json.loads((output.parent / "launch.json").read_text())\n'
-                'run = pathlib.Path(launch["harness"]) / "results" / launch["run_id"]\n'
-                'run.mkdir(parents=True)\n'
                 'record = pathlib.Path(launch["state_dir"]) / "runs" / launch["run_id"] / "state.json"\n'
-                'record.parent.mkdir(parents=True)\n'
+                f'if {create_run!r}:\n'
+                '    import subprocess\n'
+                '    subprocess.run([pathlib.Path(launch["harness"]) / "bin/exuvia", "new-run",\n'
+                '        "--platform", launch["platform"], "--repo", launch["repo"], "--run-id", launch["run_id"]],\n'
+                '        check=True, stdout=subprocess.DEVNULL)\n'
+                '    run = pathlib.Path(json.loads(record.read_text())["result_dir"])\n'
+                'else:\n'
+                '    run = pathlib.Path(launch["harness"]) / "results" / launch["run_id"]\n'
+                '    run.mkdir(parents=True)\n'
+                '    record.parent.mkdir(parents=True)\n'
+                '    (run / "evidence").mkdir()\n'
                 'identity = {k: launch[k] for k in ("platform", "run_id")}\n'
                 'platform, run_id = launch["platform"], launch["run_id"]\n'
                 'arch = "aarch64" if platform == "linux" else "arm64"\n'
@@ -89,7 +97,6 @@ class LauncherTests(unittest.TestCase):
                 '             hypervisor="fusion" if platform == "windows" else "tart")\n'
                 'state["result_directory"] = dict(dev=str(run.stat().st_dev), ino=str(run.stat().st_ino))\n'
                 f'state.update({run_fields or {}!r})\n'
-                '(run / "evidence").mkdir()\n'
                 f'recording = {recording!r}\n'
                 'if recording is not None:\n'
                 '    (run / "evidence/recording.mp4").write_bytes(recording)\n'
@@ -324,17 +331,26 @@ class LauncherTests(unittest.TestCase):
                     self.assertEqual((shell.returncode, preview.returncode), (2, 2))
         self.assertFalse((self.harness / '.state').exists())
         location.write_text(str(original) + '\n')
-        self.controller.touch(mode=0o700)
-        self.fake(run_fields={'linux_x64': False})
+        self.controller.symlink_to(ROOT / 'target/release/exuvia')
+        shutil.copy2(ROOT / 'config/targets.json', config)
+        self.env.pop('EXUVIA_RESULTS_DIR', None)
+        self.fake(run_fields={'linux_x64': False}, create_run=True)
         subprocess.run([*launch, '--foreground', '--output-dir', self.output], env=self.env,
                        capture_output=True, text=True, timeout=10, check=True)
         record = json.loads((self.output / 'observed.json').read_text())
         self.assertEqual(record['state_dir'], str(original))
-        # A later checkout or state override must not redirect a status read.
-        location.write_text('invalid\n')
+        # A completed pass must still verify when the entire harness worktree
+        # disappears and a different checkout supplies the controller.
+        evidence = Path(json.loads(self.state_file().read_text())['result_dir'])
+        self.assertEqual(evidence.parents[2], original / 'results')
+        self.assertEqual((original / 'results').stat().st_mode & 0o777, 0o700)
+        shutil.rmtree(self.harness)
         self.env.update(EXUVIA_STATE_DIR=str(self.root / 'other state'),
+                        EXUVIA_RESULTS_DIR=str(self.root / 'other results'),
                         EXUVIA_TARGETS_FILE=str(self.root / 'missing targets'))
         self.assertEqual(self.status()['result']['status'], 'PASS')
+        evidence.rename(evidence.with_name('original'))
+        self.assert_unverified()
 
     def test_standalone_copy_uses_current_users_conventional_checkout(self):
         home = self.root / 'another user'

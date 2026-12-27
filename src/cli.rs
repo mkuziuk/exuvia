@@ -368,7 +368,7 @@ fn down(cfg: &Config, id: &str, keep: bool) -> Result<()> {
     Ok(writeln!(io::stdout(), "CLEANUP={status}")?)
 }
 
-fn new_run(mut cfg: Config, platform: Platform, mut options: NewRun) -> Result<()> {
+fn new_run(cfg: Config, platform: Platform, mut options: NewRun) -> Result<()> {
     if options.linux_x64 && platform != Platform::Linux {
         return Err(Error::usage("--linux-x64 requires --platform linux"));
     }
@@ -398,8 +398,7 @@ fn new_run(mut cfg: Config, platform: Platform, mut options: NewRun) -> Result<(
     if !safe_name(&cfg.ssh_user, 64) {
         return Err(Error::blocked("unsafe SSH user"));
     }
-    cfg.prepare()?;
-    create::new_run(&cfg, target, options)
+    create::new_run(cfg, target, options)
 }
 
 fn doctor(

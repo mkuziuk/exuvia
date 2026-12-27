@@ -36,6 +36,8 @@ For sign-in use a saved protocol with the explicitly authorized repository-scope
 
 Use a trusted Exuvia checkout with a built controller. Explain that the Codex executor runs in the application repository with `danger-full-access` on the Mac. Set `app_repo` to the application repository. Use the launcher's printed `output_dir` for the status command.
 
+For a temporary harness worktree, use an existing durable state directory. New shared-state runs keep evidence under that directory's `results/` unless `EXUVIA_RESULTS_DIR` overrides it. Use the exact reported paths. Preserve the original directories for later verification.
+
 The executor defaults to `gpt-6.3-astra` with `medium` reasoning. If the user names a model or requests a reasoning level, pass that choice to `executor launch` with `--model` or `--reasoning`. Override only the settings they specify. For example, “use high reasoning” adds `--reasoning high` and keeps the default model. Preview the selected settings with `--dry-run` when needed.
 
 ```sh

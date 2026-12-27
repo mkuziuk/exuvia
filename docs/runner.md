@@ -44,6 +44,8 @@ Run `bin/exuvia` from the Exuvia checkout named by the launcher for every comman
 
 A launcher-supplied run ID is exact. Otherwise omit `--run-id` on `new-run` and retain the generated ID and result directory. Omitted `--platform` means macOS. `doctor --all` is an optional inventory check. `start` already verifies the selected target. For an x64 Linux run, add `--linux-x64` to the first command only.
 
+Use the printed `RESULT_DIR` for evidence. [Its default location depends on the state directory](install.md#keep-evidence-across-checkouts). Read run state with `bin/exuvia status --run-id "$id"`. Reservations live under `active/<platform>/owner` in the state directory. Leave them to the controller. Without a recorded app launch, supply `--app` to `observe`. Keep each timeline title and description on one line, up to 120 and 280 characters respectively.
+
 ```sh
 bin/exuvia new-run --platform linux --repo "$app_repo" --run-id "$id"
 bin/exuvia start --run-id "$id" --artifact "$artifact"

@@ -197,6 +197,12 @@ When replacing a checkout, finish all runs and template operations first. Leave 
 
 To use an existing state directory from a new checkout, put its absolute, physical path on one line in the ignored file `config/state-dir.local`. This file contains plain text. An explicit `EXUVIA_STATE_DIR` environment variable takes priority. Confirm the selected path with `bin/exuvia state-dir` and run `bin/exuvia doctor --all` for all three default guests, or check only your prepared platform. Check the translation profile with `bin/exuvia doctor --linux-x64`. Use the same state root and checkout for the entire run, including cleanup.
 
+### Keep evidence across checkouts
+
+With the checkout's own `.state/`, new runs still write to `results/` in that checkout. With a separate state directory, they default to `results/` **inside that state directory**. Point temporary worktrees at durable state before launching a run. An explicit `EXUVIA_RESULTS_DIR` takes priority in either case. Choose a private, persistent path.
+
+Use the `RESULT_DIR` printed by `new-run` or read `.result_dir` from `bin/exuvia status --run-id ID`. Keep that directory in place. Existing records keep their original paths and directory identities. A copy of a deleted directory cannot restore verification of an old pass.
+
 ## Troubleshooting and updates
 
 | Symptom | Next step |

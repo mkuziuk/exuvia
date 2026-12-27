@@ -20,6 +20,19 @@ configured=(env -u EXUVIA_STATE_DIR EXUVIA_HOME="$temp/installed" "$EXUVIA_HOME/
 pointer="$temp/installed/config/state-dir.local"
 print -r -- "${state:A}" > "$pointer"
 [[ $("${configured[@]}" state-dir) == "${state:A}" ]]
+cp "$EXUVIA_HOME/config/pins.zsh" "$temp/installed/config/"
+new_results=(env -u EXUVIA_RESULTS_DIR "${configured[@]}" new-run --repo "$repo" --platform linux)
+ln -s "$results" "$state/results"
+expect_exit 2 "${new_results[@]}" --run-id redirected
+[[ ! -e "$state/runs/redirected" ]]
+unlink "$state/results"
+"${new_results[@]}" --run-id shared >/dev/null
+[[ "$(result_for shared)" == "${state:A}/results/"* ]]
+"${configured[@]}" new-run --repo "$repo" --platform linux --run-id override >/dev/null
+[[ "$(result_for override)" == "${results:A}/"* ]]
+env -u EXUVIA_RESULTS_DIR EXUVIA_STATE_DIR="$temp/installed/.state" EXUVIA_HOME="$temp/installed" \
+  "$EXUVIA_HOME/bin/exuvia" new-run --repo "$repo" --platform linux --run-id local-root >/dev/null
+[[ $(jq -r .result_dir "$temp/installed/.state/runs/local-root/state.json") == "${temp:A}/installed/results/"* ]]
 ln -s "$state" "$temp/alias"
 for invalid in relative / "${temp:A}/alias" $'broken\npath' $'\xff'; do
   print -r -- "$invalid" > "$pointer"
