@@ -295,12 +295,20 @@ fn prompt(launch: &Launch) -> Result<String> {
              Confirm application.installation.x64_emulated is true. Report session.guest.architecture. \
              If translation is unavailable, report BLOCKED. Never switch modes.\n",
         );
-    } else if launch.platform == Platform::Macos {
+    }
+    if launch.platform == Platform::Macos {
         checks.push_str(
             "After start, inspect the saved desktop, consent and activation evidence before the first \
              app observation. A focused window can appear before its contents render. \
              Keep the first product capture and never retry a failed product assertion automatically.\n\
+             For a drag or swipe inside one window, use --foreground with window-relative points. \
+             Verify the effect in the app. A driver trail alone cannot prove delivery.\n\
              For a macOS app bundle, report the digest of the staged ZIP.\n",
+        );
+    } else if launch.platform == Platform::Linux {
+        checks.push_str(
+            "For a nonsecret file chooser path, use set-text on the focused entry. \
+             Inspect the exact path before submitting. Stop on ambiguous control bounds.\n",
         );
     }
     checks.push_str(
@@ -327,15 +335,19 @@ fn prompt(launch: &Launch) -> Result<String> {
          Use {} from the harness at {}. Do not change code or the protocol.\n\
          Confirm state-dir reports {} before creating the run. Stop on mismatch.\n\
          Create one run with new-run --platform {target} --run-id {id} --repo {}.\n\
+         Use the printed RESULT_DIR for evidence.\n\
          {checks}\
          Use start, observe, timeline add --name, and finish for normal checkpoints. Use the same ID throughout.\n\
          Group independent preflight reads. When the protocol needs no intervening check, \
          chain an action and its observation with &&. Stop at every assertion, inspect the \
          guest desktop PNG (desktop_screenshot) for obstructions, the window PNG (screenshot) \
-         and accessibility data. Verify targeting before the next action. After credential use \
+         and accessibility data. Review capture_warnings and describe disagreements on the timeline. \
+         If the view is inconclusive, preserve it \
+         and observe under a fresh name without replaying the action. \
+         Verify targeting before the next action. After credential use \
          desktop_screenshot is null. Follow the runbook capture restrictions.\n\
          Wait for the command to finish within its budget. Do not add fixed sleeps or \
-         repeat a successful probe unless the protocol requires a new observation.\n\
+         repeat a conclusive probe unless the protocol requires a new observation.\n\
          Finish calls down. After an owned run, check CLEANUP=deleted and confirm deleted with \
          status --run-id {id}. A passing report also proves this run released its platform lock. \
          If interrupted before finish, use down or cleanup for your own guest.\n\

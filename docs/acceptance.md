@@ -16,6 +16,12 @@ The [hosted checks](../CONTRIBUTING.md#check-a-change) report elapsed time and e
 
 ## Live results
 
+### Ubuntu profiles and foreground input on December 27, 2026
+
+Both Ubuntu 24.04.5 LTS images passed staging verification on an Apple silicon Mac. In each ARM64 guest the desktop user created a temporary app directory under `/home/admin/.config`, wrote settings and removed it. A click inside the editor reached the selected X11 client. The helper replaced the text with a path containing a space, read it back exactly and restored the keyboard marker. The second image also passed the x64 application probe under Rosetta. The editor check does not exercise a portal dialog.
+
+The generated ARM64 AppKit fixture ZIP passed on macOS 26.6.2 with Peekaboo 3.10.0. After the ordinary input and button checks, one foreground drag drew a continuous stroke in the app. Both images showed the stroke and the accessibility status changed to `exuvia fixture dragged`. The guest was deleted and the lock released. This covers a native drag. Swipe and drawing in other applications still need their own checks.
+
 ### Background Codex launch on December 27, 2026
 
 On `d05a5ed`, the launcher returned a worker PID before the worker left the caller’s process group. The first launch ended before Codex started or a VM was created. Sending a hangup signal to that group immediately after launch reproduced the interruption in 20 of 20 tests with a Codex stub. On `8b015ee`, the worker started its own session before the launcher returned. All 20 tests completed.
@@ -152,6 +158,8 @@ Keep the shell open and run one case from the Exuvia checkout. The launcher find
 bin/exuvia executor launch --repo "$repo" --platform macos \
   --artifact dist/Exuvia-Fixture.zip --protocol tests/exuvia/default.md
 ```
+
+In the generated fixture, the drag strip checks for a press on the left, movement into the right third and release there. Verify the stroke in the window and the changed status in the accessibility snapshot. A driver trail on the desktop alone is inconclusive.
 
 To test another format after deletion, change the artifact to `'dist/Exuvia Fixture.app'` or `dist/Exuvia-Fixture.dmg`. Each executor tests only the supplied artifact. The generated protocol checks the local build's checksums. Use the [reference ZIP protocol](../tests/exuvia/macos-local.md) only for the pinned `dist/macos-routing/Exuvia-Fixture.zip` in the harness checkout. Packaging and signing a fresh build can change its digest.
 
