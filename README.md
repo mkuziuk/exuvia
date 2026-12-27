@@ -96,6 +96,8 @@ Create a note, close the book and reopen it. Verify the note is still there.
 Stop at sign-in.
 ```
 
+The executor uses `gpt-6.3-astra` with `medium` reasoning by default. You can name a different model or reasoning level in your request. For example, add “Use high reasoning for this run.”
+
 Each [timeline checkpoint](docs/example/timeline.md) shows the whole guest desktop and links the app window for a closer look. This works with recording off.
 
 You can also [launch from Terminal](docs/install.md#test-another-repository). Use `--dry-run` to preview the request, `--protocol` to repeat a [regression check](tests/exuvia/rillo-macos.md) or `--record-video` to save a silent recording of the guest desktop. Recording is off by default. [Credential entry](docs/runner.md#keychain-backed-authentication) discards the video before reading a secret and disables subsequent desktop captures.

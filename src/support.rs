@@ -90,8 +90,12 @@ pub fn lowercase_sha256(text: &str) -> bool {
 }
 
 pub fn sha256_file(path: &Path) -> Result<String> {
+    sha256_reader(File::open(path)?)
+}
+
+/// Read from the same descriptor that established the file's type and size.
+pub fn sha256_reader(mut file: File) -> Result<String> {
     let mut digest = Sha256::new();
-    let mut file = File::open(path)?;
     let mut buffer = vec![0u8; 128 * 1024];
     loop {
         match file.read(&mut buffer) {
@@ -102,6 +106,18 @@ pub fn sha256_file(path: &Path) -> Result<String> {
         }
     }
     Ok(digest_hex(&digest.finalize()))
+}
+
+/// A symlink, pipe or device cannot stand in for local evidence or a receipt.
+pub fn regular_file(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::blocked("expected a regular file"));
+    }
+    Ok(file)
 }
 
 pub fn append_log(path: &Path, bytes: &[u8]) {

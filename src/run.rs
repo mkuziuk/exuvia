@@ -21,6 +21,33 @@ pub(crate) fn directory_id(metadata: &fs::Metadata) -> DirectoryId {
     }
 }
 
+impl RunState {
+    /// Also used by the read-only executor verifier, which must never claim
+    /// the run or talk to the hypervisor to inspect a completed test.
+    pub(crate) fn original_results(&self) -> Option<(File, DirectoryId)> {
+        let path = &self.result_dir;
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)
+            .ok()?;
+        let stamp = directory_id(&dir.metadata().ok()?);
+        (self.result_directory.as_ref() == Some(&stamp)
+            && path.canonicalize().ok()?.as_os_str() == path.as_os_str())
+        .then_some((dir, stamp))
+    }
+
+    pub(crate) fn check_identity(&self, id: &str, expected: &Identity) -> Result<()> {
+        if self.run_id != id || self.vm_name != expected.vm || self.launch_label != expected.label {
+            return Err(Error::blocked(format!(
+                "invalid recorded {} identity for {id}",
+                self.platform
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub struct Run {
     pub id: String,
@@ -164,24 +191,12 @@ impl Run {
         let (record, access) = RunState::decode(raw, id, access)?;
         let target = record.target()?;
 
-        let result = &record.result_dir;
         if target.backend == Backend::Fusion {
             cfg.validate_state_root()?;
         }
         // Keep the original directory open so its inode cannot be recycled
         // while a slow hypervisor command or transfer is running.
-        let result_identity = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(result)
-            .ok()
-            .filter(|_| {
-                result
-                    .canonicalize()
-                    .is_ok_and(|p| p.as_os_str() == result.as_os_str())
-            })
-            .and_then(|dir| dir.metadata().ok().map(|m| (dir, directory_id(&m))))
-            .filter(|(_, stamp)| record.result_directory.as_ref() == Some(stamp));
+        let result_identity = record.original_results();
         let run = Self {
             id: id.into(),
             file,
@@ -245,16 +260,7 @@ impl Run {
                 "recorded execution mode changed during command",
             ));
         }
-        if record.run_id != self.id
-            || record.vm_name != self.identity.vm
-            || record.launch_label != self.identity.label
-        {
-            return Err(Error::blocked(format!(
-                "invalid recorded {} identity for {}",
-                self.platform, self.id
-            )));
-        }
-        Ok(())
+        record.check_identity(&self.id, &self.identity)
     }
 
     fn read_locked(cfg: &Config, id: &str, directory: &File) -> Result<serde_json::Value> {

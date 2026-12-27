@@ -2,7 +2,9 @@
 # Pin the checkout without changing the app's working directory. Most callers
 # already supply both paths, so the common case only needs shell builtins.
 set -eu
-if [ -z "${EXUVIA_HOME:-}" ]; then
+# A skill may be invoked from a shell configured for a different checkout.
+# Only an explicit --harness can redirect an executor launch.
+if [ "${1:-}" = executor ] || [ -z "${EXUVIA_HOME:-}" ]; then
   script=$0
   if [ -L "$script" ] || [ "$script" = "${script%/*}" ]; then
     script=$(/usr/bin/readlink -f -- "$script")
@@ -13,7 +15,9 @@ if [ -z "${EXUVIA_HOME:-}" ]; then
 fi
 
 controller="$EXUVIA_HOME/target/release/exuvia"
-if [ -z "${EXUVIA_STATE_DIR:-}" ]; then
+# The launcher may select another checkout with --harness. Executor status
+# reads the original launch's state directory, even if this one has changed.
+if [ "${1:-}" != executor ] && [ -z "${EXUVIA_STATE_DIR:-}" ]; then
   file="$EXUVIA_HOME/config/state-dir.local"
   if [ -e "$file" ] || [ -L "$file" ]; then
     # The built controller validates configured roots itself. Avoid launching a

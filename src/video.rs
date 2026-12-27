@@ -1,12 +1,15 @@
 //! The media worker owns the guest stream and the capture lifetime lock.
 //! Only the controller can publish its result or authorize credential entry.
 use crate::{
-    Backend, Config, Error, Platform, Result, Run, Status, env_or, fusion, need_command,
-    safe_relative, state::RunState, transport,
+    Backend, Config, Error, Platform, Result, Run, Status, env_or, evidence, fusion, need_command,
+    safe_relative, sha256_reader, state::RunState, transport,
 };
 use serde::{Deserialize, Serialize};
+use std::fs::File;
 use std::num::NonZeroU64;
 use std::process::Command;
+
+pub const RECORDING: &str = "evidence/recording.mp4";
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -75,7 +78,7 @@ impl Video {
                 ..
             } => {
                 !omitted
-                    && path == "evidence/recording.mp4"
+                    && path == RECORDING
                     && *duration_seconds > 0.0
                     && crate::sha256_hex(sha256)
             }
@@ -103,11 +106,16 @@ pub fn preflight(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-fn worker(run: &Run, action: &str, args: &[String]) -> Result<Video> {
+fn check_control_files(root: &std::path::Path) -> Result<()> {
     // The worker touches these two control files even on interrupted retries.
     for marker in [".video/stop", ".video/discard"] {
-        safe_relative(run.results()?, marker)?;
+        safe_relative(root, marker)?;
     }
+    Ok(())
+}
+
+fn worker(run: &Run, action: &str, args: &[String]) -> Result<Video> {
+    check_control_files(run.results()?)?;
     // The worker has a 42-second shutdown budget. Also bound the control
     // process so a stalled probe cannot prevent VM teardown.
     let output = transport::exchange(
@@ -217,7 +225,8 @@ pub fn before_credential(run: &Run) -> Result<()> {
         stop(run, true)?;
         // Verify the persisted omission and absence of files before allowing
         // a lookup. This also covers a second credential on the same form.
-        if !check(run) {
+        let state = run.state()?;
+        if !matches!(state.video, Some(Video::Omitted {})) || !valid(&state, run.results_fd()?) {
             return Err(Error::blocked("guest video removal could not be proved"));
         }
     } else {
@@ -227,20 +236,55 @@ pub fn before_credential(run: &Run) -> Result<()> {
 }
 
 pub fn check_absent(run: &Run) -> Result<()> {
-    for path in [".video", "evidence/recording.mp4"] {
-        if safe_relative(run.results()?, path)?.try_exists()? {
-            return Err(Error::blocked("unexpected recording data in this run"));
-        }
+    if !no_recording(run.results_fd()?) {
+        return Err(Error::blocked("unexpected recording data in this run"));
     }
     Ok(())
 }
 
-pub fn check(run: &Run) -> bool {
-    // The worker rechecks the digest on every report, including rerenders.
-    worker(run, "check", &[]).is_ok_and(|meta| {
-        run.secret_bearing()
-            .is_ok_and(|secret| meta.verified(secret))
-    })
+fn no_recording(root: &File) -> bool {
+    evidence::absent(root, ".video")
+        && (evidence::absent(root, "evidence") || evidence::absent(root, RECORDING))
+}
+
+/// Reports and executor status inspect the saved receipt locally. Only the
+/// worker starts or stops capture. No path is taken from the receipt.
+pub fn valid(state: &RunState, root: &File) -> bool {
+    let Some(video) = &state.video else {
+        return no_recording(root);
+    };
+    if check_control_files(&state.result_dir).is_err()
+        || !state
+            .secret_bearing()
+            .is_ok_and(|secret| video.verified(secret))
+    {
+        return false;
+    }
+    match video {
+        Video::Saved { bytes, sha256, .. } => {
+            // Same ceiling as the encoding worker (2 GiB).
+            bytes.get() <= 2 * 1024 * 1024 * 1024
+                && evidence::published(root, RECORDING).is_ok_and(|movie| {
+                    movie.metadata().is_ok_and(|m| m.len() == bytes.get())
+                        && sha256_reader(movie).is_ok_and(|actual| actual == *sha256)
+                })
+        }
+        Video::Omitted {} => {
+            evidence::absent(root, RECORDING)
+                && [".video/stopped", ".video/discard"]
+                    .iter()
+                    .all(|path| evidence::published(root, path).is_ok())
+                && [
+                    ".video/partial.mp4",
+                    ".video/frame.png",
+                    ".video/complete",
+                    ".video/failure.json",
+                ]
+                .iter()
+                .all(|path| evidence::absent(root, path))
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]

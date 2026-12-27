@@ -200,6 +200,40 @@ assert_file_contains "$mock_root/tart-commands" "stop exuvia-run-linux-$id --tim
 jq -e '.status == "deleted" and .outcome == "PASS" and .collected_at' "$(state_path "$id")" >/dev/null
 expect_exit 2 exuvia observe --run-id "$id" --name late
 
+# Feed a real controller record through both executor commands. Only Codex
+# and the guest tools are stubs. No test code constructs the run receipts.
+cat > "$temp/fixture-codex" <<'MOCK'
+#!/bin/zsh
+set -euo pipefail
+[[ -d "$MOCK_EXUVIA_ROOT" && "$EXUVIA_TART_BIN" == "$EXUVIA_HOME/tests/mocks/tart-platform" ]]
+while [[ $1 != -o ]]; do shift; done
+output=$2
+launch="${output:h}/launch.json"
+id=$(jq -er .run_id "$launch")
+cli="$EXUVIA_HOME/bin/exuvia"
+"$cli" new-run --repo "$PWD" --platform linux --run-id "$id" >/dev/null
+trap '"$cli" cleanup --run-id "$id" >/dev/null' EXIT
+"$cli" start --run-id "$id" --artifact "$(jq -er .artifact "$launch")" >/dev/null
+"$cli" observe --run-id "$id" --name ready >/dev/null
+"$cli" timeline add --run-id "$id" --name ready --title Ready --description Fixture --status PASS >/dev/null
+"$cli" finish --run-id "$id" --status PASS --summary Done >/dev/null
+trap - EXIT
+"$cli" status --run-id "$id" | jq '{
+  run_id, platform, status: .outcome, summary: "Done",
+  report_path: (.result_dir + "/report.md"), timeline_path: (.result_dir + "/timeline.md"),
+  artifact: (.application.installation | {path: .artifact, sha256, architecture})
+}' > "$output"
+MOCK
+chmod +x "$temp/fixture-codex"
+exuvia executor launch --foreground --codex-bin "$temp/fixture-codex" --repo "$repo" \
+  --platform linux --artifact "$temp/all.deb" > "$temp/launch"
+executor_dir=$(jq -er .output_dir "$temp/launch")
+exuvia executor status "$executor_dir" | jq -e '
+  .state == "completed" and .result.status == "PASS" and .result.run_id == .run_id and
+  .run.status == "deleted" and .run.architecture == "aarch64" and .run.artifact_architecture == "all"
+' >/dev/null
+[[ ! -e "$state/active/linux" ]]
+
 exuvia up --run-id "$waiting" >/dev/null
 record=$(state_path "$waiting")
 cp "$record" "$temp/actual-stamps"

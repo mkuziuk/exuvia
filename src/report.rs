@@ -211,7 +211,8 @@ fn recording(s: &RunState, valid: bool, secret: Option<bool>) -> Option<String> 
             },
             Some(false),
         ) => format!(
-            "- [Guest recording](evidence/recording.mp4) (silent H.264, {duration_seconds}s, {bytes} bytes)"
+            "- [Guest recording]({}) (silent H.264, {duration_seconds}s, {bytes} bytes)",
+            video::RECORDING
         ),
         (true, video::Video::Omitted {}, Some(true)) => {
             "- Guest recording discarded before credential entry.".into()
@@ -227,6 +228,9 @@ fn pass_blocker(s: &RunState, video_valid: bool, secret: Option<bool>) -> Option
     let Some(guest) = s.guest() else {
         return Some("Guest readiness was never confirmed.");
     };
+    if guest.guest_version.trim().is_empty() {
+        return Some("Guest version was never confirmed.");
+    }
     let Ok(target) = s.checked_target() else {
         return Some("The recorded execution target is invalid.");
     };
@@ -251,6 +255,28 @@ fn pass_blocker(s: &RunState, video_valid: bool, secret: Option<bool>) -> Option
     None
 }
 
+pub(crate) struct Verification {
+    pub blocker: Option<&'static str>,
+    video_valid: bool,
+    secret: Option<bool>,
+}
+
+/// One policy for publishing a report and accepting that report as executor
+/// evidence. Consult the recorded state root, never the current target config.
+pub(crate) fn verify(s: &RunState, state_dir: &Path, results: &fs::File) -> Verification {
+    let secret = s.secret_bearing().ok();
+    let video_valid = video::valid(s, results);
+    let blocker = pass_blocker(s, video_valid, secret).or_else(|| {
+        (!matches!(lock::reserved(state_dir, s.platform, &s.run_id), Ok(false)))
+            .then_some("The platform reservation has not been released.")
+    });
+    Verification {
+        blocker,
+        video_valid,
+        secret,
+    }
+}
+
 pub fn report(
     run: &Run,
     s: &RunState,
@@ -272,22 +298,13 @@ pub fn report(
             )));
         }
     }
-    let video_valid = if s.video.is_some() {
-        video::check(run)
-    } else {
-        video::check_absent(run).is_ok()
-    };
     timeline::render(&run.id, run.results()?)?;
-    let secret = s.secret_bearing().ok();
-    let blocked = pass_blocker(s, video_valid, secret)
-        .or_else(|| {
-            (!matches!(
-                lock::reserved(&run.config, run.platform, &run.id),
-                Ok(false)
-            ))
-            .then_some("The platform reservation has not been released.")
-        })
-        .filter(|_| matches!(outcome, Outcome::Pass | Outcome::PassWithRetry));
+    let Verification {
+        blocker,
+        video_valid,
+        secret,
+    } = verify(s, &run.config.state, run.results_fd()?);
+    let blocked = blocker.filter(|_| outcome.is_pass());
     let summary = if let Some(reason) = blocked {
         outcome = Outcome::Blocked;
         format!("{reason} {summary}")

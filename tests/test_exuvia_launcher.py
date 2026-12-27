@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Exercise the Exuvia launcher's process boundary without starting a VM."""
 from copy import deepcopy
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
-import runpy
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -14,13 +15,13 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / 'skills/exuvia/scripts'
-launcher = runpy.run_path(str(SCRIPTS / 'run.py'))
-verify_video = launcher['verify_video']
+EXECUTOR = [ROOT / 'bin/exuvia', 'executor']
 FIXTURE_SHA256 = hashlib.sha256(b'fixture').hexdigest()
 STAMP = '2026-01-02T03:04:05Z'
 UNUSED = {'status': 'unused'}
 OMITTED = {'status': 'omitted'}
 SAVED = {'status': 'saved', 'path': 'evidence/recording.mp4', 'bytes': 5,
+         'frames': 1, 'duration_seconds': 1.0, 'width': 1440, 'height': 900,
          'sha256': hashlib.sha256(b'video').hexdigest()}
 
 
@@ -46,6 +47,8 @@ class LauncherTests(unittest.TestCase):
         self.controller.touch(mode=0o700)
         self.output = self.root / 'executor output'
         self.codex = self.root / 'fake codex'
+        self.env = dict(os.environ, EXUVIA_HOME=str(ROOT))
+        self.env.pop('EXUVIA_STATE_DIR', None)
         self.fake()
 
     def fake(self, exit_code=0, result='verified', cleanup='deleted', run_fields=None, result_fields=None,
@@ -54,8 +57,10 @@ class LauncherTests(unittest.TestCase):
         if result == 'verified':
             write_result = (
                 'launch = json.loads((output.parent / "launch.json").read_text())\n'
-                'run = pathlib.Path(launch["state_dir"]) / "runs" / launch["run_id"]\n'
+                'run = pathlib.Path(launch["harness"]) / "results" / launch["run_id"]\n'
                 'run.mkdir(parents=True)\n'
+                'record = pathlib.Path(launch["state_dir"]) / "runs" / launch["run_id"] / "state.json"\n'
+                'record.parent.mkdir(parents=True)\n'
                 'identity = {k: launch[k] for k in ("platform", "run_id")}\n'
                 'platform, run_id = launch["platform"], launch["run_id"]\n'
                 'arch = "aarch64" if platform == "linux" else "arm64"\n'
@@ -73,7 +78,12 @@ class LauncherTests(unittest.TestCase):
                 '           launch=dict(app="App", token="App", launched_at=stamp))\n'
                 f'state = dict(identity, status={cleanup!r}, outcome="PASS", result_dir=str(run), state_schema=2,\n'
                 '             application=app, session=session, started_at=stamp, credentials=dict(status="unused"),\n'
-                '             repo=launch["repo"], execution_host="local",\n'
+                '             repo=launch["repo"], repo_slug="app", origin="", revision="fixture", dirty=False,\n'
+                '             ssh_user="admin", ssh_authentication="public-key-only", secret_scope="fixture",\n'
+                '             known_hosts=str(run / "known_hosts"), runner_lease_seconds=900,\n'
+                '             template_name="fixture", template_manifest=str(run / "template.json"),\n'
+                '             remote_shell="powershell.exe" if platform == "windows" else "posix",\n'
+                '             ui_driver="fixture", execution_host="local", reported_at=stamp,\n'
                 '             expected_architecture=arch, vm_name=f"exuvia-run-{platform}-{run_id}",\n'
                 '             launch_label="" if platform == "windows" else f"com.exuvia.run.{platform}.{run_id}",\n'
                 '             hypervisor="fusion" if platform == "windows" else "tart")\n'
@@ -87,7 +97,7 @@ class LauncherTests(unittest.TestCase):
                 '    (run / ".video").mkdir()\n'
                 '    (run / ".video/stopped").touch()\n'
                 '    (run / ".video/discard").touch()\n'
-                '(run / "state.json").write_text(json.dumps(state))\n'
+                'record.write_text(json.dumps(state))\n'
                 'verdict = dict(identity, status="PASS")\n'
                 'if launch["platform"] == "windows":\n'
                 '    verdict["artifact"] = dict(architecture="arm64", sha256=installed["sha256"])\n'
@@ -112,22 +122,33 @@ class LauncherTests(unittest.TestCase):
             + f'sys.exit({exit_code})\n')
         self.codex.chmod(0o700)
 
-    def launch(self, *extra, saved=True, platform='windows', artifact='App file.exe'):
+    def launch(self, *extra, saved=True, platform='windows', artifact='App file.exe', legacy=False,
+               pass_fds=()):
+        command = [sys.executable, SCRIPTS / 'run.py'] if legacy else [*EXECUTOR, 'launch']
+        env = dict(self.env, EXUVIA_STATE_DIR=str(self.harness / '.state'))
+        if legacy:
+            env['EXUVIA_HOME'] = str(self.root / 'other checkout')
         return subprocess.run([
-            sys.executable, str(SCRIPTS / 'run.py'), '--repo', str(self.repo),
+            *command, '--repo', self.repo,
             '--platform', platform, *(['--protocol', 'test protocol.md'] if saved else []),
-            '--artifact', artifact, '--harness', str(self.harness),
-            '--output-dir', str(self.output), '--codex-bin', str(self.codex), *extra,
-        ], capture_output=True, text=True, timeout=10,
-           env={**os.environ, 'EXUVIA_HOME': str(self.root / 'other checkout'),
-                'EXUVIA_STATE_DIR': str(self.harness / '.state')})
+            '--artifact', artifact, '--harness', self.harness, '--output-dir', self.output,
+            *([] if '--codex-bin' in extra else ['--codex-bin', self.codex]), *extra,
+        ], capture_output=True, text=True, timeout=10, env=env, pass_fds=pass_fds)
 
-    def status(self):
-        result = subprocess.run([
-            sys.executable, str(SCRIPTS / 'status.py'), str(self.output),
-            '--wait-seconds', '5',
-        ], capture_output=True, text=True, timeout=10, check=True)
+    def status(self, *extra, legacy=False, wait=5):
+        command = [sys.executable, SCRIPTS / 'status.py'] if legacy else [*EXECUTOR, 'status']
+        result = subprocess.run([*command, self.output, '--wait-seconds', str(wait), *extra],
+                                capture_output=True, text=True, timeout=10, check=True, env=self.env)
         return json.loads(result.stdout)
+
+    def state_file(self):
+        launch = json.loads((self.output / 'launch.json').read_text())
+        return Path(launch['state_dir']) / 'runs' / launch['run_id'] / 'state.json'
+
+    def assert_unverified(self):
+        status = self.status()
+        self.assertNotIn('result', status)
+        self.assertTrue(status['result_error'])
 
     def test_unbuilt_controller_blocks_execution_but_allows_preview(self):
         self.controller.unlink()
@@ -151,18 +172,19 @@ class LauncherTests(unittest.TestCase):
         home = self.root / 'empty home'
         home.mkdir()
         # macOS Python can otherwise create ~/Library/Caches in this empty home.
-        env = dict(os.environ, HOME=str(home), PYTHONDONTWRITEBYTECODE='1')
-        env.pop('EXUVIA_STATE_DIR', None)
-        for scripts in (SCRIPTS, skill / 'scripts'):
-            with self.subTest(scripts=scripts):
+        env = dict(self.env, HOME=str(home), PYTHONDONTWRITEBYTECODE='1',
+                   EXUVIA_HOME=str(self.root / 'unrelated checkout'))
+        cli_state = subprocess.check_output([ROOT / 'bin/exuvia', 'state-dir'], env=self.env, text=True)
+        for command in ([*EXECUTOR, 'launch'], [sys.executable, SCRIPTS / 'run.py'],
+                        [sys.executable, skill / 'scripts/run.py']):
+            with self.subTest(command=command):
                 result = subprocess.run([
-                    sys.executable, str(scripts / 'run.py'), '--dry-run', '--repo', '.',
+                    *command, '--dry-run', '--repo', '.',
                     '--platform', 'linux', '--linux-x64', '--record-video',
                     '--artifact', 'App.deb', '--codex-bin', str(self.codex),
                 ], cwd=self.repo, env=env, capture_output=True, text=True, timeout=10, check=True)
                 plan = json.loads(result.stdout)
                 self.assertEqual(plan['harness'], str(ROOT))
-                cli_state = subprocess.check_output([ROOT / 'bin/exuvia', 'state-dir'], env=env, text=True)
                 self.assertEqual(plan['state_dir'], cli_state.rstrip('\n'))
                 self.assertEqual(plan['repo'], str(self.repo))
                 self.assertIn(json.dumps(str(ROOT / 'docs/runner.md')), plan['prompt'])
@@ -271,8 +293,7 @@ class LauncherTests(unittest.TestCase):
     def test_existing_state_is_pinned_for_cli_and_launcher(self):
         # Exercise the bootstrap wrapper before the controller is built.
         self.controller.unlink()
-        env = dict(os.environ, EXUVIA_HOME=str(self.harness))
-        env.pop('EXUVIA_STATE_DIR', None)
+        env = dict(self.env, EXUVIA_HOME=str(self.harness))
         config = self.harness / 'config'
         config.mkdir()
         (self.harness / 'libexec').mkdir()
@@ -284,14 +305,14 @@ class LauncherTests(unittest.TestCase):
         symlink = self.root / 'alias'
         symlink.symlink_to(original, target_is_directory=True)
         cli = [self.harness / 'bin/exuvia', 'state-dir']
-        launch = [sys.executable, SCRIPTS / 'run.py', '--repo', self.repo, '--harness', self.harness,
+        launch = [*EXECUTOR, 'launch', '--repo', self.repo, '--harness', self.harness,
                   '--platform', 'linux', '--artifact', 'App.deb', '--codex-bin', self.codex]
         for value in (None, original, 'relative', self.root / 'missing', symlink, '/', ''):
             with self.subTest(value=value):
                 if value is not None:
                     location.write_text(str(value) + '\n')
                 shell = subprocess.run(cli, env=env, capture_output=True, text=True)
-                preview = subprocess.run([*launch, '--dry-run'], env=env, capture_output=True, text=True)
+                preview = subprocess.run([*launch, '--dry-run'], env=self.env, capture_output=True, text=True)
                 if value is None or value == original:
                     expected = str(value or self.harness / '.state')
                     self.assertEqual(shell.stdout.strip(), expected)
@@ -305,10 +326,15 @@ class LauncherTests(unittest.TestCase):
         location.write_text(str(original) + '\n')
         self.controller.touch(mode=0o700)
         self.fake(run_fields={'linux_x64': False})
-        subprocess.run([*launch, '--foreground', '--output-dir', self.output], env=env,
+        subprocess.run([*launch, '--foreground', '--output-dir', self.output], env=self.env,
                        capture_output=True, text=True, timeout=10, check=True)
         record = json.loads((self.output / 'observed.json').read_text())
         self.assertEqual(record['state_dir'], str(original))
+        # A later checkout or state override must not redirect a status read.
+        location.write_text('invalid\n')
+        self.env.update(EXUVIA_STATE_DIR=str(self.root / 'other state'),
+                        EXUVIA_TARGETS_FILE=str(self.root / 'missing targets'))
+        self.assertEqual(self.status()['result']['status'], 'PASS')
 
     def test_standalone_copy_uses_current_users_conventional_checkout(self):
         home = self.root / 'another user'
@@ -317,12 +343,33 @@ class LauncherTests(unittest.TestCase):
         shutil.copyfile(SCRIPTS / 'run.py', copied)
         conventional = home / 'Projects/exuvia'
         shutil.copytree(self.harness, conventional)
+        for name in ('bin/exuvia', 'target/release/exuvia'):
+            shutil.copy2(ROOT / name, conventional / name)
         result = subprocess.run([
             sys.executable, str(copied), '--dry-run', '--repo', '.', '--platform', 'linux',
             '--artifact', 'App.deb', '--codex-bin', str(self.codex),
         ], cwd=self.repo, env=dict(os.environ, HOME=str(home)), capture_output=True,
            text=True, timeout=10, check=True)
         self.assertEqual(json.loads(result.stdout)['harness'], str(conventional))
+
+    def test_standalone_copy_can_bootstrap_from_an_explicit_harness(self):
+        home = self.root / 'no conventional checkout'
+        copied = home / '.agents/skills/exuvia/scripts/run.py'
+        copied.parent.mkdir(parents=True)
+        shutil.copyfile(SCRIPTS / 'run.py', copied)
+        env = dict(self.env, HOME=str(home), EXUVIA_HOME=str(self.root / 'unrelated checkout'))
+        result = subprocess.run([
+            sys.executable, copied, '--dry-run', '--repo', '.', '--platform', 'linux',
+            '--artifact', 'App.deb', '--codex-bin', self.codex, '--harness', ROOT,
+        ], cwd=self.repo, env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['harness'], str(ROOT))
+
+    def test_legacy_scripts_forward_launch_and_status(self):
+        launched = self.launch('--foreground', legacy=True)
+        self.assertEqual(launched.returncode, 0, launched.stderr)
+        self.assertEqual(self.status(legacy=True), self.status())
+        self.assertEqual(self.status()['result']['status'], 'PASS')
 
     def test_background_defaults_and_literal_paths(self):
         launched = self.launch()
@@ -333,9 +380,14 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(state['result']['status'], 'PASS')
         observed = json.loads((self.output / 'observed.json').read_text())
         args = observed['argv']
-        self.assertEqual(args[args.index('--model') + 1], 'gpt-6-astra')
-        self.assertEqual(args[args.index('--effort') + 1], 'low')
-        self.assertEqual(args[-1], '-')
+        self.assertEqual(args, [
+            'exec', '-C', str(self.repo), '-s', 'danger-full-access',
+            '--model', 'gpt-6.3-astra', '--effort', 'medium',
+            '--output-schema', str(self.harness / 'tests/run-result.schema.json'),
+            '-o', str(self.output / 'result.json'), '--json', '-',
+        ])
+        for data in (info, state):
+            self.assertEqual((data['model'], data['reasoning']), ('gpt-6.3-astra', 'medium'))
         self.assertEqual(observed['cwd'], str(self.repo))
         self.assertEqual(observed['harness'], str(self.harness))
         self.assertIn(json.dumps(str(self.repo / 'App file.exe')), observed['prompt'])
@@ -360,6 +412,62 @@ class LauncherTests(unittest.TestCase):
         args = json.loads((self.output / 'observed.json').read_text())['argv']
         self.assertEqual(args[args.index('--model') + 1], 'chosen-model')
         self.assertEqual(args[args.index('--effort') + 1], 'high')
+
+    def test_model_and_reasoning_can_be_overridden_independently(self):
+        for flag, value, expected in [('--model', 'chosen-model', ('chosen-model', 'medium')),
+                                      ('--reasoning', 'high', ('gpt-6.3-astra', 'high'))]:
+            with self.subTest(flag=flag):
+                result = self.launch('--dry-run', flag, value)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                plan = json.loads(result.stdout)
+                self.assertEqual((plan['model'], plan['reasoning']), expected)
+                args = plan['argv']
+                self.assertEqual((args[args.index('--model') + 1], args[args.index('--effort') + 1]), expected)
+        self.assertEqual(self.launch('--dry-run', '--reasoning', 'invalid').returncode, 2)
+        self.assertFalse(self.output.exists())
+
+    def test_codex_does_not_inherit_the_callers_pipe(self):
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        self.addCleanup(os.close, write)
+        # Use a high descriptor so the interpreter cannot reuse its number at startup.
+        fd = fcntl.fcntl(write, fcntl.F_DUPFD, 64)
+        self.addCleanup(os.close, fd)
+        self.codex.write_text(
+            f'#!{sys.executable}\nimport os, pathlib, sys\n'
+            f'if os.path.exists("/dev/fd/{fd}"): sys.exit(7)\n'
+            'pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text(\'{"status":"SKIPPED"}\')\n')
+        for flags in ([], ['--foreground']):
+            with self.subTest(flags=flags):
+                self.output = self.root / ('foreground' if flags else 'background')
+                launched = self.launch(*flags, pass_fds=(fd,))
+                self.assertEqual(launched.returncode, 0, launched.stderr)
+                self.assertEqual(self.status()['result']['status'], 'SKIPPED')
+
+    def test_running_status_reads_only_public_progress_without_claiming_the_run(self):
+        self.assertEqual(self.launch('--foreground').returncode, 0)
+        path = self.state_file()
+        state = json.loads(path.read_text())
+        state['status'] = 'running'
+        del state['session']['finished_at'], state['outcome'], state['reported_at']
+        path.write_text(json.dumps(state))
+        process = self.output / 'process.json'
+        process.write_text(json.dumps(dict(worker_pid=os.getpid(), private='not public')))
+        with (self.output / 'codex.jsonl').open('a') as events:
+            events.write('{"type":"error","message":"fixture","extra":"not public"}\n{"item":')
+        # A controller command can hold this lock throughout a long operation.
+        fd = os.open(path.parent, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        current = self.status('--events', '1', wait=0)
+        self.assertEqual(current['state'], 'running')
+        self.assertEqual(current['run']['ready_at'], STAMP)
+        self.assertNotIn('result', current)
+        self.assertNotIn('result_error', current)
+        self.assertNotIn('not public', json.dumps(current))
+        self.assertEqual(current['recent'], [{'type': 'error', 'message': 'fixture'}])
+        self.assertNotIn('recent', self.status('--events', '0', wait=0))
+        self.assertEqual(json.loads(path.read_text()), state)
 
     def test_video_request_only_affects_new_run(self):
         for platform, artifact, flags in [('macos', 'App.zip', []), ('windows', 'App file.exe', []),
@@ -406,94 +514,97 @@ class LauncherTests(unittest.TestCase):
                 status = self.status()
                 self.assertTrue(status['record_video'])
                 if valid:
-                    self.assertEqual(status['run']['video'], {k: v for k, v in metadata.items() if k != 'sha256'})
+                    self.assertEqual(status['run']['video'],
+                                     {k: v for k, v in metadata.items() if k in ('status', 'path', 'bytes')})
                     self.assertEqual(status['result']['status'], 'PASS')
                 else:
                     self.assertNotIn('result', status)
-                    self.assertIn('video', status['process']['error'])
+                    self.assertTrue(status['process']['error'])
                     if metadata == SAVED and credentials != UNUSED:
                         self.assertNotIn('path', status['run']['video'])
 
-    def test_video_rejects_bad_metadata_and_unsafe_files(self):
-        state = dict(result_dir=str(self.root), credentials=UNUSED, video=SAVED)
-        path = self.root / SAVED['path']
-        path.parent.mkdir()
-        with self.assertRaises(ValueError):
-            verify_video(dict(state, credentials=OMITTED, video={'status': 'omitted', 'path': '../recording.mp4'}))
-        path.write_bytes(b'video')
+    def start_with_video(self, metadata=SAVED, recording=b'video'):
+        self.fake(run_fields={'credentials': OMITTED if metadata == OMITTED else UNUSED,
+                              'video': metadata}, recording=recording)
+        launched = self.launch('--record-video', '--foreground')
+        self.assertEqual(launched.returncode, 0, launched.stderr)
+        self.assertEqual(self.status()['result']['status'], 'PASS')
+        return json.loads(self.state_file().read_text())
+
+    def test_status_rejects_bad_video_metadata_and_unsafe_files(self):
+        state = self.start_with_video()
+        path = Path(state['result_dir']) / SAVED['path']
+        controls = Path(state['result_dir']) / '.video'
+        controls.symlink_to(self.root, target_is_directory=True)
+        self.assert_unverified()
+        controls.unlink()
         for changes in [{'path': '../recording.mp4'}, {'path': str(path)}, {'bytes': 4},
-                        {'bytes': 5.0}, {'sha256': SAVED['sha256'].upper()},
+                        {'bytes': 5.0}, {'sha256': SAVED['sha256'].upper()}, {'frames': 0},
                         {'status': 'recording'}, {'status': 'requested'}]:
-            with self.subTest(changes=changes), self.assertRaises(ValueError):
-                verify_video(dict(state, video={**SAVED, **changes}))
+            with self.subTest(changes=changes):
+                self.state_file().write_text(json.dumps(dict(state, video={**SAVED, **changes})))
+                self.assert_unverified()
+        self.state_file().write_text(json.dumps(state))
         path.write_bytes(b'')
-        with self.assertRaises(ValueError):
-            verify_video(dict(state, video={**SAVED, 'bytes': 0}))
+        self.assert_unverified()
         path.unlink()
         path.mkdir()
-        with self.assertRaises(ValueError):
-            verify_video(dict(state, video={**SAVED, 'bytes': path.stat().st_size}))
+        self.assert_unverified()
         path.rmdir()
         other = self.root / 'other'
         other.mkdir()
         copy = other / path.name
         copy.write_bytes(b'video')
         path.symlink_to(copy)
-        with self.assertRaises(ValueError):
-            verify_video(state)
-        copy.unlink()
-        with self.assertRaises(ValueError):
-            verify_video(dict(state, credentials=OMITTED, video=OMITTED))
+        self.assert_unverified()
         path.unlink()
         path.parent.rmdir()
-        copy.write_bytes(b'video')
         path.parent.symlink_to(other)
-        with self.assertRaises(ValueError):
-            verify_video(state)
+        self.assert_unverified()
 
     def test_video_checks_the_entire_recording(self):
         data = b'a' * (1024 * 1024) + b'b'
-        path = self.root / SAVED['path']
-        path.parent.mkdir()
-        path.write_bytes(data)
         video = dict(SAVED, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
-        state = dict(result_dir=str(self.root), credentials=UNUSED, video=video)
-        verify_video(state)
+        state = self.start_with_video(video, data)
+        path = Path(state['result_dir']) / video['path']
         with path.open('r+b') as out:
             out.seek(-1, os.SEEK_END)
             out.write(b'c')
-        with self.assertRaises(ValueError):
-            verify_video(state)
+        self.assert_unverified()
 
     def test_secret_omission_rejects_temporary_media(self):
-        state = dict(result_dir=str(self.root), credentials=OMITTED, video=OMITTED)
-        work = self.root / '.video'
-        work.mkdir()
-        with self.assertRaises(ValueError):
-            verify_video(state)
-        (work / 'discard').touch()
-        with self.assertRaises(ValueError):
-            verify_video(state)
-        (work / 'stopped').touch()
-        verify_video(state)
-        with self.assertRaises(ValueError):
-            verify_video(dict(state, video=dict(SAVED, status='omitted')))
+        state = self.start_with_video(OMITTED, None)
+        root = Path(state['result_dir'])
+        work = root / '.video'
+        for video in (dict(SAVED, status='omitted'), dict(OMITTED, path='../recording.mp4')):
+            self.state_file().write_text(json.dumps(dict(state, video=video)))
+            self.assert_unverified()
+        self.state_file().write_text(json.dumps(state))
         for name in ('partial.mp4', 'frame.png', 'failure.json', 'complete'):
             media = work / name
             media.write_bytes(b'video')
-            with self.subTest(name=name), self.assertRaises(ValueError):
-                verify_video(state)
+            with self.subTest(name=name):
+                self.assert_unverified()
             media.unlink()
             media.symlink_to(work / 'missing')
-            with self.subTest(dangling=name), self.assertRaises(ValueError):
-                verify_video(state)
+            with self.subTest(dangling=name):
+                self.assert_unverified()
             media.unlink()
-        (work / 'discard').unlink()
-        (work / 'stopped').unlink()
-        work.rmdir()
-        work.symlink_to(self.repo)
-        with self.assertRaises(ValueError):
-            verify_video(state)
+        movie = root / SAVED['path']
+        movie.parent.rmdir()
+        self.assert_unverified()
+        movie.parent.mkdir()
+        movie.symlink_to(root / 'missing')
+        self.assert_unverified()
+        movie.unlink()
+        for name in ('discard', 'stopped'):
+            (work / name).unlink()
+            self.assert_unverified()
+            (work / name).touch()
+        work.rename(root / 'saved-markers')
+        self.assert_unverified()
+        work.symlink_to(root / 'saved-markers')
+        self.assert_unverified()
 
     def test_linux_x64_requires_linux(self):
         for platform in ('windows', 'macos'):
@@ -538,6 +649,18 @@ class LauncherTests(unittest.TestCase):
         self.assertFalse(self.status()['linux_x64'])
         self.assertIs(self.status()['run']['linux_x64'], False)
 
+    def test_native_results_cannot_contradict_the_installation_receipt(self):
+        for platform, source, fields in [('linux', 'App.deb', {'linux_x64': False}),
+                                         ('macos', 'App.zip', {})]:
+            for name, changes in [('arch', {'architecture': 'amd64'}), ('digest', {'sha256': '0' * 64})]:
+                with self.subTest(platform=platform, name=name):
+                    self.output = self.root / f'{platform}-{name}'
+                    artifact = {'architecture': 'arm64', 'sha256': FIXTURE_SHA256, **changes}
+                    self.fake(run_fields=fields, result_fields={'artifact': artifact})
+                    result = self.launch('--foreground', platform=platform, artifact=source)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertNotIn('result', self.status())
+
     def test_pinned_local_mac_and_remote_linux_verdicts(self):
         self.assertEqual(self.launch('--foreground', platform='macos', artifact='App.zip').returncode, 0)
         self.assertEqual(self.status()['result']['status'], 'PASS')
@@ -550,10 +673,11 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(self.launch('--foreground', platform='linux', artifact='App.deb').returncode, 0)
         self.assertEqual(self.status()['result']['status'], 'PASS')
 
-    def test_native_linux_requires_explicit_mode_and_no_emulation_receipt(self):
+    def test_native_linux_requires_native_package_and_explicit_mode(self):
         for i, (fields, receipt) in enumerate([({}, {}), ({'linux_x64': 0}, {}), ({'linux_x64': None}, {}),
                                               ({'linux_x64': False}, {'x64_emulated': False}),
-                                              ({'linux_x64': False}, {'x64_emulated': True})]):
+                                              ({'linux_x64': False}, {'x64_emulated': True}),
+                                              ({'linux_x64': False}, {'architecture': 'amd64'})]):
             with self.subTest(fields=fields, receipt=receipt):
                 self.output = self.root / str(i)
                 self.fake(run_fields=fields, installation=receipt)
@@ -581,7 +705,7 @@ class LauncherTests(unittest.TestCase):
                 status = self.status()
                 self.assertEqual(status['state'], 'executor_failed')
                 self.assertNotIn('result', status)
-                self.assertIn('Linux', status['process']['error'])
+                self.assertTrue(status['process']['error'])
 
     def test_windows_pass_matches_installed_and_reported_bytes_and_architecture(self):
         wrong = '0' * 64
@@ -590,6 +714,7 @@ class LauncherTests(unittest.TestCase):
                 ('wrong-transfer', {'transferred_sha256': wrong}, {}),
                 ('wrong-receipt', {'sha256': wrong}, {}),
                 ('wrong-verdict', {}, {'sha256': wrong}),
+                ('wrong-emulation', {'architecture': 'x64', 'x64_emulated': False}, {'architecture': 'x64'}),
                 ('wrong-arch', {}, {'architecture': 'x64'})]:
             with self.subTest(key=key):
                 self.output = self.root / key
@@ -598,7 +723,7 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(self.launch('--foreground').returncode, 2)
                 state = self.status()
                 self.assertNotIn('result', state)
-                self.assertIn('Windows', state['process']['error'])
+                self.assertTrue(state['process']['error'])
 
     def test_linux_x64_requires_guest_and_result_checksums_matching_input(self):
         wrong = '0' * 64
@@ -617,7 +742,7 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(launched.returncode, 2)
                 status = self.status()
                 self.assertNotIn('result', status)
-                self.assertIn('checksum', status['process']['error'])
+                self.assertTrue(status['process']['error'])
 
     def test_smoke_creates_a_private_local_request_and_tracks_its_run(self):
         launched = self.launch('--app-name', 'App', '--foreground', saved=False)
@@ -628,7 +753,7 @@ class LauncherTests(unittest.TestCase):
         self.assertIn('App', Path(launch['protocol']).read_text())
         self.assertFalse((self.repo / 'request.md').exists())
         self.assertIn(launch['run_id'], (self.output / 'prompt.txt').read_text())
-        state = self.harness / '.state/runs' / launch['run_id'] / 'state.json'
+        state = self.state_file()
         state.write_text('')
         self.assertNotIn('run', self.status())
         state.write_text('{"status":"deleted","execution_host":"local","secret_aliases":["omit"]}')
@@ -636,10 +761,14 @@ class LauncherTests(unittest.TestCase):
 
     def test_one_off_requires_scope_and_windows_name(self):
         for args in ([], ['--mode', 'regression'], ['--mode', 'investigate', '--app-name', 'App'],
-                     ['--app-name', '--silent'], ['--artifact', 'test protocol.md']):
+                     ['--app-name', '--silent'], ['--app-name', ''], ['--app-name', 'App', '--model', '  ']):
             with self.subTest(args=args):
                 self.assertEqual(self.launch(*args, saved=False).returncode, 2)
                 self.assertFalse(self.output.exists())
+        self.assertEqual(self.launch(artifact='test protocol.md').returncode, 2)
+        for flag in ('--request', '--app-name'):
+            self.assertEqual(self.launch(flag, 'extra').returncode, 2)
+        self.assertFalse(self.output.exists())
         launched = self.launch('--mode', 'investigate', '--request', 'Reproduce a blank settings page.',
                                '--app-name', 'App', '--dry-run', saved=False)
         self.assertEqual(launched.returncode, 0, launched.stderr)
@@ -653,6 +782,15 @@ class LauncherTests(unittest.TestCase):
         state = self.status()
         self.assertEqual(state['state'], 'executor_failed')
         self.assertEqual(state['process']['exit_code'], 7)
+        self.assertNotIn('result', state)
+
+    def test_signalled_codex_keeps_the_signed_process_return_code(self):
+        self.codex.write_text('#!/bin/sh\nkill -TERM $$\n')
+        launched = self.launch('--foreground')
+        self.assertEqual(launched.returncode, (-signal.SIGTERM) % 256)
+        state = self.status()
+        self.assertEqual(state['state'], 'executor_failed')
+        self.assertEqual(state['process']['exit_code'], -signal.SIGTERM)
         self.assertNotIn('result', state)
 
     def test_zero_exit_with_invalid_result_is_failure(self):
@@ -680,12 +818,80 @@ class LauncherTests(unittest.TestCase):
                 self.assertNotIn('result', state)
                 self.assertNotIn('verdict', state['process'])
 
-    def test_verify_pass_requires_current_state_and_original_evidence(self):
+    def test_pass_requires_report_checks_and_an_installation_for_this_launch(self):
+        for field, value in [('blocked_reason', 'fixture blocked'), ('collect_start_at', STAMP),
+                             ('application', {'status': 'idle'})]:
+            with self.subTest(field=field):
+                self.output = self.root / field
+                self.fake(run_fields={field: value})
+                self.assertEqual(self.launch('--foreground').returncode, 2)
+                status = self.status()
+                self.assertEqual(status['state'], 'executor_failed')
+                self.assertNotIn('verdict', status['process'])
+                self.assertNotIn('result', status)
+
+    def test_pass_with_retry_requires_the_same_recorded_outcome(self):
+        retry = 'PASS_WITH_RETRY'
+        self.fake(run_fields={'outcome': retry}, result_fields={'status': retry})
         self.assertEqual(self.launch('--foreground').returncode, 0)
-        request = json.loads((self.output / 'launch.json').read_text())
+        current = self.status()
+        self.assertEqual(current['result']['status'], retry)
+        self.assertEqual(current['process']['result_sha256'],
+                         hashlib.sha256((self.output / 'result.json').read_bytes()).hexdigest())
+        path = self.state_file()
+        state = json.loads(path.read_text())
+        state['outcome'] = 'PASS'
+        path.write_text(json.dumps(state))
+        self.assert_unverified()
+
+    def test_status_checks_own_reservation_and_accepts_a_later_owner(self):
+        self.assertEqual(self.launch('--foreground').returncode, 0)
+        launch = json.loads((self.output / 'launch.json').read_text())
+        owner = Path(launch['state_dir']) / 'active/windows/owner'
+        owner.parent.mkdir(parents=True)
+        owner.write_text('run:' + launch['run_id'] + '\n')
+        self.assert_unverified()
+        self.assertEqual(owner.read_text(), 'run:' + launch['run_id'] + '\n')
+        owner.write_text('run:next-run\n')
+        self.assertEqual(self.status()['result']['status'], 'PASS')
+        self.assertEqual(owner.read_text(), 'run:next-run\n')
+
+    def test_fusion_status_rejects_a_symlink_in_the_original_state_root(self):
+        self.assertEqual(self.launch('--foreground').returncode, 0)
+        state_dir = self.harness / '.state'
+        original = state_dir.rename(self.root / 'moved state')
+        state_dir.symlink_to(original, target_is_directory=True)
+        self.assert_unverified()
+        state_dir.unlink()
+        original.rename(state_dir)
+        self.assertEqual(self.status()['result']['status'], 'PASS')
+
+    def test_status_rechecks_receipts_without_needing_the_original_input(self):
+        self.fake(run_fields={'linux_x64': False})
+        launched = self.launch('--foreground', platform='linux', artifact='App.deb')
+        self.assertEqual(launched.returncode, 0, launched.stderr)
+        self.assertEqual(self.status()['result']['status'], 'PASS')
+        path = self.state_file()
+        state = json.loads(path.read_text())
+        state['application']['installation']['architecture'] = 'amd64'
+        path.write_text(json.dumps(state))
+        self.assert_unverified()
+
+        self.output = self.root / 'windows'
+        self.fake()
+        self.assertEqual(self.launch('--foreground').returncode, 0)
+        (self.repo / 'App file.exe').unlink()
+        self.assertEqual(self.status()['result']['status'], 'PASS')
+        path = self.state_file()
+        state = json.loads(path.read_text())
+        state['application']['installation'].update(sha256='0' * 64, transferred_sha256='0' * 64)
+        path.write_text(json.dumps(state))
+        self.assert_unverified()
+
+    def test_pass_requires_current_state_and_original_evidence(self):
+        self.assertEqual(self.launch('--foreground').returncode, 0)
         result = json.loads((self.output / 'result.json').read_text())
-        run = Path(result['report_path']).parent
-        path = run / 'state.json'
+        path = self.state_file()
         original = path.read_text()
         state = json.loads(original)
         for bad in [
@@ -704,28 +910,42 @@ class LauncherTests(unittest.TestCase):
                 json.dumps(dict(state, hypervisor='tart')),
                 json.dumps(dict(state, expected_architecture='x86_64')),
                 json.dumps(dict(state, repo='other')),
+                json.dumps(dict(state, blocked_reason='blocked')),
+                json.dumps(dict(state, collect_start_at=STAMP)),
                 json.dumps(dict(state, result_directory={'dev': '0', 'ino': '0'})),
                 *(json.dumps({k: v for k, v in state.items() if k != key}) for key in
                   ('platform', 'state_schema', 'execution_host', 'hypervisor', 'vm_name', 'launch_label',
-                   'session', 'application', 'credentials'))]:
-            with self.subTest(state=bad), self.assertRaises((ValueError, OSError)):
+                   'session', 'application', 'credentials', 'revision', 'ssh_user', 'reported_at'))]:
+            with self.subTest(state=bad):
                 path.write_text(bad)
-                launcher['verify_pass'](request, result)
+                self.assert_unverified()
         path.write_text(original)
-        for name in ('report.md', 'timeline.md', 'state.json'):
-            doc = run / name
-            other = doc.rename(run / (name + '.other'))
+        for doc in (Path(result['report_path']), Path(result['timeline_path']), path):
+            other = doc.rename(doc.with_suffix('.other'))
             doc.symlink_to(other)
-            with self.subTest(link=name), self.assertRaises((ValueError, OSError)):
-                launcher['verify_pass'](request, result)
+            with self.subTest(link=doc.name):
+                self.assert_unverified()
             doc.unlink()
+            if doc != path:
+                # An alias or a pipe must not satisfy a published document check.
+                os.link(other, doc)
+                self.assert_unverified()
+                doc.unlink()
+                os.mkfifo(doc)
+                self.assert_unverified()
+                doc.unlink()
             other.rename(doc)
-        launcher['verify_pass'](request, result)
+        # A run without --record-video cannot silently acquire media.
+        for extra in ('.video', SAVED['path']):
+            unexpected = Path(state['result_dir']) / extra
+            unexpected.touch()
+            self.assert_unverified()
+            unexpected.unlink()
+        self.assertEqual(self.status()['result']['status'], 'PASS')
 
     def test_status_requires_current_state_and_a_verified_result_digest(self):
         self.assertEqual(self.launch('--foreground').returncode, 0)
-        launch = json.loads((self.output / 'launch.json').read_text())
-        run = Path(launch['state_dir']) / 'runs' / launch['run_id'] / 'state.json'
+        run = self.state_file()
         process = self.output / 'process.json'
         for path, key in [(run, 'state_schema'), (run, 'execution_host'), (process, 'result_sha256')]:
             with self.subTest(missing=key):
@@ -733,21 +953,18 @@ class LauncherTests(unittest.TestCase):
                 record = json.loads(original)
                 del record[key]
                 path.write_text(json.dumps(record))
-                current = self.status()
-                self.assertNotIn('result', current)
-                self.assertIn('result_error', current)
+                self.assert_unverified()
                 path.write_text(original)
         self.assertEqual(self.status()['result']['status'], 'PASS')
 
     def test_incomplete_nested_receipts_never_support_a_pass(self):
         self.assertEqual(self.launch('--foreground').returncode, 0)
-        request = json.loads((self.output / 'launch.json').read_text())
-        result = json.loads((self.output / 'result.json').read_text())
-        path = Path(request['state_dir']) / 'runs' / request['run_id'] / 'state.json'
+        path = self.state_file()
         original = json.loads(path.read_text())
         for field, value in [
                 ('session.vm_start_at', ''), ('session.finished_at', None), ('session.guest', []),
                 ('session.guest.ready_at', None), ('session.guest.architecture', 'x86_64'),
+                ('session.guest.guest_version', '  '), ('application.installation.started_at', 'invalid'),
                 ('application.installation', []), ('application.installation.artifact', 'other'),
                 ('application.installation.installed_at', None), ('application.launch.token', 'stale'),
                 ('application.launch.app', ''), ('application.launch.launched_at', None),
@@ -755,19 +972,22 @@ class LauncherTests(unittest.TestCase):
                 ('application.setup.status', 'relaunch_required'),
                 *(('application.status', stage) for stage in ('idle', 'preparing', 'installing', 'installed', 'launching')),
                 *(('credentials.status', stage) for stage in ('pending', 'cleared', 'entering', 'clearing', 'unsafe'))]:
-            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+            with self.subTest(field=field, value=value):
                 state = deepcopy(original)
                 keys, target = field.split('.'), state
                 for key in keys[:-1]:
                     target = target[key]
                 target[keys[-1]] = value
-                launcher['verify_record'](request, result, state)
+                path.write_text(json.dumps(state))
+                self.assert_unverified()
         app = original['application']
         app['setup'] = {'status': 'manual'}
-        launcher['verify_record'](request, result, original)
+        path.write_text(json.dumps(original))
+        self.assertEqual(self.status()['result']['status'], 'PASS')
         app['status'] = 'installed'
         del app['launch']
-        launcher['verify_record'](request, result, original)
+        path.write_text(json.dumps(original))
+        self.assertEqual(self.status()['result']['status'], 'PASS')
 
     def test_status_reads_current_milestones_and_hides_superseded_builds(self):
         self.assertEqual(self.launch('--foreground').returncode, 0)
@@ -775,8 +995,7 @@ class LauncherTests(unittest.TestCase):
         for key in ('ready_at', 'installed_at', 'app_launched_at', 'finished_at'):
             self.assertEqual(summary[key], STAMP)
         self.assertEqual(summary['architecture'], 'arm64')
-        request = json.loads((self.output / 'launch.json').read_text())
-        path = Path(request['state_dir']) / 'runs' / request['run_id'] / 'state.json'
+        path = self.state_file()
         record = json.loads(path.read_text())
         previous = record['application']['installation']
         record['application'] = dict(status='installing', previous=previous, installer_exited=False,
@@ -814,7 +1033,11 @@ class LauncherTests(unittest.TestCase):
     def test_dry_run_creates_nothing(self):
         launched = self.launch('--dry-run')
         self.assertEqual(launched.returncode, 0, launched.stderr)
-        self.assertEqual(json.loads(launched.stdout)['reasoning'], 'low')
+        plan = json.loads(launched.stdout)
+        self.assertEqual((plan['model'], plan['reasoning']), ('gpt-6.3-astra', 'medium'))
+        self.assertEqual(plan['argv'][plan['argv'].index('--model') + 1], plan['model'])
+        self.assertEqual(plan['argv'][plan['argv'].index('--effort') + 1], plan['reasoning'])
+        self.assertFalse(Path(plan['state_dir']).exists())
         self.assertFalse(self.output.exists())
 
     def test_application_failure_is_completed_executor(self):

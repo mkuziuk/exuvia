@@ -55,6 +55,12 @@ string_enum!(Outcome,
     Blocked => "BLOCKED", Skipped => "SKIPPED",
 );
 
+impl Outcome {
+    pub fn is_pass(self) -> bool {
+        matches!(self, Self::Pass | Self::PassWithRetry)
+    }
+}
+
 impl Platform {
     pub fn default_shell(self) -> RemoteShell {
         match self {

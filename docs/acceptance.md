@@ -119,7 +119,7 @@ Read the [runbook](runner.md) and [verify the selected template](template-setup.
 3. Set `output_dir` to the path printed by the launcher. While the executor is starting or running, repeat only the status command.
 
    ```sh
-   python3 skills/exuvia/scripts/status.py "$output_dir" --wait-seconds 30
+   bin/exuvia executor status "$output_dir" --wait-seconds 30
    ```
 
 4. Review the report and timeline at `result.report_path` and `result.timeline_path`. Check the recorded guest and artifact architectures, SHA-256, launch identity, every screenshot and accessibility assertion, and any retry. A pass requires `PASS` or `PASS_WITH_RETRY`, `run.status` of `deleted` and release of the platform lock. Never retry a failed product assertion automatically.
@@ -141,7 +141,7 @@ work=$(mktemp -d) &&
 Keep the shell open and run one case from the Exuvia checkout. The launcher finds the protocol and artifact relative to the generated application repository.
 
 ```sh
-python3 skills/exuvia/scripts/run.py --repo "$repo" --platform macos \
+bin/exuvia executor launch --repo "$repo" --platform macos \
   --artifact dist/Exuvia-Fixture.zip --protocol tests/exuvia/default.md
 ```
 
@@ -156,7 +156,7 @@ python3 tests/build-acceptance-fixtures.py --platform linux
 ```
 
 ```sh
-python3 skills/exuvia/scripts/run.py --repo "$PWD" --platform linux \
+bin/exuvia executor launch --repo "$PWD" --platform linux \
   --artifact dist/linux/exuvia-fixture_1.0.0_all.deb --protocol tests/exuvia/linux-local.md
 ```
 
@@ -164,7 +164,7 @@ For the [x64 editor check](../tests/exuvia/linux-x64.md), use the separate Roset
 
 ```sh
 state_dir=$(bin/exuvia state-dir) &&
-  python3 skills/exuvia/scripts/run.py --repo "$PWD" --platform linux --linux-x64 \
+  bin/exuvia executor launch --repo "$PWD" --platform linux --linux-x64 \
     --artifact "$state_dir/template-linux-x64/fixture-amd64.deb" --protocol tests/exuvia/linux-x64.md
 ```
 
@@ -179,7 +179,7 @@ pwsh -NoProfile -File tests/create-windows-acceptance-fixture.ps1 -OutputDirecto
 ```
 
 ```sh
-python3 skills/exuvia/scripts/run.py --repo "$PWD" --platform windows \
+bin/exuvia executor launch --repo "$PWD" --platform windows \
   --artifact dist/windows/ExuviaFixture.exe --protocol tests/exuvia/windows.md
 ```
 
@@ -191,7 +191,7 @@ dotnet_path=$(command -v dotnet) &&
 ```
 
 ```sh
-python3 skills/exuvia/scripts/run.py --repo "$PWD" --platform windows \
+bin/exuvia executor launch --repo "$PWD" --platform windows \
   --artifact dist/windows-x64/ExuviaFixture.exe --protocol tests/exuvia/windows-x64.md
 ```
 
