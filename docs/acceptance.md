@@ -16,6 +16,14 @@ The [hosted checks](../CONTRIBUTING.md#check-a-change) report elapsed time and e
 
 ## Live results
 
+### Background Codex launch on December 27, 2026
+
+On `d05a5ed`, the launcher returned a worker PID before the worker left the caller’s process group. The first launch ended before Codex started or a VM was created. Sending a hangup signal to that group immediately after launch reproduced the interruption in 20 of 20 tests with a Codex stub. On `8b015ee`, the worker started its own session before the launcher returned. All 20 tests completed.
+
+On the fixed revision, `executor launch` started Codex CLI 0.180.0 in the background with the default `gpt-6.3-astra` model and `medium` reasoning. In a macOS 26.6.2 ARM64 guest, [Rillo 1.12.0 for ARM64](../tests/exuvia/rillo-macos.md) showed an empty library. Pressing Command-comma once opened Settings. The window capture still showed the library, while the subsequent desktop capture showed Settings. The smoke check ended there. The app launched in the guest even though the installation log recorded a rejected Gatekeeper assessment for its ad hoc signature.
+
+`executor status` reported `completed` and `PASS`. The result digest, installation receipt, report and timeline matched. Exuvia confirmed deletion of the Tart clone 79 seconds after run creation and released the macOS lock.
+
 ### Local screenshot transfers on December 26, 2026
 
 One Apple M4 Max ran the same five protocols on `a26176c` and `2ba129d` with identical templates and application hashes. All ten checks passed without retries. Exuvia deleted every guest and released each platform lock. The tests used neither credentials nor video. Each cell shows before → after.
