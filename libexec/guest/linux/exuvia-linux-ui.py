@@ -827,7 +827,12 @@ def cmd_set_text(args: argparse.Namespace) -> dict[str, Any]:
     # submit the form, replay the action or echo either string in a receipt.
     time.sleep(0.25)
     check_field()
-    if safe_call(None, Atspi.Text.get_text, text, 0, -1) != args.text:
+    # GTK 4.14 editable fields clamp GetText's -1 end offset to zero.
+    # Use character offsets and check the full length separately so a
+    # completion suffix beyond the requested range cannot pass unnoticed.
+    length = len(args.text)
+    if (safe_call(None, Atspi.Text.get_text, text, 0, length) != args.text
+            or safe_call(None, Atspi.Text.get_character_count, text) != length):
         fail("text_mismatch", "the field does not contain the exact requested text")
     return {"action": "set-text", "element_id": element.element_id, "value_omitted": True}
 

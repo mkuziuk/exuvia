@@ -837,13 +837,14 @@ exec 3>&1
                 self.assertFalse(any(c.args[0][1] in ("click", "mousemove") for c in run.call_args_list))
 
     def test_set_text_replaces_only_a_focused_editable_nonsecret_field_and_checks_readback(self) -> None:
-        text = "/home/admin/Book 1.pdf"
+        text = "/home/admin/Résumé 1.pdf"
         args = UI.build_parser().parse_args([
             "set-text", text, "--app", "Portal", "--window-id", "atspi:0/0",
             "--element-id", "atspi:0/0/0",
         ])
         for role, focused, readback, accepted in (
-            ("text", True, text, True), ("entry", True, text + "df", False),
+            ("text", True, text, True), ("entry", True, text, True),
+            ("entry", True, text + "df", False), ("entry", True, text[:-1] + "x", False),
             ("entry", False, text, False), ("password text", True, text, False),
         ):
             field = FakeNode("Location", role)
@@ -854,7 +855,10 @@ exec 3>&1
             root = FakeNode("Desktop", "desktop", [frame])
             atspi = mock.Mock(StateType=FakeAtspi.StateType, CoordType=FakeAtspi.CoordType)
             atspi.EditableText.set_text_contents.return_value = True
-            atspi.Text.get_text.return_value = readback
+            # GTK4 entries clamp an end offset of -1 to zero. A bounded
+            # read alone also misses any completion suffix past its end.
+            atspi.Text.get_text.side_effect = lambda _node, start, end: readback[start:max(0, end)]
+            atspi.Text.get_character_count.return_value = len(readback)
             target = (atspi, root, None, UI.NodeRef(frame, (0,)))
             with (
                 self.subTest(role=role, focused=focused, accepted=accepted),
