@@ -165,7 +165,7 @@ To test another format after deletion, change the artifact to `'dist/Exuvia Fixt
 
 ### Ubuntu ARM64
 
-For native Ubuntu, build the architecture-independent DEB once if missing. Compare its SHA-256 with the [native protocol](../tests/exuvia/linux-local.md). Stop on a mismatch. The executor checks the visible status change through AT-SPI on the X11 desktop.
+For native Ubuntu, build the architecture-independent DEB from the current fixture. Compare its SHA-256 with the [native protocol](../tests/exuvia/linux-local.md). Stop on a mismatch. The executor checks the visible status change through AT-SPI, replaces a filename in the desktop portal and clicks **Cancel** using the chooser image. The fixture never opens or saves the selected file.
 
 ```sh
 python3 tests/build-acceptance-fixtures.py --platform linux
