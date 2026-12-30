@@ -317,7 +317,8 @@ fn prompt(launch: &Launch) -> Result<String> {
     } else if launch.platform == Platform::Linux {
         checks.push_str(
             "For a nonsecret file chooser path, use set-text on the focused entry. \
-             Inspect the exact path before submitting. Stop on ambiguous control bounds.\n",
+             Inspect the exact path before submitting. Stop on ambiguous control bounds. \
+             For click --coords, pass --window-id and --snapshot-id from the exact observation.\n",
         );
     }
     checks.push_str(

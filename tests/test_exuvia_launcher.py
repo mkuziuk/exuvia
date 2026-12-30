@@ -557,6 +557,8 @@ class LauncherTests(unittest.TestCase):
                 self.assertIn('capture_warnings', plan['prompt'])
                 self.assertIn('without replaying the action', plan['prompt'])
                 self.assertIn('Never repeat an action after uncertain delivery', plan['prompt'])
+                if platform == 'linux':
+                    self.assertIn('pass --window-id and --snapshot-id', plan['prompt'])
                 self.assertIn('CLEANUP=deleted', plan['prompt'])
                 self.assertIn('status --run-id ' + plan['run_id'], plan['prompt'])
                 self.assertNotIn('--record-video', plan['argv'])

@@ -20,7 +20,7 @@ args = argparse.Namespace(app=app, window_title=None, window_id=window_id)
 marker = "exuvia linux ui proof"
 
 
-def expect_text(text, expected, message):
+def expect_text(atspi, text, expected, message):
     for _ in range(10):
         if atspi.Text.get_text(text, 0, -1) == expected:
             return
@@ -29,7 +29,7 @@ def expect_text(text, expected, message):
 
 
 for _ in range(10):
-    atspi, _, _, window = ui["selected_tree"](args)
+    atspi, _, application, window = ui["selected_tree"](args)
     for ref in ui["walk"](window):
         if ui["role_name"](ref.node) != "text" or not ui["is_visible"](ref.node, atspi):
             continue
@@ -42,18 +42,21 @@ for _ in range(10):
                 sys.exit(1)
             # GTK4 may reject AT-SPI caret setters. Prove the insertion
             # point with real keystrokes on either side of the click.
-            ui["activate_window"](window, atspi, True)
+            ui["activate_window"](atspi, application, window, True)
             ui["require_success"](
                 ["xdotool", "key", "--clearmodifiers", "ctrl+Home", "x"], code="prefix_failed"
             )
-            expect_text(text, "x" + marker, "Could not insert a prefix at the start of the marker")
-            args.coords = f"{image.get_width() // 2},{image.get_height() // 2}"
+            expect_text(atspi, text, "x" + marker, "Could not insert a prefix at the start of the marker")
+            args.path = "/tmp/exuvia-linux-click.png"
+            args.snapshot_id = ui["cmd_see"](args)["snapshot_id"]
+            click_image = GdkPixbuf.Pixbuf.new_from_file(args.path)
+            args.coords = f"{click_image.get_width() // 2},{click_image.get_height() // 2}"
             args.require_password = False
             ui["cmd_click"](args)
             args.clear = False
             args.text = "y"
             ui["cmd_type"](args)
-            expect_text(text, "x" + marker + "y", "The click did not move the caret to the end")
+            expect_text(atspi, text, "x" + marker + "y", "The click did not move the caret to the end")
             args.element_id = ref.element_id
             args.text = "/home/admin/Exuvia proof.pdf"
             ui["cmd_set_text"](args)

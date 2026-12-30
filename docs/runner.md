@@ -163,10 +163,10 @@ bin/exuvia ui --run-id "$id" -- set-text "$guest_path" --element-id "$field" \
 
 The helper checks the focused editable control and compares its full value with the requested text. It omits both values from the reply and never submits the form. Inspect the result before opening anything. Use `secret` for credentials.
 
-If AT-SPI supplies no usable action or reports every position as `(0, 0)`, inspect the client image for a unique row. Pass its center relative to that image. Use only a fully visible client. Clipping can shift the image origin. The helper rejects ambiguous client mappings and checks the X11 client, process, bounds, pointer location and focus before clicking.
+If AT-SPI supplies no usable action or reports every position as `(0, 0)`, inspect the client image for a unique row. Pass its center relative to that image and the `snapshot_id` from the same observation. Use only a fully visible client. Clipping can shift the image origin. The helper verifies the X11 client, process, geometry and accessibility tree against that snapshot and checks the window again after activation and hover. If the snapshot is stale, observe again and inspect the new image before choosing a point.
 
 ```sh
-bin/exuvia ui --run-id "$id" -- click --coords "$x,$y" \
+bin/exuvia ui --run-id "$id" -- click --coords "$x,$y" --snapshot-id "$snapshot_id" \
   --app "$chooser" --window-id "$window" --window-title "$title" --json
 ```
 
