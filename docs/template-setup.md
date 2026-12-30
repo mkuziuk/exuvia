@@ -101,7 +101,7 @@ Before activating a template, verification launches the pinned editor and checks
 - an `admin`-owned `/home/admin/.config` where the desktop user can create a temporary app directory, write settings and remove the probe
 - one identifiable text control in the editor's accessibility tree
 - keyboard focus on that control and a readback of the exact test phrase
-- a click inside the exact X11 client followed by replacement and readback of a path containing a space, then restoration of the test phrase
+- a click inside the exact X11 client that moves the editor caret from the start to the end of the marker, followed by replacement and readback of a path containing a space, then restoration of the test phrase
 - a `1440x900` display and a nonblank PNG matching the captured editor window's dimensions
 
 The Linux manifest records the pinned source digest, Tart version, OS release, kernel, arm64 architecture, X11 session identity, display size, installed automation-package versions, and live template proof timestamp. Template verification proves template readiness; it is not a substitute for the end-to-end application acceptance described in `docs/acceptance.md`.

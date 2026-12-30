@@ -316,6 +316,39 @@ class LinuxUiContractTests(unittest.TestCase):
             UI.x11_window_id(window, FakeAtspi)
         self.assertEqual(raised.exception.code, "ambiguous_window")
 
+    def test_same_process_chooser_ids_with_missing_origins_cannot_choose_a_client(self) -> None:
+        dialogs = [FakeNode("Open", "dialog", process_id=123) for _ in range(2)]
+        for node in dialogs:
+            node.get_component_iface = lambda: mock.Mock(
+                get_extents=lambda _: argparse.Namespace(x=0, y=0, width=300, height=32)
+            )
+        root = FakeNode("Desktop", "desktop", [FakeNode("Portal", "application", dialogs)])
+        clients = [
+            {"id": xid, "pid": 123, "bounds": {"x": x, "y": 0, "width": 300, "height": 32}}
+            for xid, x in (("42", 0), ("43", 400))
+        ]
+        replies = {"windowactivate": "", "getwindowfocus": "42", "getwindowpid": "123",
+                   "getdisplaygeometry": "1440 900", "mousemove": "", "click": "",
+                   "getmouselocation": "X=25\nY=15\nWINDOW=42\n"}
+        for index in range(2):
+            args = UI.build_parser().parse_args([
+                "click", "--app", "Portal", "--window-title", "Open",
+                "--window-id", f"atspi:0/0/{index}", "--coords", "25,15",
+            ])
+            with (
+                self.subTest(index=index),
+                mock.patch.object(UI, "load_atspi", return_value=FakeAtspi),
+                mock.patch.object(UI, "desktop_root", return_value=root),
+                mock.patch.object(UI, "x11_window_candidates", return_value=clients),
+                mock.patch.object(UI, "ewmh_client_window_ids", return_value={"42", "43"}),
+                mock.patch.object(UI, "run_quiet", return_value=client_info(0, 0)),
+                mock.patch.object(UI, "require_success", side_effect=lambda argv, **_: replies[argv[1]]) as run,
+            ):
+                with self.assertRaises(UI.UiError) as raised:
+                    UI.cmd_click(args)
+                self.assertEqual(raised.exception.code, "ambiguous_window")
+                run.assert_not_called()
+
     def test_see_persists_the_explicit_window_identity(self) -> None:
         window = UI.NodeRef(FakeNode("Fixture Window", "frame"), (0, 2))
         target = (FakeAtspi, FakeNode("Desktop", "desktop"), None, window)
@@ -750,12 +783,14 @@ exec 3>&1
     def test_explicit_coords_use_a_focused_verified_client_only(self) -> None:
         window = UI.NodeRef(FakeNode("Open", "dialog", process_id=123), (0,))
         target = (FakeAtspi, None, None, window)
-        for coords, pid, occupant, focus, accepted in (
-            ("25,15", "123", "42", "42", True),
-            ("300,15", "123", "42", "42", False),
-            ("25,15", "124", "42", "42", False),
-            ("25,15", "123", "99", "42", False),
-            ("25,15", "123", "42", "99", False),
+        for coords, pid, occupant, focus, final_x, accepted in (
+            ("25,15", "123", "42", "42", 100, True),
+            ("300,15", "123", "42", "42", 100, False),
+            ("25,15", "124", "42", "42", 100, False),
+            ("25,15", "123", "99", "42", 100, False),
+            ("25,15", "123", "42", "99", 100, False),
+            # The pointer still hits the focused client, now at (15, 15).
+            ("25,15", "123", "42", "42", 110, False),
         ):
             args = UI.build_parser().parse_args([
                 "click", "--app", "Portal", "--window-id", window.element_id, "--coords", coords,
@@ -763,16 +798,17 @@ exec 3>&1
 
             def xdotool(argv, **kwargs):
                 return {
+                    "getdisplaygeometry": "1440 900",
                     "getwindowpid": pid,
                     "getmouselocation": f"X=125\nY=215\nWINDOW={occupant}\n",
                     "getwindowfocus": focus, "click": "", "mousemove": "",
                 }[argv[1]]
 
             with (
-                self.subTest(coords=coords, pid=pid, occupant=occupant, focus=focus),
+                self.subTest(coords=coords, pid=pid, occupant=occupant, focus=focus, final_x=final_x),
                 mock.patch.object(UI, "selected_tree", return_value=target),
                 mock.patch.object(UI, "activate_window", return_value="42"),
-                mock.patch.object(UI, "run_quiet", return_value=client_info()),
+                mock.patch.object(UI, "run_quiet", side_effect=[client_info(), client_info(x=final_x)]),
                 mock.patch.object(UI, "require_success", side_effect=xdotool) as run,
             ):
                 if accepted:
@@ -783,6 +819,22 @@ exec 3>&1
                     with self.assertRaises(UI.UiError):
                         UI.cmd_click(args)
                 self.assertEqual(sum(c.args[0][1] == "click" for c in run.call_args_list), int(accepted))
+
+    def test_clipped_window_coordinates_cannot_shift_a_click(self) -> None:
+        window = UI.NodeRef(FakeNode("Open", "dialog", process_id=123), (0,))
+        for x, y in ((-80, 200), (100, -10), (1150, 200), (100, 875)):
+            replies = {"getdisplaygeometry": "1440 900", "getwindowpid": "123",
+                       "getmouselocation": f"X={x+100}\nY={y+15}\nWINDOW=42\n",
+                       "getwindowfocus": "42", "mousemove": "", "click": ""}
+            with (
+                self.subTest(x=x, y=y),
+                mock.patch.object(UI, "run_quiet", return_value=client_info(x, y)),
+                mock.patch.object(UI, "require_success", side_effect=lambda argv, **_: replies[argv[1]]) as run,
+            ):
+                with self.assertRaises(UI.UiError) as raised:
+                    UI.click_point(window, "42", coords="100,15")
+                self.assertEqual(raised.exception.code, "element_not_actionable")
+                self.assertFalse(any(c.args[0][1] in ("click", "mousemove") for c in run.call_args_list))
 
     def test_set_text_replaces_only_a_focused_editable_nonsecret_field_and_checks_readback(self) -> None:
         text = "/home/admin/Book 1.pdf"

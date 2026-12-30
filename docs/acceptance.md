@@ -159,7 +159,7 @@ bin/exuvia executor launch --repo "$repo" --platform macos \
   --artifact dist/Exuvia-Fixture.zip --protocol tests/exuvia/default.md
 ```
 
-In the generated fixture, the drag strip checks for a press on the left, movement into the right third and release there. Verify the stroke in the window and the changed status in the accessibility snapshot. A driver trail on the desktop alone is inconclusive.
+In the generated fixture, the drag strip checks for a press on the left, movement into the right third and release there. Check the drag and then a swipe at a different height. Verify the new stroke in the window and the changed status in the accessibility snapshot after each action. A driver trail on the desktop alone is inconclusive.
 
 To test another format after deletion, change the artifact to `'dist/Exuvia Fixture.app'` or `dist/Exuvia-Fixture.dmg`. Each executor tests only the supplied artifact. The generated protocol checks the local build's checksums. Use the [reference ZIP protocol](../tests/exuvia/macos-local.md) only for the pinned `dist/macos-routing/Exuvia-Fixture.zip` in the harness checkout. Packaging and signing a fresh build can change its digest.
 

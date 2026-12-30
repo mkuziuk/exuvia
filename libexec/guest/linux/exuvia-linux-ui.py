@@ -368,11 +368,16 @@ def x11_window_id(window: NodeRef, Atspi: Any, allow_window_mapping: bool = Fals
     expected_pid = process_id(window.node)
     expected_bounds = get_bounds(window.node, Atspi)
     by_pid = [candidate for candidate in candidates if expected_pid > 0 and candidate["pid"] == expected_pid]
-    by_bounds = [candidate for candidate in candidates if candidate["bounds"] == expected_bounds]
-    combined = [candidate for candidate in by_pid if candidate in by_bounds]
-    for matches in (combined, by_pid, by_bounds):
-        if len(matches) == 1:
-            return str(matches[0]["id"])
+    if len(by_pid) == 1:
+        return str(by_pid[0]["id"])
+    # A portal may give every dialog the same placeholder origin. An X11
+    # client really at (0, 0) isn't sufficient to disambiguate those IDs.
+    if ((expected_bounds["x"], expected_bounds["y"]) != (0, 0)
+            and expected_bounds["width"] > 0 and expected_bounds["height"] > 0):
+        eligible = by_pid if expected_pid > 0 else candidates
+        by_bounds = [candidate for candidate in eligible if candidate["bounds"] == expected_bounds]
+        if len(by_bounds) == 1:
+            return str(by_bounds[0]["id"])
     fail(
         "ambiguous_window",
         f"more than one visible X11 window exactly matches {title!r}",
@@ -724,6 +729,15 @@ def click_point(window: NodeRef, xid: str, *, coords: str | None = None,
         x, y = map(int, coords.split(","))
     if not (0 <= x < geometry["width"] and 0 <= y < geometry["height"]):
         fail("element_not_actionable", "click point falls outside the selected X11 client")
+    if coords is not None:
+        # ImageMagick clips an off-screen capture. A point in that image
+        # cannot safely be treated as relative to the full client.
+        display = require_success(["xdotool", "getdisplaygeometry"], code="resolution_unavailable")
+        size = re.fullmatch(r"([0-9]+)\s+([0-9]+)", display.strip())
+        if (not size or geometry["x"] < 0 or geometry["y"] < 0
+                or geometry["x"] + geometry["width"] > int(size[1])
+                or geometry["y"] + geometry["height"] > int(size[2])):
+            fail("element_not_actionable", "coordinate clicks require a fully visible X11 client")
     pid = process_id(window.node)
     if pid <= 0 or require_success(["xdotool", "getwindowpid", xid], code="window_identity_unavailable").strip() != str(pid):
         fail("window_identity_unavailable", "X11 client does not match the accessible window process")
@@ -732,6 +746,10 @@ def click_point(window: NodeRef, xid: str, *, coords: str | None = None,
     values = dict(re.findall(r"^(X|Y|WINDOW)=([0-9]+)$", pointer, re.MULTILINE))
     if values != {"X": str(geometry["x"] + x), "Y": str(geometry["y"] + y), "WINDOW": xid}:
         fail("pointer_move_failed", "pointer is not at the requested point on the selected X11 client")
+    # A chooser can move or resize on hover while keeping focus and the
+    # pointer inside the same client. Its old screen position is then stale.
+    if client_geometry(xid) != geometry:
+        fail("pointer_move_failed", "the selected X11 client moved or resized before the click")
     check_focus(xid)
     require_success(["xdotool", "click", "1"], code="click_failed")
 

@@ -352,6 +352,45 @@ class LauncherTests(unittest.TestCase):
         evidence.rename(evidence.with_name('original'))
         self.assert_unverified()
 
+    def test_shared_state_spelling_survives_removal_of_the_harness(self):
+        self.fake(run_fields={'linux_x64': False}, create_run=True)
+        self.env.pop('EXUVIA_RESULTS_DIR', None)
+        for kind in ('relative', 'symlink'):
+            with self.subTest(kind=kind):
+                harness = self.root / ('checkout ' + kind)
+                shutil.copytree(self.harness, harness)
+                controller = harness / 'target/release/exuvia'
+                controller.unlink()
+                controller.symlink_to(ROOT / 'target/release/exuvia')
+                shutil.copy2(ROOT / 'bin/exuvia', harness / 'bin/exuvia')
+                (harness / 'config').mkdir()
+                for name in ('pins.zsh', 'targets.json'):
+                    shutil.copy2(ROOT / 'config' / name, harness / 'config')
+                shared = self.root / ('state ' + kind)
+                env = self.env.copy()
+                if kind == 'relative':
+                    env['EXUVIA_STATE_DIR'] = os.path.relpath(shared, harness)
+                else:
+                    shared.mkdir()
+                    (harness / '.state').symlink_to(shared, target_is_directory=True)
+                launched = subprocess.run([
+                    *EXECUTOR, 'launch', '--repo', self.repo, '--harness', harness,
+                    '--platform', 'linux', '--artifact', 'App.deb', '--codex-bin', self.codex,
+                    '--foreground',
+                ], env=env, capture_output=True, text=True, timeout=10, check=True)
+                printed = Path(json.loads(launched.stdout)['output_dir'])
+                self.output = printed.resolve()
+                before = self.status()['result']
+                self.assertEqual(before['status'], 'PASS')
+                report = Path(before['report_path'])
+                shutil.rmtree(harness)
+                self.assertTrue(report.is_file())
+                status = self.status()
+                self.assertIn('result', status, status.get('result_error'))
+                self.assertEqual(status['result']['status'], 'PASS')
+                self.assertEqual(printed, self.output)
+                self.assertEqual(self.state_file().parents[2], shared)
+
     def test_standalone_copy_uses_current_users_conventional_checkout(self):
         home = self.root / 'another user'
         copied = home / '.agents/skills/exuvia/scripts/run.py'
@@ -517,6 +556,7 @@ class LauncherTests(unittest.TestCase):
                 self.assertIn('RESULT_DIR', plan['prompt'])
                 self.assertIn('capture_warnings', plan['prompt'])
                 self.assertIn('without replaying the action', plan['prompt'])
+                self.assertIn('Never repeat an action after uncertain delivery', plan['prompt'])
                 self.assertIn('CLEANUP=deleted', plan['prompt'])
                 self.assertIn('status --run-id ' + plan['run_id'], plan['prompt'])
                 self.assertNotIn('--record-video', plan['argv'])

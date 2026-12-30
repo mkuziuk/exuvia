@@ -152,12 +152,19 @@ elif [[ "$joined" == *'click --app UserNotificationCenter --on elem_4 --snapshot
   print -r -- '{"success":true}'
 elif [[ "$joined" == *'peekaboo click '* ]]; then
   jq -cn --arg app "${MOCK_MACOS_CLICK_TARGET:-Exuvia Fixture}" '{success:true,data:{targetApp:$app,targetWindowId:49}}'
+elif [[ "$joined" == *'/usr/bin/osascript -l JavaScript -e '*windowNumberAtPointBelowWindowWithWindowNumber* ]]; then
+  recipient=49
+  if [[ ${MOCK_MAC_HOVER_PANEL:-0} == 1 && -e "$MOCK_EXUVIA_ROOT/moved" ]]; then recipient=77; fi
+  jq -cn --argjson recipient "$recipient" --argjson x "${MOCK_MAC_POINTER_X:-84}" \
+    '{width:1440,height:900,x:$x,y:34,window:$recipient}'
 elif [[ "$joined" == *'peekaboo move --coords '* ]]; then
   touch "$MOCK_EXUVIA_ROOT/moved"
+  [[ -z ${MOCK_MOVE_DELAY:-} ]] || /bin/sleep "$MOCK_MOVE_DELAY"
   [[ "$joined" == *'move --coords 84,34 '* && "$joined" != *'--foreground'* ]] || exit 1
   jq -cn --argjson x "${MOCK_MOVE_X:-84}" '{success:true,data:{success:true,targetLocation:{x:$x,y:34}}}'
 elif [[ "$joined" == *'peekaboo drag '* || "$joined" == *'peekaboo swipe '* ]]; then
   print -r -- "$joined" >> "$MOCK_EXUVIA_ROOT/gestures"
+  [[ ${MOCK_GESTURE_DISCONNECT:-0} != 1 ]] || exit 255
   [[ "$joined" == *'--from-coords 84,34 --to-coords 244,34 '* && "$joined" != *'--foreground'* ]] || exit 1
   if [[ "$joined" == *'peekaboo drag '* ]]; then
     jq -cn --argjson x "${MOCK_DRAG_X:-244}" '{success:true,data:{success:true,from:{x:84,y:34},to:{x:$x,y:34}}}'
@@ -199,14 +206,17 @@ elif [[ "$joined" == *'peekaboo list windows '* ]]; then
     front=true
     window=$MOCK_FINDER_RETRY
   fi
-  jq -cn --argjson front "$front" --argjson window "$window" --argjson x "$origin" --arg duplicate "${MOCK_MACOS_DUPLICATE_WINDOW:-0}" '
+  panel=false
+  if [[ ${MOCK_MAC_HOVER_PANEL:-0} == 1 && -e "$MOCK_EXUVIA_ROOT/moved" ]]; then panel=true; fi
+  jq -cn --argjson front "$front" --argjson window "$window" --argjson x "$origin" --argjson panel "$panel" --arg duplicate "${MOCK_MACOS_DUPLICATE_WINDOW:-0}" '
     {window_id:$window,title:"Exuvia Fixture",layer:0,isOnScreen:true,isMinimized:false,isFrontmost:$front,isKeyWindow:true,
       screenIndex:0,bounds:[[$x,4],[320,240]],subrole:"AXStandardWindow"} as $w |
     {success:true,data:{windows:([
       {window_id:48,title:"",layer:0,isOnScreen:true},
       ($w + {window_id:47,isOnScreen:false}),
       ($w + {window_id:46,isMinimized:true}), $w
-    ] + (if $duplicate == "1" then [($w + {window_id:50})] else [] end))}}'
+    ] + (if $duplicate == "1" then [($w + {window_id:50})] else [] end)
+      + (if $panel then [($w + {window_id:77,title:"Panel",layer:3,isKeyWindow:false,isFrontmost:false})] else [] end))}}'
 elif [[ "$joined" == *'install-artifact.zsh'* && "$joined" != *'/bin/chmod'* ]]; then
   [[ ${MOCK_CONSENT:-none} != install ]] || touch "$MOCK_EXUVIA_ROOT/installed"
   print -r -- 'INSTALLED_APP=/Applications/Exuvia Fixture.app'

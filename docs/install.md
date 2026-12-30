@@ -201,6 +201,8 @@ To use an existing state directory from a new checkout, put its absolute, physic
 
 With the checkout's own `.state/`, new runs still write to `results/` in that checkout. With a separate state directory, they default to `results/` **inside that state directory**. Point temporary worktrees at durable state before launching a run. An explicit `EXUVIA_RESULTS_DIR` takes priority in either case. Choose a private, persistent path.
 
+The macOS and Linux executor launcher records the physical state path so you can verify a completed run after removing a temporary checkout. Windows keeps the supplied path for Fusion's symlink checks. Use an absolute physical path for shared state on every platform.
+
 Use the `RESULT_DIR` printed by `new-run` or read `.result_dir` from `bin/exuvia status --run-id ID`. Keep that directory in place. Existing records keep their original paths and directory identities. A copy of a deleted directory cannot restore verification of an old pass.
 
 ## Troubleshooting and updates

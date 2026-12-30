@@ -34,6 +34,12 @@ pub(crate) fn with_timeout<T>(limit: Duration, action: impl FnOnce() -> Result<T
     action()
 }
 
+pub(crate) fn remaining_timeout() -> Option<Duration> {
+    DEADLINE
+        .get()
+        .map(|end| end.saturating_duration_since(Instant::now()))
+}
+
 enum Completion {
     Stream(Result<()>),
     Exit(io::Result<()>),
@@ -164,11 +170,8 @@ fn execute(
     read: impl FnOnce(&mut dyn Read) -> Result<()> + Send,
 ) -> Result<(ExitStatus, Vec<u8>)> {
     check_interrupted()?;
-    let timeout = match DEADLINE.get() {
-        Some(end) => {
-            let remaining = end.saturating_duration_since(Instant::now());
-            Some(timeout.map_or(remaining, |t| t.min(remaining)))
-        }
+    let timeout = match remaining_timeout() {
+        Some(remaining) => Some(timeout.map_or(remaining, |t| t.min(remaining))),
         None => timeout,
     };
     if timeout == Some(Duration::ZERO) {

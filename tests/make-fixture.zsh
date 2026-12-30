@@ -34,6 +34,7 @@ final class DragProbe: NSView {
     weak var status: NSTextField?
     private var stroke: NSBezierPath?
     private var crossed = false
+    private var strokes = 0
 
     override func draw(_ dirtyRect: NSRect) {
         NSColor.controlBackgroundColor.setFill()
@@ -67,7 +68,12 @@ final class DragProbe: NSView {
     override func mouseUp(with event: NSEvent) {
         let end = convert(event.locationInWindow, from: nil)
         let complete = stroke != nil && crossed && bounds.contains(end) && end.x >= bounds.width * 2 / 3
-        status?.stringValue = complete ? "exuvia fixture dragged" : "exuvia fixture incomplete"
+        guard complete else {
+            status?.stringValue = "exuvia fixture incomplete"
+            return
+        }
+        strokes += 1
+        status?.stringValue = strokes == 1 ? "exuvia fixture dragged" : "exuvia fixture stroke \(strokes)"
     }
 }
 SWIFT

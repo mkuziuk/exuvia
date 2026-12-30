@@ -45,9 +45,12 @@ authorized. Leave the secure field and **Authenticate** button alone.
    a fresh capture. Check the strip for a stroke across it and the status
    for `exuvia fixture dragged`. A driver receipt or overlay alone is insufficient.
    Preserve the first attempt. Stop on lost focus or an unconfirmed target.
+7. With the same targeting checks, use `swipe` once across the same strip at
+   one-quarter of its height from the top. Verify the line moved up and the
+   status now reads `exuvia fixture stroke 2`. Preserve the first attempt.
 
 Inspect the PNG and accessibility data at each checkpoint. Record the ready,
-typed, changed and dragged states and any retry on the timeline. Use `finish` to collect
+typed, changed, dragged and swiped states and any retry on the timeline. Use `finish` to collect
 diagnostics, tear down and report. Verify deletion and clean up an interrupted
 owned guest as described in the runbook.
 PROTOCOL

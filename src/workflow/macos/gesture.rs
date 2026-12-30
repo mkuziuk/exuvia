@@ -1,10 +1,45 @@
 //! Peekaboo 3.10 takes global points for drag and swipe, even when the
 //! command names a window. Exuvia's foreground form accepts local points.
 
-use super::{bridge, desktop_size, target_window};
+use super::{bridge, posix_ui, target_window};
 use crate::{Error, Result, Run, json::parse_ui, workflow::valid_identity};
 use clap::Parser;
+use serde::Deserialize;
 use serde_json::{Value, json};
+use std::time::Duration;
+
+#[derive(Deserialize)]
+struct Pointer {
+    width: u32,
+    height: u32,
+    x: f64,
+    y: f64,
+    window: u64,
+}
+
+// Peekaboo's move receipt echoes the requested point. Ask the guest's
+// WindowServer which window would actually receive a mouse-down there.
+// AppKit measures y from the bottom of the primary screen, in points.
+fn pointer(run: &Run, timeout: u64) -> Result<Pointer> {
+    const HIT_TEST: &str = r#"ObjC.import("AppKit");
+        const size = $.NSScreen.screens.firstObject.frame.size;
+        const p = $.NSEvent.mouseLocation;
+        const w = $.NSWindow.windowNumberAtPointBelowWindowWithWindowNumber(p, 0);
+        JSON.stringify({width:size.width, height:size.height, x:p.x, y:size.height-p.y, window:Number(w)})"#;
+    let bytes = posix_ui(
+        run,
+        timeout,
+        &["/usr/bin/osascript", "-l", "JavaScript", "-e", HIT_TEST],
+    )?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn uncertain(mut error: Error) -> Error {
+    error
+        .message
+        .push_str(". The gesture may have been delivered. Observe the app without replaying it.");
+    error
+}
 
 #[derive(Parser)]
 struct Gesture {
@@ -71,9 +106,12 @@ pub(super) fn dispatch(run: &Run, timeout: u64, args: &[&str]) -> Result<Vec<u8>
     let [[x, y], [width, height]] = window
         .bounds
         .ok_or_else(|| Error::blocked("expected window bounds on the guest display"))?;
-    let display = desktop_size(run)?
-        .ok_or_else(|| Error::blocked("expected the setup desktop before a foreground gesture"))?;
-    if u64::from(x) + u64::from(width) > display.0 || u64::from(y) + u64::from(height) > display.1 {
+    let display = pointer(run, timeout)?;
+    if x.checked_add(width)
+        .is_none_or(|right| right > display.width)
+        || y.checked_add(height)
+            .is_none_or(|bottom| bottom > display.height)
+    {
         return Err(Error::blocked(
             "gesture window extends outside the guest display",
         ));
@@ -114,6 +152,24 @@ pub(super) fn dispatch(run: &Run, timeout: u64, args: &[&str]) -> Result<Vec<u8>
             "gesture start or focused window changed before dispatch",
         ));
     }
+    let hit = pointer(run, timeout)?;
+    if hit.window != window.id
+        || hit.x != f64::from(from[0])
+        || hit.y != f64::from(from[1])
+        || (hit.width, hit.height) != (display.width, display.height)
+    {
+        return Err(Error::blocked(
+            "could not confirm the requested window under the gesture start point",
+        ));
+    }
+    if crate::transport::remaining_timeout()
+        .is_none_or(|left| left <= Duration::from_millis(options.duration.into()))
+    {
+        return Err(Error::new(
+            124,
+            "insufficient time remaining to dispatch the gesture",
+        ));
+    }
     let mut reply = invoke(&[
         args[0],
         "--from-coords",
@@ -126,7 +182,8 @@ pub(super) fn dispatch(run: &Run, timeout: u64, args: &[&str]) -> Result<Vec<u8>
         &options.steps.to_string(),
         "--profile",
         &options.profile,
-    ])?;
+    ])
+    .map_err(uncertain)?;
     let (a, b) = if args[0] == "drag" {
         ("from", "to")
     } else {
@@ -134,11 +191,11 @@ pub(super) fn dispatch(run: &Run, timeout: u64, args: &[&str]) -> Result<Vec<u8>
     };
     if !matches_point(&reply["data"][a], from)
         || !matches_point(&reply["data"][b], to)
-        || target()? != window
+        || target().map_err(uncertain)? != window
     {
-        return Err(Error::blocked(
+        return Err(uncertain(Error::blocked(
             "gesture endpoints or focused window changed during dispatch",
-        ));
+        )));
     }
     // This driver only acknowledges dispatch. The caller must observe the
     // resulting application state before treating delivery as successful.

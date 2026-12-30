@@ -401,6 +401,20 @@ fn validate_png(
     let mut decoder = png::Decoder::new_with_limits(file, png::Limits { bytes: LIMIT });
     decoder.set_ignore_text_chunk(true);
     decoder.set_ignore_iccp_chunk(true);
+    // ImageMagick can encode a blank window as a one-bit or indexed PNG.
+    // Normalize only if both the source and expanded rows fit the original
+    // size budget, even in the worst case of four 16-bit channels.
+    if area.is_some() {
+        let header = decoder.read_header_info()?;
+        let bytes_per_pixel = if header.bit_depth == png::BitDepth::Sixteen {
+            8
+        } else {
+            4
+        };
+        if u64::from(header.width) * u64::from(header.height) <= (LIMIT / bytes_per_pixel) as u64 {
+            decoder.set_transformations(png::Transformations::normalize_to_color8());
+        }
+    }
     let mut image = decoder.read_info()?;
     let info = image.info();
     if info.animation_control.is_some()
@@ -496,6 +510,35 @@ fn control(element: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uniform_frames_are_detected_across_png_formats() {
+        use png::{BitDepth, ColorType, Encoder};
+        use std::io::Seek;
+
+        for (color, depth, row_size) in [
+            (ColorType::Grayscale, BitDepth::One, 8),
+            (ColorType::Indexed, BitDepth::One, 8),
+            (ColorType::Rgb, BitDepth::Sixteen, 384),
+        ] {
+            let mut file = tempfile::tempfile().unwrap();
+            let mut encoder = Encoder::new(&mut file, 64, 48);
+            encoder.set_color(color);
+            encoder.set_depth(depth);
+            if color == ColorType::Indexed {
+                encoder.set_palette(vec![245, 245, 245, 0, 0, 0]);
+            }
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&vec![0; row_size * 48]).unwrap();
+            writer.finish().unwrap();
+            file.rewind().unwrap();
+            let samples = validate_png(&file, None, Some(Area::Window)).unwrap();
+            assert!(
+                samples.is_some_and(|s| !s.warnings(None).is_empty()),
+                "{color:?} {depth:?}"
+            );
+        }
+    }
 
     #[test]
     fn only_safe_checkpoint_names_are_valid() {

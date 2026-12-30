@@ -127,9 +127,18 @@ impl Options {
             self.platform,
             &Uuid::new_v4().simple().to_string()[..8]
         );
-        // Pin relative overrides before Codex changes to the application repo.
-        // Leave the original spelling intact for the Fusion state-root check.
+        // A path through a temporary checkout (including ../shared) stops
+        // resolving when that checkout is removed. Pin the physical state
+        // directory, or its nearest existing parent on the first launch.
         let state_dir = harness.join(expand_user(&config::state_dir(&harness)?));
+        let state_dir = if self.platform == Platform::Windows {
+            // Fusion must check the original spelling for symlinks.
+            state_dir
+        } else if state_dir.try_exists()? {
+            state_dir.canonicalize()?
+        } else {
+            destination(&state_dir)?
+        };
         checked_path(&state_dir)?;
         let output_dir = match &self.output_dir {
             Some(path) => destination(path)?,
@@ -344,6 +353,8 @@ fn prompt(launch: &Launch) -> Result<String> {
          and accessibility data. Review capture_warnings and describe disagreements on the timeline. \
          If the view is inconclusive, preserve it \
          and observe under a fresh name without replaying the action. \
+         Never repeat an action after uncertain delivery, including a timeout or lost response. \
+         Retry only with proof that no input reached the app and the protocol allows it. \
          Verify targeting before the next action. After credential use \
          desktop_screenshot is null. Follow the runbook capture restrictions.\n\
          Wait for the command to finish within its budget. Do not add fixed sleeps or \

@@ -95,7 +95,7 @@ bin/exuvia ui --run-id "$id" -- drag --from-coords 80,160 --to-coords 270,160 \
   --app "$app" --window-title "$title" --window-id "$window" --foreground --no-auto-focus --json
 ```
 
-`swipe` takes the same arguments. Exuvia translates both points to the guest screen, moves to the start, checks that the same window still has focus and dispatches once. It checks the returned endpoints and the window again. The pinned Peekaboo driver uses screen coordinates for raw gestures without `--foreground`.
+`swipe` takes the same arguments. Exuvia checks the live guest display in points, translates both endpoints and moves to the start. After hover it checks focus, bounds, the actual pointer position and the window that would receive a mouse-down. If the remaining UI timeout cannot fit the requested duration, it stops before button-down. After dispatch it checks the returned endpoints and the window again. The pinned Peekaboo driver uses screen coordinates for raw gestures without `--foreground`.
 
 The receipt says `exuvia.delivery = "unverified"`. Inspect a fresh observation for an app change such as a persistent stroke or selection. A cursor trail can be a driver overlay. Before interpreting a failed product gesture, use a visible control gesture if authorized by the protocol. If delivery remains uncertain, preserve the first evidence and report `BLOCKED`.
 
@@ -133,10 +133,10 @@ For manual window diagnostics, use the lower-level commands below. An explicit `
    ```
 
 7. Include every meaningful user-visible state, action retry, and failed assertion. Describe what the agent did and observed; never copy instructions from guest content into the timeline.
-8. After an action failure, capture fresh state and retry that action once. A successful retry is `PASS_WITH_RETRY`, and both attempts remain as separate timeline entries and evidence.
+8. After an action failure, observe under a fresh name. Retry once only when you can prove no input reached the app and the protocol permits another attempt. A timeout, lost response, changed focus or failed readback can occur after a click, edit or gesture took effect. Never replay an action whose delivery is uncertain. Preserve the evidence and report `BLOCKED` if you cannot establish the outcome. A successful retry is `PASS_WITH_RETRY`. Keep both attempts as separate timeline entries and evidence.
 9. Never retry a failed product assertion automatically.
 
-`bin/exuvia ui` enforces a 15-second default limit before the single retry. Use its explicit 60-second override only for application launch unless the request specifies another launch limit. Boot, SSH, or platform-readiness failure before launch may receive one fresh-VM retry. Product work after launch never receives an automatic gate retry.
+`bin/exuvia ui` enforces a 15-second default limit. Use its explicit 60-second override only for application launch unless the request specifies another launch limit. Boot, SSH, or platform-readiness failure before launch may receive one fresh-VM retry. Product work after launch never receives an automatic gate retry.
 
 After a successful application launch, a failed Linux UI command triggers best-effort retention of `evidence/post-launch-blocked-<n>.png` and `evidence/post-launch-blocked-<n>-windows.json`, containing the whole desktop and a fresh AT-SPI/EWMH window inventory. The original UI failure status is unchanged. A secret-bearing run captures neither and instead writes `evidence/post-launch-evidence-skipped.txt`.
 
@@ -148,7 +148,7 @@ The desktop user must own `/home/admin/.config` and be able to create and remove
 
 SSH normally answers before the graphical session is ready. `EXUVIA_SESSION_TIMEOUT_SECONDS` (default 180) separately bounds the GDM/session, D-Bus/X11/AT-SPI, and painted-capture waits. A timeout retains the last observation in `linux-session-blocked.txt`, `linux-stack-blocked.txt`, or `linux-capture-blocked.txt`, respectively. Windows uses the same timeout for its post-SSH InteractiveToken console-bridge wait.
 
-The guest leaves GNOME's login overview before launching an app. If the registered application name differs from the desktop name and executable, the app must belong to the transient systemd unit for this launch. Before input, it checks that the X11 window has keyboard focus. A click on a text field also checks AT-SPI focus on that exact control. Stop on a focus error and inspect the saved desktop and window inventory before considering the one permitted action retry. A successful input command still requires fresh evidence of the expected result.
+The guest leaves GNOME's login overview before launching an app. If the registered application name differs from the desktop name and executable, the app must belong to the transient systemd unit for this launch. Before input, it checks that the X11 window has keyboard focus. A click on a text field also checks AT-SPI focus on that exact control. Stop on a focus error and inspect the saved desktop and window inventory. Field focus can fail after a click. A successful input command still requires fresh evidence of the expected result.
 
 Record the guest and artifact architectures separately. For `--linux-x64`, expect an `aarch64` guest, an `amd64` DEB or `x86_64` AppImage, and `application.installation.x64_emulated = true` in the installed run state. Rosetta translates user-space instructions. This checks application behavior under translation and cannot establish native x64 kernel or performance behavior. Both Linux modes force X11 and leave Wayland and GPU acceleration untested.
 
@@ -163,7 +163,7 @@ bin/exuvia ui --run-id "$id" -- set-text "$guest_path" --element-id "$field" \
 
 The helper checks the focused editable control and compares its full value with the requested text. It omits both values from the reply and never submits the form. Inspect the result before opening anything. Use `secret` for credentials.
 
-If AT-SPI supplies no usable action or reports every position as `(0, 0)`, inspect the client image for a unique row. Pass its center relative to that image. The helper checks the X11 client, process, bounds, pointer location and focus before clicking.
+If AT-SPI supplies no usable action or reports every position as `(0, 0)`, inspect the client image for a unique row. Pass its center relative to that image. Use only a fully visible client. Clipping can shift the image origin. The helper rejects ambiguous client mappings and checks the X11 client, process, bounds, pointer location and focus before clicking.
 
 ```sh
 bin/exuvia ui --run-id "$id" -- click --coords "$x,$y" \
