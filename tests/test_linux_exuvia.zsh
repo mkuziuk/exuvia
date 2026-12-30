@@ -96,6 +96,8 @@ faults=(
   MOCK_LINUX_FAIL_DBUS D-Bus
   MOCK_LINUX_FAIL_X11 'X11 display'
   MOCK_LINUX_FAIL_ATSPI AT-SPI
+  MOCK_LINUX_FAIL_PROFILE 'writable /home/admin/.config'
+  MOCK_LINUX_OLD_PROFILE 'writable /home/admin/.config'
   MOCK_LINUX_FAIL_HEALTH_COMMAND AT-SPI
   MOCK_LINUX_FAIL_CAPTURE fixed-resolution
   MOCK_LINUX_FAIL_CAPTURE_BLANK nonblank
@@ -126,6 +128,9 @@ for fault expected in ${(kv)faults}; do
       assert_file_contains "$result/linux-session-blocked.txt" '<not queried>' ;;
     MOCK_LINUX_FAIL_DBUS) assert_file_contains "$result/linux-stack-blocked.txt" 'last failing stage: 13' ;;
     MOCK_LINUX_FAIL_X11) assert_file_contains "$result/linux-stack-blocked.txt" 'last failing stage: 14' ;;
+    MOCK_LINUX_FAIL_PROFILE|MOCK_LINUX_OLD_PROFILE)
+      assert_file_contains "$result/linux-stack-blocked.txt" 'rebuild'
+      [[ -s "$result/linux-ui-ready.json" ]] ;;
     MOCK_LINUX_FAIL_ATSPI|MOCK_LINUX_FAIL_HEALTH_COMMAND)
       assert_file_contains "$result/linux-stack-blocked.txt" 'last failing stage: 15'
       assert_file_contains "$result/linux-stack-blocked.txt" "$(<"$result/linux-ui-ready.json")" ;;
@@ -188,7 +193,7 @@ ready_result=$(result_for "$ready_id")
 [[ $(/usr/bin/jq -r .status "$(state_path "$ready_id")") == running ]]
 /usr/bin/jq -e '.session_id == "2" and .uid == 1000 and .type == "x11" and .active == true and .remote == false' \
   "$ready_result/linux-session-ready.json" >/dev/null
-/usr/bin/jq -e '.success == true and .data.atspi and .data.capture and .data.input and .data.resolution == "1440x900"' \
+/usr/bin/jq -e '.success == true and .data.atspi and .data.capture and .data.input and .data.profile_writable == true and .data.resolution == "1440x900"' \
   "$ready_result/linux-ui-ready.json" >/dev/null
 /usr/bin/jq -e '.resolution == "1440x900" and .colors > 1 and .standard_deviation > 0 and .nonblank == true' \
   "$ready_result/linux-capture-ready.json" >/dev/null

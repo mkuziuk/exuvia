@@ -8,6 +8,7 @@ import configparser
 import hashlib
 import json
 import os
+import pwd
 import re
 import shlex
 import subprocess
@@ -289,6 +290,20 @@ def ensure_descendant(element: NodeRef, window: NodeRef) -> None:
         fail("element_window_mismatch", "element does not belong to the selected app window")
 
 
+def client_geometry(xid: str) -> dict[str, int]:
+    # xdotool getwindowgeometry can count Mutter's frame offset twice.
+    # Use the absolute client origin, matching import -window and mousemove --window.
+    result = run_quiet(["xwininfo", "-stats", "-id", xid])
+    fields = ("Absolute upper-left X", "Absolute upper-left Y", "Width", "Height")
+    values = {}
+    for key, field in zip(("x", "y", "width", "height"), fields):
+        matches = re.findall(rf"^ +{field}: +(-?[0-9]+)$", result.stdout, re.MULTILINE)
+        if result.returncode or len(matches) != 1:
+            return {"x": 0, "y": 0, "width": 0, "height": 0}
+        values[key] = int(matches[0])
+    return values
+
+
 def x11_window_candidates(title: str) -> list[dict[str, Any]]:
     if not title:
         fail("window_identity_unavailable", "selected window has no title for exact X11 resolution")
@@ -305,17 +320,7 @@ def x11_window_candidates(title: str) -> list[dict[str, Any]]:
         result = run_quiet(["xdotool", "getwindowname", xid])
         if result.returncode != 0 or result.stdout.rstrip("\n") != title:
             continue
-        geometry = {"x": 0, "y": 0, "width": 0, "height": 0}
-        geometry_result = run_quiet(["xdotool", "getwindowgeometry", "--shell", xid])
-        if geometry_result.returncode == 0:
-            values = dict(re.findall(r"^(X|Y|WIDTH|HEIGHT)=(-?[0-9]+)$", geometry_result.stdout, re.MULTILINE))
-            if all(key in values for key in ("X", "Y", "WIDTH", "HEIGHT")):
-                geometry = {
-                    "x": int(values["X"]),
-                    "y": int(values["Y"]),
-                    "width": max(0, int(values["WIDTH"])),
-                    "height": max(0, int(values["HEIGHT"])),
-                }
+        geometry = client_geometry(xid)
         pid = 0
         pid_result = run_quiet(["xdotool", "getwindowpid", xid])
         if pid_result.returncode == 0 and pid_result.stdout.strip().isdigit():
@@ -338,7 +343,7 @@ def ewmh_client_window_ids() -> set[str] | None:
     }
 
 
-def x11_window_id(window: NodeRef, Atspi: Any, allow_window_mapping: bool = False) -> str:
+def x11_client(Atspi: Any, app: NodeRef, window: NodeRef, explicit: bool) -> dict[str, Any]:
     title = accessible_name(window.node)
     candidates = x11_window_candidates(title)
     if len(candidates) > 1:
@@ -351,28 +356,37 @@ def x11_window_id(window: NodeRef, Atspi: Any, allow_window_mapping: bool = Fals
             ]
             if not candidates:
                 fail("window_not_found", f"no visible X11 client window exactly matches {title!r}")
-    if len(candidates) == 1:
-        return str(candidates[0]["id"])
-    if not allow_window_mapping:
-        fail(
-            "ambiguous_window",
-            f"more than one visible X11 window exactly matches {title!r}",
-            candidates=candidates,
-        )
-
+    # A missing PID is not evidence that a same-title client belongs to
+    # another process. Even a sole candidate must match the selected app.
     expected_pid = process_id(window.node)
-    expected_bounds = get_bounds(window.node, Atspi)
-    by_pid = [candidate for candidate in candidates if expected_pid > 0 and candidate["pid"] == expected_pid]
-    by_bounds = [candidate for candidate in candidates if candidate["bounds"] == expected_bounds]
-    combined = [candidate for candidate in by_pid if candidate in by_bounds]
-    for matches in (combined, by_pid, by_bounds):
-        if len(matches) == 1:
-            return str(matches[0]["id"])
-    fail(
-        "ambiguous_window",
-        f"more than one visible X11 window exactly matches {title!r}",
-        candidates=candidates,
-    )
+    if len(candidates) > 1 and (not explicit or any(c["pid"] <= 0 for c in candidates)):
+        fail("ambiguous_window", "cannot distinguish same-title X11 clients", candidates=candidates)
+    matches = [c for c in candidates if c["pid"] == expected_pid]
+    if expected_pid <= 0 or not matches:
+        fail("window_identity_unavailable", "X11 client does not match the accessible window process")
+    peers = [ref for ref in top_level_windows(app, Atspi)
+             if accessible_name(ref.node) == title and process_id(ref.node) in (0, expected_pid)]
+    if (len(peers) == len(matches) == 1 and peers[0].path == window.path
+            and process_id(peers[0].node) == expected_pid):
+        return matches[0]
+    # Require a one-to-one mapping in both directions. Some portals give
+    # every dialog identical bounds or the placeholder origin (0, 0).
+    if not explicit or len(peers) != len(matches):
+        fail("ambiguous_window", "the accessible windows and X11 clients do not correspond")
+    selected = None
+    for peer in peers:
+        bounds = get_bounds(peer.node, Atspi)
+        exact = [client for client in matches if client["bounds"] == bounds]
+        if (len(exact) != 1 or process_id(peer.node) != expected_pid
+                or (bounds["x"], bounds["y"]) == (0, 0)
+                or bounds["width"] <= 0 or bounds["height"] <= 0):
+            fail("ambiguous_window", "cannot map each accessible window to a distinct X11 client")
+        matches.remove(exact[0])
+        if peer.path == window.path:
+            selected = exact[0]
+    if selected is None:
+        fail("window_not_found", "the selected accessible window disappeared")
+    return selected
 
 
 def check_focus(xid: str) -> None:
@@ -383,14 +397,18 @@ def check_focus(xid: str) -> None:
         fail("window_focus_failed", "the selected X11 window does not have keyboard focus")
 
 
-def activate_window(window: NodeRef, Atspi: Any, allow_window_mapping: bool = False) -> str:
-    xid = x11_window_id(window, Atspi, allow_window_mapping)
+def activate_client(client: dict[str, Any]) -> str:
+    xid = client["id"]
     require_success(
         ["xdotool", "windowactivate", "--sync", xid],
         code="window_activation_failed",
     )
     check_focus(xid)
     return xid
+
+
+def activate_window(Atspi: Any, app: NodeRef, window: NodeRef, explicit: bool) -> str:
+    return activate_client(x11_client(Atspi, app, window, explicit))
 
 
 def action_count(node: Any) -> int:
@@ -452,6 +470,19 @@ def capture_x11(xid: str, path: str) -> None:
         fail("capture_failed", "capture did not produce a nonempty PNG")
 
 
+def profile_writable(config: Path, uid: int) -> bool:
+    # Probe the default profile as the actual desktop user, without repairing
+    # a clone or leaving an application directory behind.
+    try:
+        if uid == 0 or os.geteuid() != uid or config.is_symlink() or config.stat().st_uid != uid:
+            return False
+        with tempfile.TemporaryDirectory(dir=config, prefix=".exuvia-profile-") as directory:
+            (Path(directory) / "settings").write_bytes(b"probe")
+        return True
+    except OSError:
+        return False
+
+
 def cmd_health(_args: argparse.Namespace) -> dict[str, Any]:
     Atspi = load_atspi()
     root = desktop_root(Atspi)
@@ -491,6 +522,7 @@ def cmd_health(_args: argparse.Namespace) -> dict[str, Any]:
         "atspi": True,
         "capture": capture_ok,
         "input": True,
+        "profile_writable": profile_writable(Path("/home/admin/.config"), pwd.getpwnam("admin").pw_uid),
         "resolution": resolution,
     }
 
@@ -647,27 +679,30 @@ def cmd_launch(args: argparse.Namespace) -> dict[str, Any]:
     return {"action": "launch", "unit": unit, "app": launched_app}
 
 
-def cmd_see(args: argparse.Namespace) -> dict[str, Any]:
-    Atspi, _root, _app, window = selected_tree(args)
-    xid = x11_window_id(window, Atspi, getattr(args, "window_id", None) is not None)
-    capture_x11(xid, args.path)
+def snapshot(Atspi: Any, window: NodeRef, app: str, client: dict[str, Any]) -> dict[str, Any]:
     elements = [element_json(ref, Atspi) for ref in walk(window)]
     bounds = get_bounds(window.node, Atspi)
     digest_input = {
-        "app": args.app,
+        "app": app,
         "window_id": window.element_id,
         "window_title": accessible_name(window.node),
         "window_bounds": bounds,
+        "x11_client": client,
         "ui_elements": elements,
     }
     digest = hashlib.sha256(
         json.dumps(digest_input, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
-    return {
-        "snapshot_id": f"sha256:{digest}",
-        **digest_input,
-        "image_path": args.path,
-    }
+    return {"snapshot_id": f"sha256:{digest}", **digest_input}
+
+
+def cmd_see(args: argparse.Namespace) -> dict[str, Any]:
+    Atspi, _root, app, window = selected_tree(args)
+    client = x11_client(Atspi, app, window, getattr(args, "window_id", None) is not None)
+    capture_x11(client["id"], args.path)
+    if client_geometry(client["id"]) != client["bounds"]:
+        fail("window_changed", "the X11 client moved or resized during capture")
+    return {**snapshot(Atspi, window, args.app, client), "image_path": args.path}
 
 
 def cmd_search(args: argparse.Namespace) -> dict[str, Any]:
@@ -688,8 +723,66 @@ def cmd_search(args: argparse.Namespace) -> dict[str, Any]:
     return {"element": element_json(matches[0], Atspi)}
 
 
+def check_visible_client(geometry: dict[str, int]) -> None:
+    # ImageMagick clips off-screen captures and can shift the image origin.
+    display = require_success(["xdotool", "getdisplaygeometry"], code="resolution_unavailable")
+    size = re.fullmatch(r"([0-9]+)\s+([0-9]+)", display.strip())
+    if (not size or geometry["x"] < 0 or geometry["y"] < 0
+            or geometry["width"] <= 0 or geometry["height"] <= 0
+            or geometry["x"] + geometry["width"] > int(size[1])
+            or geometry["y"] + geometry["height"] > int(size[2])):
+        fail("element_not_actionable", "coordinate clicks require a fully visible X11 client")
+
+
+def click_point(window: NodeRef, xid: str, *, coords: str | None = None,
+                captured: dict[str, int] | None = None, bounds: dict[str, int] | None = None) -> None:
+    # Some GTK portal trees return (0, 0) for every control, despite positive
+    # sizes. Never treat those missing screen coordinates as the GNOME hot corner.
+    geometry = client_geometry(xid)
+    if coords is not None and geometry != captured:
+        fail("window_changed", "the X11 client moved or resized during activation. Observe again")
+    if bounds is not None:
+        if (bounds["width"] <= 0 or bounds["height"] <= 0
+                or (bounds["x"] == 0 and bounds["y"] == 0)):
+            fail("element_not_actionable", "element has no reliable screen position")
+        x = bounds["x"] + bounds["width"] // 2 - geometry["x"]
+        y = bounds["y"] + bounds["height"] // 2 - geometry["y"]
+    else:
+        if not coords or not re.fullmatch(r"[0-9]{1,6},[0-9]{1,6}", coords):
+            fail("invalid_coords", "expected window-relative X,Y")
+        x, y = map(int, coords.split(","))
+    if not (0 <= x < geometry["width"] and 0 <= y < geometry["height"]):
+        fail("element_not_actionable", "click point falls outside the selected X11 client")
+    pid = process_id(window.node)
+    if pid <= 0 or require_success(["xdotool", "getwindowpid", xid], code="window_identity_unavailable").strip() != str(pid):
+        fail("window_identity_unavailable", "X11 client does not match the accessible window process")
+    require_success(["xdotool", "mousemove", "--window", xid, str(x), str(y)], code="pointer_move_failed")
+    pointer = require_success(["xdotool", "getmouselocation", "--shell"], code="pointer_move_failed")
+    values = dict(re.findall(r"^(X|Y|WINDOW)=([0-9]+)$", pointer, re.MULTILINE))
+    if values != {"X": str(geometry["x"] + x), "Y": str(geometry["y"] + y), "WINDOW": xid}:
+        fail("pointer_move_failed", "pointer is not at the requested point on the selected X11 client")
+    # A chooser can move or resize on hover while keeping focus and the
+    # pointer inside the same client. Its old screen position is then stale.
+    if client_geometry(xid) != geometry:
+        fail("pointer_move_failed", "the selected X11 client moved or resized before the click")
+    check_focus(xid)
+    require_success(["xdotool", "click", "1"], code="click_failed")
+
+
 def cmd_click(args: argparse.Namespace) -> dict[str, Any]:
-    Atspi, root, _app, window = selected_tree(args)
+    Atspi, root, app, window = selected_tree(args)
+    if getattr(args, "coords", None) is not None:
+        if not args.window_id or not args.snapshot_id or args.require_password:
+            fail("invalid_coords", "coordinate clicks require --window-id and --snapshot-id for a nonsecret target")
+        client = x11_client(Atspi, app, window, True)
+        check_visible_client(client["bounds"])
+        if snapshot(Atspi, window, args.app, client)["snapshot_id"] != args.snapshot_id:
+            fail("window_changed", "the selected client or accessibility snapshot changed. Observe again")
+        xid = activate_client(client)
+        click_point(window, xid, coords=args.coords, captured=client["bounds"])
+        return {"action": "click", "window_id": window.element_id, "coords": args.coords}
+    if getattr(args, "snapshot_id", None) is not None:
+        fail("invalid_coords", "--snapshot-id is only valid with --coords")
     element = resolve_element(root, args.element_id)
     ensure_descendant(element, window)
 
@@ -698,7 +791,7 @@ def cmd_click(args: argparse.Namespace) -> dict[str, Any]:
         role != "password text" or not is_visible(element.node, Atspi)
     ):
         fail("field_changed", "the selected control is no longer a visible password field")
-    xid = activate_window(window, Atspi, getattr(args, "window_id", None) is not None)
+    xid = activate_window(Atspi, app, window, getattr(args, "window_id", None) is not None)
     if role in TEXT_ROLES:
         # A GTK entry's default action can submit the form. It does not
         # establish focus. Prove the exact field and window before returning.
@@ -718,30 +811,60 @@ def cmd_click(args: argparse.Namespace) -> dict[str, Any]:
         fail("field_focus_failed", "the selected text field does not have focus")
 
     action = safe_call(None, element.node.get_action_iface)
-    invoked = False
     if action is not None and action_count(element.node) > 0:
-        invoked = bool(safe_call(False, action.do_action, 0))
-    if not invoked:
-        bounds = get_bounds(element.node, Atspi)
-        if bounds["width"] <= 0 or bounds["height"] <= 0:
-            fail("element_not_actionable", "element has neither an invokable action nor usable bounds")
-        x = bounds["x"] + bounds["width"] // 2
-        y = bounds["y"] + bounds["height"] // 2
-        require_success(
-            ["xdotool", "mousemove", "--sync", str(x), str(y)],
-            code="pointer_move_failed",
-        )
-        require_success(["xdotool", "click", "1"], code="click_failed")
+        if not safe_call(False, action.do_action, 0):
+            fail("action_failed", "could not confirm the element action")
+    else:
+        element.node.clear_cache()
+        if not is_visible(element.node, Atspi):
+            fail("element_not_actionable", "element is not visible")
+        click_point(window, xid, bounds=get_bounds(element.node, Atspi))
     return {"action": "click", "element_id": element.element_id}
 
 
+def cmd_set_text(args: argparse.Namespace) -> dict[str, Any]:
+    """Replace a nonsecret field once, without key-by-key chooser completion."""
+    Atspi, root, app, window = selected_tree(args)
+    element = resolve_element(root, args.element_id)
+    ensure_descendant(element, window)
+    xid = activate_window(Atspi, app, window, args.window_id is not None)
+
+    def check_field() -> None:
+        element.node.clear_cache()
+        if (role_name(element.node) not in {"text", "entry"} or not is_visible(element.node, Atspi)
+                or not state_contains(element.node, Atspi.StateType.EDITABLE)
+                or not state_contains(element.node, Atspi.StateType.FOCUSED)):
+            fail("field_changed", "expected a focused, editable, non-password text field")
+        check_focus(xid)
+
+    check_field()
+    editable = safe_call(None, element.node.get_editable_text_iface)
+    text = safe_call(None, element.node.get_text_iface)
+    if editable is None or text is None:
+        fail("field_not_editable", "cannot replace and verify the selected field")
+    if not safe_call(False, Atspi.EditableText.set_text_contents, editable, args.text):
+        fail("set_text_failed", "could not replace the field contents")
+    # Check again after GTK has had a chance to process completion. Never
+    # submit the form, replay the action or echo either string in a receipt.
+    time.sleep(0.25)
+    check_field()
+    # GTK 4.14 editable fields clamp GetText's -1 end offset to zero.
+    # Use character offsets and check the full length separately so a
+    # completion suffix beyond the requested range cannot pass unnoticed.
+    length = len(args.text)
+    if (safe_call(None, Atspi.Text.get_text, text, 0, length) != args.text
+            or safe_call(None, Atspi.Text.get_character_count, text) != length):
+        fail("text_mismatch", "the field does not contain the exact requested text")
+    return {"action": "set-text", "element_id": element.element_id, "value_omitted": True}
+
+
 def cmd_type(args: argparse.Namespace) -> dict[str, Any]:
-    Atspi, _root, _app, window = selected_tree(args)
+    Atspi, _root, app, window = selected_tree(args)
     if args.clear and args.text is not None:
         fail("invalid_type", "type accepts either text or --clear, not both")
     if not args.clear and args.text is None:
         fail("invalid_type", "type requires text or --clear")
-    activate_window(window, Atspi, getattr(args, "window_id", None) is not None)
+    activate_window(Atspi, app, window, getattr(args, "window_id", None) is not None)
     if args.clear:
         require_success(
             ["xdotool", "key", "--clearmodifiers", "ctrl+a", "BackSpace"],
@@ -758,10 +881,10 @@ def cmd_type(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def cmd_scroll(args: argparse.Namespace) -> dict[str, Any]:
-    Atspi, _root, _app, window = selected_tree(args)
+    Atspi, _root, app, window = selected_tree(args)
     if args.amount < 1 or args.amount > 100:
         fail("invalid_scroll", "scroll amount must be between 1 and 100")
-    activate_window(window, Atspi, getattr(args, "window_id", None) is not None)
+    activate_window(Atspi, app, window, getattr(args, "window_id", None) is not None)
     button = "4" if args.direction == "up" else "5"
     require_success(
         ["xdotool", "click", "--repeat", str(args.amount), button],
@@ -811,9 +934,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     click = sub.add_parser("click")
     add_target_args(click)
-    click.add_argument("--element-id", required=True)
+    point = click.add_mutually_exclusive_group(required=True)
+    point.add_argument("--element-id")
+    point.add_argument("--coords", help="window-relative X,Y from the exact client screenshot")
+    click.add_argument("--snapshot-id", help="snapshot_id from the observation used for --coords")
     click.add_argument("--require-password", action="store_true")
     click.set_defaults(handler=cmd_click)
+
+    set_text = sub.add_parser("set-text")
+    add_target_args(set_text)
+    set_text.add_argument("--element-id", required=True)
+    set_text.add_argument("text")
+    set_text.set_defaults(handler=cmd_set_text)
 
     type_parser = sub.add_parser("type")
     add_target_args(type_parser)

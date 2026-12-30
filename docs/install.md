@@ -197,6 +197,14 @@ When replacing a checkout, finish all runs and template operations first. Leave 
 
 To use an existing state directory from a new checkout, put its absolute, physical path on one line in the ignored file `config/state-dir.local`. This file contains plain text. An explicit `EXUVIA_STATE_DIR` environment variable takes priority. Confirm the selected path with `bin/exuvia state-dir` and run `bin/exuvia doctor --all` for all three default guests, or check only your prepared platform. Check the translation profile with `bin/exuvia doctor --linux-x64`. Use the same state root and checkout for the entire run, including cleanup.
 
+### Keep evidence across checkouts
+
+With the checkout's own `.state/`, new runs still write to `results/` in that checkout. With a separate state directory, they default to `results/` **inside that state directory**. Point temporary worktrees at durable state before launching a run. An explicit `EXUVIA_RESULTS_DIR` takes priority in either case. Choose a private, persistent path.
+
+The macOS and Linux executor launcher records the physical state path so you can verify a completed run after removing a temporary checkout. Windows keeps the supplied path for Fusion's symlink checks. Use an absolute physical path for shared state on every platform.
+
+Use the `RESULT_DIR` printed by `new-run` or read `.result_dir` from `bin/exuvia status --run-id ID`. Keep that directory in place. Existing records keep their original paths and directory identities. A copy of a deleted directory cannot restore verification of an old pass.
+
 ## Troubleshooting and updates
 
 | Symptom | Next step |
@@ -206,5 +214,6 @@ To use an existing state directory from a new checkout, put its absolute, physic
 | `executor_failed` | Inspect `process.json` and `codex.err` under the printed output directory. Confirm CLI sign-in and model access. |
 | Interrupted run | Check `bin/exuvia status --run-id ID` with the exact ID from `launch.json`. For your own interrupted guest, run `bin/exuvia cleanup --run-id ID` from the same checkout and confirm `deleted`. Never delete locks or VMs manually. |
 | Unsupported run state version | Return to the original checkout and state root for cleanup. Never edit a schema number or owner to make a record load. |
+| Linux cannot prove a writable profile | [Rebuild the template](template-setup.md#replacing-a-verified-template), including the separate Rosetta profile if installed. Older Linux helpers lack this proof. |
 
 Keep `.tools/`, `.state/`, `results/` and SSH keys private. When the harness is idle, update a clean main checkout with `git pull --ff-only`. The repo skill updates with the code. Review [template changes](template-setup.md) before testing again because some guest helpers are baked into images.

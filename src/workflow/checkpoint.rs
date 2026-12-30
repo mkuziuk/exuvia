@@ -1,3 +1,6 @@
+mod samples;
+
+use self::samples::{Area, Samples};
 use super::{evidence, first, macos, send_ui};
 use crate::{
     Error, Platform, Result, Run, check_interrupted,
@@ -77,6 +80,7 @@ pub fn observe(
         "app": app, "window_title":data.window_title, "window_id":data.id(),
         "snapshot_id":data.snapshot_id, "screenshot":checkpoint.png,
         "desktop_screenshot":desktop.then(|| checkpoint.png.with_extension("desktop.png")),
+        "capture_warnings":data.capture_warnings,
         "accessibility":checkpoint.png.with_extension("json"), "controls":shown, "remaining":controls.count()
     }))
 }
@@ -137,6 +141,8 @@ pub(super) struct Snapshot {
     observation: Value,
     #[serde(skip)]
     hwnd: Value,
+    #[serde(skip)]
+    capture_warnings: Vec<&'static str>,
 }
 
 impl Snapshot {
@@ -239,7 +245,7 @@ impl<'a> Checkpoint<'a> {
                 .document
                 .take()
                 .ok_or_else(|| Error::blocked("expected a structured observation"))?;
-            let data = Snapshot::from_reply(document)
+            let mut data = Snapshot::from_reply(document)
                 .filter(|d| !d.snapshot_id.is_empty() && d.image() == Some(&remote))
                 .ok_or_else(|| {
                     Error::blocked(format!(
@@ -258,15 +264,22 @@ impl<'a> Checkpoint<'a> {
             // Take both views before the first transfer. A later timeline
             // command must never sample a changed or already deleted guest.
             let stage = Directory::temporary(run, "capture")?;
-            let window = || stage_png(&stage, &remote, expected);
+            let window = || stage_png(&stage, &remote, expected, desktop.then_some(Area::Window));
             let (window, screen) = if desktop {
                 let source = format!("{base}.desktop.png");
                 let size = capture_desktop(run, &source, &data)?;
+                let area = match run.platform {
+                    Platform::Macos => Area::desktop(&data.observation["target"]["bounds"]),
+                    _ => None,
+                };
                 let (screen, window) =
-                    run.independent(|| stage_png(&stage, &source, size), window)?;
-                (window, Some(screen))
+                    run.independent(|| stage_png(&stage, &source, size, area), window)?;
+                if let Some(samples) = window.samples {
+                    data.capture_warnings = samples.warnings(screen.samples.as_ref());
+                }
+                (window.file, Some(screen.file))
             } else {
-                (window()?, None)
+                (window()?.file, None)
             };
             directory.verify(&receipt, &file)?;
             // Both transfers can outlive a policy or ownership change.
@@ -344,52 +357,85 @@ pub fn pull_png(run: &Run, remote: &str, png: &Path, expected: Option<(u64, u64)
         )));
     }
     let stage = Directory::temporary(run, "capture")?;
-    directory.publish_new(stage_png(&stage, remote, expected)?, name)
+    directory.publish_new(stage_png(&stage, remote, expected, None)?.file, name)
+}
+
+struct StagedPng<'a> {
+    file: StagedFile<'a>,
+    samples: Option<Samples>,
 }
 
 fn stage_png<'a>(
     stage: &'a Directory<'a>,
     remote: &str,
     expected: Option<(u64, u64)>,
-) -> Result<StagedFile<'a>> {
+    area: Option<Area>,
+) -> Result<StagedPng<'a>> {
     check_interrupted()?;
     let staging = stage.temporary_file(".png")?;
     transport::pull(stage.run, remote, &staging.path()?)
         .map_err(|_| Error::blocked(format!("could not pull {remote}")))?;
     check_interrupted()?;
-    if !valid_png(&staging.file, expected).unwrap_or(false) {
-        return Err(Error::blocked(format!("invalid PNG at {remote}")));
-    }
-    Ok(staging)
+    let samples = validate_png(&staging.file, expected, area)
+        .map_err(|_| Error::blocked(format!("invalid PNG at {remote}")))?;
+    Ok(StagedPng {
+        file: staging,
+        samples,
+    })
 }
 
 // A well-framed PNG can still contain an undecodable image. Bound both
 // compressed input and decoded size and check all rows without storing a
 // full framebuffer. Screenshots are single images, never animations.
-fn valid_png(
+fn validate_png(
     source: &File,
     expected: Option<(u64, u64)>,
-) -> std::result::Result<bool, png::DecodingError> {
+    area: Option<Area>,
+) -> std::result::Result<Option<Samples>, png::DecodingError> {
     const LIMIT: usize = 128 * 1024 * 1024;
     let metadata = source.metadata()?;
     if !metadata.is_file() || metadata.len() > LIMIT as u64 {
-        return Ok(false);
+        return Err(png::DecodingError::LimitsExceeded);
     }
     let file = BufReader::new(source);
     let mut decoder = png::Decoder::new_with_limits(file, png::Limits { bytes: LIMIT });
     decoder.set_ignore_text_chunk(true);
     decoder.set_ignore_iccp_chunk(true);
+    // ImageMagick can encode a blank window as a one-bit or indexed PNG.
+    // Normalize only if both the source and expanded rows fit the original
+    // size budget, even in the worst case of four 16-bit channels.
+    if area.is_some() {
+        let header = decoder.read_header_info()?;
+        let bytes_per_pixel = if header.bit_depth == png::BitDepth::Sixteen {
+            8
+        } else {
+            4
+        };
+        if u64::from(header.width) * u64::from(header.height) <= (LIMIT / bytes_per_pixel) as u64 {
+            decoder.set_transformations(png::Transformations::normalize_to_color8());
+        }
+    }
     let mut image = decoder.read_info()?;
     let info = image.info();
     if info.animation_control.is_some()
         || image.output_buffer_size().is_none_or(|n| n > LIMIT)
         || expected.is_some_and(|size| size != (u64::from(info.width), u64::from(info.height)))
     {
-        return Ok(false);
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidData).into());
     }
-    while image.next_row()?.is_some() {}
+    let (color, depth) = image.output_color_type();
+    let mut samples = area
+        .filter(|_| depth == png::BitDepth::Eight && color != png::ColorType::Indexed)
+        .and_then(|area| Samples::new(area, info));
+    let mut y = 0;
+    while let Some(row) = image.next_row()? {
+        if let Some(samples) = &mut samples {
+            samples.row(y, row.data(), color.samples());
+        }
+        y += 1;
+    }
     image.finish()?;
-    Ok(true)
+    Ok(samples)
 }
 
 // Guest drivers use different password indicators. Any positive indicator
@@ -464,6 +510,35 @@ fn control(element: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uniform_frames_are_detected_across_png_formats() {
+        use png::{BitDepth, ColorType, Encoder};
+        use std::io::Seek;
+
+        for (color, depth, row_size) in [
+            (ColorType::Grayscale, BitDepth::One, 8),
+            (ColorType::Indexed, BitDepth::One, 8),
+            (ColorType::Rgb, BitDepth::Sixteen, 384),
+        ] {
+            let mut file = tempfile::tempfile().unwrap();
+            let mut encoder = Encoder::new(&mut file, 64, 48);
+            encoder.set_color(color);
+            encoder.set_depth(depth);
+            if color == ColorType::Indexed {
+                encoder.set_palette(vec![245, 245, 245, 0, 0, 0]);
+            }
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&vec![0; row_size * 48]).unwrap();
+            writer.finish().unwrap();
+            file.rewind().unwrap();
+            let samples = validate_png(&file, None, Some(Area::Window)).unwrap();
+            assert!(
+                samples.is_some_and(|s| !s.warnings(None).is_empty()),
+                "{color:?} {depth:?}"
+            );
+        }
+    }
 
     #[test]
     fn only_safe_checkpoint_names_are_valid() {

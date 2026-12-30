@@ -139,8 +139,8 @@ jq -e '.credentials.status == "cleared" and (.credentials.uses | length) == 3 an
 # Once a credential has been used, even an explicitly requested inspection
 # of a cleared form must not widen to the rest of the guest desktop.
 : > "$mock_root/ssh-commands"
-summary=$(exuvia observe --run-id "$id" --name cleared --app 'Exuvia Fixture')
-jq -e '.desktop_screenshot == null and .window_id == 49' <<< "$summary" >/dev/null
+summary=$(MOCK_MAC_CAPTURE=blank exuvia observe --run-id "$id" --name cleared --app 'Exuvia Fixture')
+jq -e '.desktop_screenshot == null and .capture_warnings == [] and .window_id == 49' <<< "$summary" >/dev/null
 [[ -s "$result/evidence/cleared.png" && ! -e "$result/evidence/cleared.desktop.png" ]]
 expect_exit 1 grep -F 'image --mode screen' "$mock_root/ssh-commands"
 exuvia timeline add --run-id "$id" --name cleared --title Cleared --description Inspected --status PASS >/dev/null

@@ -12,7 +12,6 @@ pub struct Config {
     pub home: PathBuf,
     pub state: PathBuf,
     pub state_input: PathBuf,
-    pub results: PathBuf,
     pub ssh_user: String,
     pub ssh_key: PathBuf,
     pub ssh_bin: String,
@@ -215,7 +214,6 @@ impl Config {
         Ok(Self {
             state,
             state_input,
-            results: path_or("EXUVIA_RESULTS_DIR", home.join("results")),
             ssh_bin: env_or("EXUVIA_SSH_BIN", "/usr/bin/ssh"),
             scp_bin: env_or("EXUVIA_SCP_BIN", "/usr/bin/scp"),
             launchctl: env_or("EXUVIA_LAUNCHCTL_BIN", "/bin/launchctl"),
@@ -237,14 +235,21 @@ impl Config {
 
     /// Only creation needs a writable results root. In-flight runs use their
     /// persisted directories even if this checkout's defaults have changed.
-    pub fn prepare(&mut self) -> Result<()> {
+    pub fn prepare(&mut self) -> Result<PathBuf> {
         let runs = safe_relative(&self.state, "runs")?;
         fs::create_dir_all(runs)?;
         self.state = self.state.canonicalize()?;
-        fs::create_dir_all(&self.results)?;
-        self.results = self.results.canonicalize()?;
-        checked_path(&self.results)?;
-        Ok(())
+        // A shared state root can outlive the worktree that launched the run.
+        // Keep the original evidence with it so executor status can reverify it.
+        let results = match env::var_os("EXUVIA_RESULTS_DIR").filter(|p| !p.is_empty()) {
+            Some(path) => PathBuf::from(path),
+            None if self.state == self.home.join(".state") => safe_relative(&self.home, "results")?,
+            None => safe_relative(&self.state, "results")?,
+        };
+        fs::create_dir_all(&results)?;
+        let results = results.canonicalize()?;
+        checked_path(&results)?;
+        Ok(results)
     }
 
     pub fn target(&self, platform: Platform) -> Result<Target> {

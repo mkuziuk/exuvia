@@ -3,6 +3,9 @@ set -euo pipefail
 unset EXUVIA_TARGETS_FILE
 typeset -gr EXUVIA_HOME=${0:A:h:h}
 temp=$(mktemp -d /tmp/exuvia-workflow.XXXXXX)
+# The executor pins physical state paths. Keep the CI fixture's mock root
+# beside that exact path even on macOS, where /tmp points to /private/tmp.
+temp=${temp:A}
 trap '/bin/rm -rf "$temp"' EXIT INT TERM
 source "$EXUVIA_HOME/tests/platform_test_helpers.zsh"
 platform_test_setup
@@ -574,6 +577,13 @@ jq -e '.application | .status == "launching" and .setup == {status:"manual"}
   "$(state_path "$id")" >/dev/null
 exuvia ui --run-id "$id" -- app launch "$token" --json >/dev/null
 jq -e '.application | .status == "launched" and .launch.token == .installation.token and .launch.launched_at' "$(state_path "$id")" >/dev/null
+# A manual launch and observation have no automatic setup-desktop.png.
+exuvia observe --run-id "$id" --name manual --window-title 'Exuvia Fixture' >/dev/null
+[[ ! -e "$(result_for "$id")/evidence/setup-desktop.png" ]]
+exuvia ui --run-id "$id" -- swipe --from-coords 20,30 --to-coords 180,30 --app 'Exuvia Fixture' \
+  --window-title 'Exuvia Fixture' --window-id 49 --foreground --no-auto-focus --json >/dev/null
+[[ $(wc -l < "$mock_root/gestures") -eq 1 ]]
+/bin/rm "$mock_root/gestures" "$mock_root/moved"
 EXUVIA_SSH_BIN="$temp/start-ssh" exuvia ui --run-id "$id" -- app launch "$token" >/dev/null
 jq -e --arg token "$token" '.application | .status == "launching" and .token == $token and (has("launch") | not)' \
   "$(state_path "$id")" >/dev/null
@@ -676,12 +686,59 @@ MOCK_CONSENT=none exuvia start --run-id "$id" --artifact "$temp/fixture.zip" >/d
 MOCK_CONSENT=known exuvia observe --run-id "$id" --name ready --window-title 'Exuvia Fixture' >/dev/null
 [[ -s "$(result_for "$id")/evidence/reactivate.json" && -e "$mock_root/consent-clicked" ]]
 flags=(--app 'Exuvia Fixture' --window-title 'Exuvia Fixture' --window-id 49 --foreground --no-auto-focus --json)
+# A transition warning must preserve both original captures. No automatic
+# second observation or repeat of the action is allowed.
+for view in aligned transition blank; do
+  summary=$(MOCK_MAC_CAPTURE="$view" exuvia observe --run-id "$id" --name "$view")
+  jq -e --arg view "$view" 'if $view == "aligned" then .capture_warnings == []
+    elif $view == "transition" then .capture_warnings[0] | contains("differ")
+    else .capture_warnings[0] | contains("uniform") end' <<< "$summary" >/dev/null
+  [[ -s "$(jq -r .screenshot <<< "$summary")" && -s "$(jq -r .desktop_screenshot <<< "$summary")" ]]
+  [[ $(grep -c "peekaboo see .*$id-$view.png" "$mock_root/ssh-commands") == 1 ]]
+done
 MOCK_MACOS_CLICK_TARGET=UserNotificationCenter expect_exit 2 exuvia ui --run-id "$id" -- click --on elem_2 "${flags[@]}"
 exuvia ui --run-id "$id" -- click --on elem_2 "${flags[@]}" >/dev/null
 MOCK_MACOS_BACKGROUND=1 expect_exit 2 exuvia ui --run-id "$id" -- type accepted "${flags[@]}"
 MOCK_MACOS_BACKGROUND=1 expect_exit 2 exuvia ui --run-id "$id" -- hotkey cmd+comma "${flags[@]}"
 MOCK_MACOS_BACKGROUND=1 expect_exit 2 exuvia ui --run-id "$id" -- press return "${flags[@]}"
 [[ ! -e "$mock_root/mac-typed" && ! -e "$mock_root/mac-key" ]]
+points=(--from-coords 20,30 --to-coords 180,30)
+for gesture in drag swipe; do
+  MOCK_MACOS_BACKGROUND=1 expect_exit 2 exuvia ui --run-id "$id" -- "$gesture" "${points[@]}" "${flags[@]}"
+  MOCK_MACOS_BACKGROUND=1 expect_exit 2 exuvia ui --run-id "$id" -- "$gesture" "${points[@]}" "${flags[@]:#--foreground}"
+  expect_exit 64 exuvia ui --run-id "$id" -- "$gesture" "${points[@]}" --foreground --no-auto-focus --json
+  expect_exit 64 exuvia ui --run-id "$id" -- "$gesture" "${points[@]}" "${flags[@]}" --window-id 50
+  expect_exit 64 exuvia ui --run-id "$id" -- "$gesture" "${points[@]}" "${flags[@]}" --duration 5000
+  expect_exit 64 exuvia ui --run-id "$id" -- "$gesture" --from-coords 1,1 --to-coords 320,5 "${flags[@]}"
+  MOCK_MAC_ORIGIN_X=1220 expect_exit 2 exuvia ui --run-id "$id" -- "$gesture" "${points[@]}" "${flags[@]}"
+done
+[[ ! -e "$mock_root/moved" && ! -e "$mock_root/gestures" ]]
+MOCK_MAC_HOVER_PANEL=1 expect_exit 2 exuvia ui --run-id "$id" -- drag "${points[@]}" "${flags[@]}"
+[[ -e "$mock_root/moved" && ! -e "$mock_root/gestures" ]]
+/bin/rm "$mock_root/moved"
+MOCK_MAC_MOVED=1 expect_exit 2 exuvia ui --run-id "$id" -- drag "${points[@]}" "${flags[@]}"
+MOCK_MOVE_X=50 expect_exit 2 exuvia ui --run-id "$id" -- drag "${points[@]}" "${flags[@]}"
+MOCK_MAC_POINTER_X=90 expect_exit 2 exuvia ui --run-id "$id" -- swipe "${points[@]}" "${flags[@]}"
+EXUVIA_UI_TIMEOUT_SECONDS=1 MOCK_MOVE_DELAY=0.36 expect_exit 124 exuvia ui --run-id "$id" -- drag \
+  "${points[@]}" "${flags[@]}" --duration 800
+[[ -e "$mock_root/moved" && ! -e "$mock_root/gestures" ]]
+# Even when the driver reports the right endpoints, a focus change after
+# dispatch must block the action without sending a second gesture.
+MOCK_MAC_LOST_FOCUS=1 expect_exit 2 exuvia ui --run-id "$id" -- swipe "${points[@]}" "${flags[@]}"
+[[ $(wc -l < "$mock_root/gestures") -eq 1 ]]
+if MOCK_GESTURE_DISCONNECT=1 exuvia ui --run-id "$id" -- drag "${points[@]}" "${flags[@]}" 2>"$temp/disconnect"; then
+  exit 1
+else
+  [[ $? == 255 ]]
+fi
+assert_file_contains "$temp/disconnect" "gesture may have been delivered"
+[[ $(wc -l < "$mock_root/gestures") -eq 2 ]]
+MOCK_DRAG_X=250 expect_exit 2 exuvia ui --run-id "$id" -- drag "${points[@]}" "${flags[@]}"
+for gesture in drag swipe; do
+  receipt=$(exuvia ui --run-id "$id" -- "$gesture" "${points[@]}" "${flags[@]}")
+  jq -e '.success and .exuvia.window_id == 49 and .exuvia.delivery == "unverified"' <<< "$receipt" >/dev/null
+done
+[[ $(wc -l < "$mock_root/gestures") -eq 5 ]]
 exuvia ui --run-id "$id" -- hotkey cmd+comma "${flags[@]}" >/dev/null
 [[ -e "$mock_root/mac-key" ]]
 exuvia ui --run-id "$id" -- type accepted "${flags[@]}" >/dev/null

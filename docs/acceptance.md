@@ -16,6 +16,20 @@ The [hosted checks](../CONTRIBUTING.md#check-a-change) report elapsed time and e
 
 ## Live results
 
+### Pointer targeting on December 30, 2026
+
+Both Ubuntu 24.04.5 ARM64 templates passed the profile write and editor checks. GNOME Text Editor rejected an AT-SPI caret setter during the first staging check. The revised check typed a prefix, clicked below the line, typed a suffix and verified both positions before replacing the text. It passed in GNOME Text Editor and the amd64 L3afpad fixture under Rosetta.
+
+The architecture-independent DEB opened a separate GNOME portal on native ARM64 Ubuntu. On the first run the image showed the correct filename but the helper reported a mismatch. The revised check requires both the receipt and the visible value. On `6c4e046`, one edit verified `Exuvia proof.pdf` in the focused entry. The desktop showed a completion menu over the file list, with **Cancel** still visible. One click using the edited window's snapshot ID closed the chooser and the app confirmed cancellation. All eight checks passed without retries. Both guests were deleted and released the Linux slot.
+
+On macOS 26.6.2 with Peekaboo 3.10.0, the first run stopped before button-down because the SSH probe could not identify the receiving window. After initializing AppKit in the probe, the same ARM64 ZIP passed in a fresh ARM64 guest. One drag drew a line across the fixture. One swipe moved the line up nine points and changed the accessible status to `exuvia fixture stroke 2`. Both guests were deleted and released the Mac slot. The ad hoc fixture ran despite a rejected Gatekeeper assessment. This check covers native AppKit gestures in one window.
+
+### Ubuntu profiles and foreground input on December 27, 2026
+
+Both Ubuntu 24.04.5 LTS images passed staging verification on an Apple silicon Mac. In each ARM64 guest the desktop user created a temporary app directory under `/home/admin/.config`, wrote settings and removed it. A click inside the editor reached the selected X11 client. The helper replaced the text with a path containing a space, read it back exactly and restored the keyboard marker. The second image also passed the x64 application probe under Rosetta. The editor check does not exercise a portal dialog.
+
+The generated ARM64 AppKit fixture ZIP passed on macOS 26.6.2 with Peekaboo 3.10.0. After the ordinary input and button checks, one foreground drag drew a continuous stroke in the app. Both images showed the stroke and the accessibility status changed to `exuvia fixture dragged`. The guest was deleted and the lock released. That run covered a native drag only.
+
 ### Background Codex launch on December 27, 2026
 
 On `d05a5ed`, the launcher returned a worker PID before the worker left the caller’s process group. The first launch ended before Codex started or a VM was created. Sending a hangup signal to that group immediately after launch reproduced the interruption in 20 of 20 tests with a Codex stub. On `8b015ee`, the worker started its own session before the launcher returned. All 20 tests completed.
@@ -153,11 +167,13 @@ bin/exuvia executor launch --repo "$repo" --platform macos \
   --artifact dist/Exuvia-Fixture.zip --protocol tests/exuvia/default.md
 ```
 
+In the generated fixture, the drag strip checks for a press on the left, movement into the right third and release there. Check the drag and then a swipe at a different height. Verify the new stroke in the window and the changed status in the accessibility snapshot after each action. A driver trail on the desktop alone is inconclusive.
+
 To test another format after deletion, change the artifact to `'dist/Exuvia Fixture.app'` or `dist/Exuvia-Fixture.dmg`. Each executor tests only the supplied artifact. The generated protocol checks the local build's checksums. Use the [reference ZIP protocol](../tests/exuvia/macos-local.md) only for the pinned `dist/macos-routing/Exuvia-Fixture.zip` in the harness checkout. Packaging and signing a fresh build can change its digest.
 
 ### Ubuntu ARM64
 
-For native Ubuntu, build the architecture-independent DEB once if missing. Compare its SHA-256 with the [native protocol](../tests/exuvia/linux-local.md). Stop on a mismatch. The executor checks the visible status change through AT-SPI on the X11 desktop.
+For native Ubuntu, build the architecture-independent DEB from the current fixture. Compare its SHA-256 with the [native protocol](../tests/exuvia/linux-local.md). Stop on a mismatch. The executor checks the visible status change through AT-SPI, replaces a filename in the desktop portal and clicks **Cancel** using the chooser image. The fixture never opens or saves the selected file.
 
 ```sh
 python3 tests/build-acceptance-fixtures.py --platform linux

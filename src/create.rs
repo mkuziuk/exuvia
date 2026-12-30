@@ -217,14 +217,15 @@ fn initial_record(
     Ok(record)
 }
 
-pub fn new_run(cfg: &Config, target: Target, options: NewRun) -> Result<()> {
+pub fn new_run(mut cfg: Config, target: Target, options: NewRun) -> Result<()> {
+    let results = cfg.prepare()?;
     let id = &options.id;
     let mut run =
         Reservation::reserve(&cfg.state.join("runs"), id, Destination::State, |_| Ok(()))?;
     let repo = repo::Snapshot::capture(&options.repo)?;
     run.verify()?;
-    let parent = result_parent(&cfg.results, &repo.slug, &repo.revision)?;
-    let mut record = initial_record(cfg, &target, &options, &repo, &parent.join(id))?;
+    let parent = result_parent(&results, &repo.slug, &repo.revision)?;
+    let mut record = initial_record(&cfg, &target, &options, &repo, &parent.join(id))?;
     let mut result = Reservation::reserve(&parent, id, Destination::Results, |stage| {
         for child in ["evidence", "install", "logs"] {
             DirBuilder::new().mode(0o700).create(stage.join(child))?;

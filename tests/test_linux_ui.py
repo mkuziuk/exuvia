@@ -43,6 +43,18 @@ def load_helper_module():
 UI = load_helper_module()
 
 
+def client_info(x=100, y=200, width=300):
+    return subprocess.CompletedProcess([], 0, (
+        f"  Absolute upper-left X:  {x}\n  Absolute upper-left Y:  {y}\n"
+        "  Relative upper-left X:  14\n  Relative upper-left Y:  49\n"
+        f"  Width: {width}\n  Height: 32\n"
+    ), "")
+
+
+def client(x=100, y=200, *, xid="42", pid=123, width=300):
+    return {"id": xid, "pid": pid, "bounds": {"x": x, "y": y, "width": width, "height": 32}}
+
+
 class FakeRect:
     x = 100
     y = 200
@@ -85,6 +97,9 @@ class FakeNode:
 
     def get_state_set(self):
         return FakeStateSet()
+
+    def clear_cache(self):
+        pass
 
 
 class FakeStateSet:
@@ -225,8 +240,9 @@ class LinuxUiContractTests(unittest.TestCase):
     def test_explicit_atspi_window_id_resolves_duplicate_x11_titles_without_ordering(self) -> None:
         window = UI.NodeRef(
             FakeNode("Fixture Window", "frame", process_id=222),
-            (0, 1),
+            (0, 0),
         )
+        app = UI.NodeRef(FakeNode("Fixture", "application", [window.node]), (0,))
 
         def completed(stdout: str = "", returncode: int = 0):
             return subprocess.CompletedProcess([], returncode, stdout, "")
@@ -236,10 +252,8 @@ class LinuxUiContractTests(unittest.TestCase):
                 return completed("100\n200\n")
             if argv[:2] == ["xdotool", "getwindowname"]:
                 return completed("Fixture Window\n")
-            if argv[:3] == ["xdotool", "getwindowgeometry", "--shell"]:
-                xid = argv[-1]
-                x = "100" if xid == "100" else "500"
-                return completed(f"X={x}\nY=200\nWIDTH=300\nHEIGHT=32\n")
+            if argv[:3] == ["xwininfo", "-stats", "-id"]:
+                return client_info(100 if argv[-1] == "100" else 500)
             if argv[:2] == ["xdotool", "getwindowpid"]:
                 return completed("111\n" if argv[-1] == "100" else "222\n")
             if argv == ["xprop", "-root", "_NET_CLIENT_LIST"]:
@@ -247,10 +261,11 @@ class LinuxUiContractTests(unittest.TestCase):
             self.fail(f"unexpected xdotool call: {argv}")
 
         with mock.patch.object(UI, "run_quiet", side_effect=fake_run_quiet):
-            self.assertEqual(UI.x11_window_id(window, FakeAtspi, True), "200")
+            self.assertEqual(UI.x11_client(FakeAtspi, app, window, True)["id"], "200")
 
     def test_x11_window_selection_filters_mutter_frames_through_ewmh_clients(self) -> None:
-        window = UI.NodeRef(FakeNode("Probe Window", "frame"), (0, 0))
+        window = UI.NodeRef(FakeNode("Probe Window", "frame", process_id=222), (0, 0))
+        app = UI.NodeRef(FakeNode("Fixture", "application", [window.node]), (0,))
 
         def completed(stdout: str = "", returncode: int = 0):
             return subprocess.CompletedProcess([], returncode, stdout, "")
@@ -260,8 +275,8 @@ class LinuxUiContractTests(unittest.TestCase):
                 return completed("100\n200\n")
             if argv[:2] == ["xdotool", "getwindowname"]:
                 return completed("Probe Window\n")
-            if argv[:3] == ["xdotool", "getwindowgeometry", "--shell"]:
-                return completed("X=100\nY=200\nWIDTH=300\nHEIGHT=32\n")
+            if argv[:3] == ["xwininfo", "-stats", "-id"]:
+                return client_info()
             if argv[:2] == ["xdotool", "getwindowpid"]:
                 return completed("999\n" if argv[-1] == "100" else "222\n")
             return None
@@ -275,7 +290,7 @@ class LinuxUiContractTests(unittest.TestCase):
             self.fail(f"unexpected window lookup call: {argv}")
 
         with mock.patch.object(UI, "run_quiet", side_effect=mutter_frame_and_client):
-            self.assertEqual(UI.x11_window_id(window, FakeAtspi), "200")
+            self.assertEqual(UI.x11_client(FakeAtspi, app, window, False)["id"], "200")
 
         def two_real_clients(argv, **_kwargs):
             result = shared_xdotool(argv)
@@ -289,7 +304,7 @@ class LinuxUiContractTests(unittest.TestCase):
             mock.patch.object(UI, "run_quiet", side_effect=two_real_clients),
             self.assertRaises(UI.UiError) as raised,
         ):
-            UI.x11_window_id(window, FakeAtspi)
+            UI.x11_client(FakeAtspi, app, window, False)
         self.assertEqual(raised.exception.code, "ambiguous_window")
 
         def no_ewmh_property(argv, **_kwargs):
@@ -304,15 +319,66 @@ class LinuxUiContractTests(unittest.TestCase):
             mock.patch.object(UI, "run_quiet", side_effect=no_ewmh_property),
             self.assertRaises(UI.UiError) as raised,
         ):
-            UI.x11_window_id(window, FakeAtspi)
+            UI.x11_client(FakeAtspi, app, window, False)
         self.assertEqual(raised.exception.code, "ambiguous_window")
+
+    def test_same_process_chooser_ids_with_missing_origins_cannot_choose_a_client(self) -> None:
+        dialogs = [FakeNode("Open", "dialog", process_id=123) for _ in range(2)]
+        for node in dialogs:
+            node.get_component_iface = lambda: mock.Mock(
+                get_extents=lambda _: argparse.Namespace(x=0, y=0, width=300, height=32)
+            )
+        root = FakeNode("Desktop", "desktop", [FakeNode("Portal", "application", dialogs)])
+        for index, other_pid in ((0, 123), (1, 123), (0, 0), (1, 0), (0, None), (1, None)):
+            clients = [client(0, 0)]
+            if other_pid is not None:
+                clients.append(client(400, 0, xid="43", pid=other_pid))
+            args = UI.build_parser().parse_args([
+                "click", "--app", "Portal", "--window-title", "Open",
+                "--window-id", f"atspi:0/0/{index}", "--coords", "25,15", "--snapshot-id", "unused",
+            ])
+            with (
+                self.subTest(index=index, other_pid=other_pid),
+                mock.patch.object(UI, "load_atspi", return_value=FakeAtspi),
+                mock.patch.object(UI, "desktop_root", return_value=root),
+                mock.patch.object(UI, "x11_window_candidates", return_value=clients),
+                mock.patch.object(UI, "ewmh_client_window_ids", return_value={"42", "43"}),
+                mock.patch.object(UI, "require_success") as run,
+            ):
+                with self.assertRaises(UI.UiError) as raised:
+                    UI.cmd_click(args)
+                self.assertEqual(raised.exception.code, "ambiguous_window")
+                run.assert_not_called()
+
+    def test_same_process_windows_require_distinct_matching_geometry(self) -> None:
+        dialogs = [FakeNode("Open", "dialog", process_id=123) for _ in range(2)]
+        app = UI.NodeRef(FakeNode("Portal", "application", dialogs), (0,))
+        windows = list(UI.direct_children(app))
+        clients = [client(400, xid="43"), client()]
+        with (
+            mock.patch.object(UI, "x11_window_candidates", return_value=clients),
+            mock.patch.object(UI, "ewmh_client_window_ids", return_value={"42", "43"}),
+        ):
+            # Two identical nonzero AT-SPI positions could both match XID 42.
+            for window in windows:
+                with self.assertRaises(UI.UiError) as raised:
+                    UI.x11_client(FakeAtspi, app, window, True)
+                self.assertEqual(raised.exception.code, "ambiguous_window")
+            dialogs[1].get_component_iface = lambda: mock.Mock(
+                get_extents=lambda _: argparse.Namespace(x=400, y=200, width=300, height=32)
+            )
+            self.assertEqual(
+                [UI.x11_client(FakeAtspi, app, window, True)["id"] for window in windows],
+                ["42", "43"],
+            )
 
     def test_see_persists_the_explicit_window_identity(self) -> None:
         window = UI.NodeRef(FakeNode("Fixture Window", "frame"), (0, 2))
         target = (FakeAtspi, FakeNode("Desktop", "desktop"), None, window)
         with (
             mock.patch.object(UI, "selected_tree", return_value=target),
-            mock.patch.object(UI, "x11_window_id", return_value="42"),
+            mock.patch.object(UI, "x11_client", return_value=client()),
+            mock.patch.object(UI, "client_geometry", return_value=client()["bounds"]),
             mock.patch.object(UI, "capture_x11"),
         ):
             payload = UI.cmd_see(
@@ -325,6 +391,20 @@ class LinuxUiContractTests(unittest.TestCase):
             )
         self.assertEqual(payload["window_id"], "atspi:0/0/2")
         self.assertEqual(payload["window_title"], "Fixture Window")
+        self.assertEqual(payload["x11_client"], client())
+
+    def test_see_rejects_movement_during_capture(self) -> None:
+        window = UI.NodeRef(FakeNode("Fixture", "frame"), (0, 0))
+        args = argparse.Namespace(app="Fixture", path="/tmp/fixture.png")
+        with (
+            mock.patch.object(UI, "selected_tree", return_value=(FakeAtspi, None, None, window)),
+            mock.patch.object(UI, "x11_client", return_value=client()),
+            mock.patch.object(UI, "capture_x11"),
+            mock.patch.object(UI, "client_geometry", return_value=client(120)["bounds"]),
+            self.assertRaises(UI.UiError) as raised,
+        ):
+            UI.cmd_see(args)
+        self.assertEqual(raised.exception.code, "window_changed")
 
     def test_shell_startup_window_cannot_win_a_launch_race(self) -> None:
         def app(name, pid):
@@ -419,7 +499,7 @@ class LinuxUiContractTests(unittest.TestCase):
     def test_help_exposes_the_complete_one_shot_command_surface(self) -> None:
         result = self.run_helper("--help")
         self.assertEqual(result.returncode, 0, result.stderr)
-        for command in ("health", "windows", "app", "see", "search", "click", "type", "scroll"):
+        for command in ("health", "windows", "app", "see", "search", "click", "type", "set-text", "scroll"):
             self.assertIn(command, result.stdout)
         see_help = self.run_helper("see", "--help")
         self.assertEqual(see_help.returncode, 0, see_help.stderr)
@@ -437,6 +517,22 @@ class LinuxUiContractTests(unittest.TestCase):
         self.assertTrue(payload["error"]["message"])
         self.assertNotIn("Traceback", result.stdout + result.stderr)
 
+    def test_profile_probe_creates_and_removes_an_app_config_as_the_desktop_user(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / ".config"
+            uid = os.geteuid()
+            self.assertFalse(UI.profile_writable(config, uid))
+            config.mkdir()
+            self.assertTrue(UI.profile_writable(config, uid))
+            self.assertEqual(list(config.iterdir()), [])
+            self.assertFalse(UI.profile_writable(config, uid + 1))
+            link = config.with_name("link")
+            link.symlink_to(config)
+            self.assertFalse(UI.profile_writable(link, uid))
+            with mock.patch.object(Path, "write_bytes", side_effect=PermissionError):
+                self.assertFalse(UI.profile_writable(config, uid))
+            self.assertEqual(list(config.iterdir()), [])
+
     def test_health_success_has_the_exact_normalized_schema(self) -> None:
         desktop = FakeNode("Desktop", "desktop", [FakeNode("Fixture", "application")])
 
@@ -452,9 +548,12 @@ class LinuxUiContractTests(unittest.TestCase):
                 UI, "require_success", side_effect=fake_require_success
             ) as require_success,
             mock.patch.object(UI, "capture_x11"),
+            mock.patch.object(UI, "profile_writable", return_value=True) as profile,
+            mock.patch("pwd.getpwnam", return_value=mock.Mock(pw_uid=1000)),
             mock.patch.dict(os.environ, {"DISPLAY": ":0", "XDG_SESSION_TYPE": "x11"}),
         ):
             payload = UI.cmd_health(argparse.Namespace())
+        profile.assert_called_once_with(Path("/home/admin/.config"), 1000)
         require_success.assert_any_call(
             ["xdotool", "mousemove_relative", "--sync", "0", "0"],
             code="input_unavailable",
@@ -473,6 +572,7 @@ class LinuxUiContractTests(unittest.TestCase):
                 "atspi": True,
                 "capture": True,
                 "input": True,
+                "profile_writable": True,
                 "resolution": "1440x900",
             },
         )
@@ -487,7 +587,8 @@ class LinuxUiContractTests(unittest.TestCase):
         )
         with (
             mock.patch.object(UI, "selected_tree", return_value=target),
-            mock.patch.object(UI, "x11_window_id", return_value="42"),
+            mock.patch.object(UI, "x11_client", return_value=client()),
+            mock.patch.object(UI, "client_geometry", return_value=client()["bounds"]),
             mock.patch.object(UI, "capture_x11") as capture,
         ):
             payload = UI.cmd_see(args)
@@ -583,7 +684,7 @@ class LinuxUiContractTests(unittest.TestCase):
             with (
                 self.subTest(focus=focus),
                 mock.patch.object(UI, "selected_tree", return_value=target),
-                mock.patch.object(UI, "x11_window_id", return_value="42"),
+                mock.patch.object(UI, "x11_client", return_value=client()),
                 mock.patch.object(UI, "require_success", return_value=focus) as run,
             ):
                 with self.assertRaises(UI.UiError) as raised:
@@ -668,6 +769,196 @@ exec 3>&1
                     ):
                         UI.cmd_click(args)
                 field.get_action_iface.assert_not_called()
+
+    def test_failed_semantic_action_never_replays_as_a_pointer_click(self) -> None:
+        row = FakeNode("Home", "list item")
+        action = mock.Mock()
+        action.get_n_actions.return_value = 1
+        action.do_action.return_value = False
+        row.get_action_iface = lambda: action
+        window = FakeNode("Open", "dialog", [row])
+        target = (FakeAtspi, FakeNode("Desktop", "desktop", [window]), None, UI.NodeRef(window, (0,)))
+        with (
+            mock.patch.object(UI, "selected_tree", return_value=target),
+            mock.patch.object(UI, "activate_window", return_value="42"),
+            mock.patch.object(UI, "click_point") as click,
+            self.assertRaises(UI.UiError) as raised,
+        ):
+            UI.cmd_click(argparse.Namespace(element_id="atspi:0/0/0"))
+        self.assertEqual(raised.exception.code, "action_failed")
+        action.do_action.assert_called_once_with(0)
+        click.assert_not_called()
+
+    def test_client_origin_ignores_frame_offset_and_rejects_ambiguous_values(self) -> None:
+        reply = client_info()
+        with mock.patch.object(UI, "run_quiet", return_value=reply) as query:
+            self.assertEqual(UI.client_geometry("42"), {"x": 100, "y": 200, "width": 300, "height": 32})
+            query.assert_called_once_with(["xwininfo", "-stats", "-id", "42"])
+            reply.stdout += "  Absolute upper-left X:  114\n"
+            self.assertEqual(UI.client_geometry("42")["width"], 0)
+
+    def test_pointer_fallback_rejects_bogus_portal_bounds(self) -> None:
+        row = FakeNode("Home", "list item")
+        window = FakeNode("Open", "dialog", [row], process_id=123)
+        root = FakeNode("Desktop", "desktop", [window])
+        target = (FakeAtspi, root, None, UI.NodeRef(window, (0,)))
+        args = argparse.Namespace(element_id="atspi:0/0/0")
+        for x, y, width, height in ((0, 0, 76, 36), (110, 211, 0, 2), (400, 200, 10, 10)):
+            row.get_component_iface = lambda: mock.Mock(
+                get_extents=lambda _: argparse.Namespace(x=x, y=y, width=width, height=height)
+            )
+            with (
+                self.subTest(x=x, y=y),
+                mock.patch.object(UI, "selected_tree", return_value=target),
+                mock.patch.object(UI, "activate_window", return_value="42"),
+                mock.patch.object(UI, "run_quiet", return_value=client_info()),
+                mock.patch.object(UI, "require_success") as run,
+                self.assertRaises(UI.UiError) as raised,
+            ):
+                UI.cmd_click(args)
+            self.assertEqual(raised.exception.code, "element_not_actionable")
+            self.assertFalse(any(c.args[0][1] in ("click", "mousemove") for c in run.call_args_list))
+
+    def test_explicit_coords_use_a_focused_verified_client_only(self) -> None:
+        window = UI.NodeRef(FakeNode("Open", "dialog", process_id=123), (0,))
+        target = (FakeAtspi, None, None, window)
+        snapshot_id = UI.snapshot(FakeAtspi, window, "Portal", client())["snapshot_id"]
+        for coords, pid, occupant, focus, final_x, accepted in (
+            ("25,15", "123", "42", "42", 100, True),
+            ("300,15", "123", "42", "42", 100, False),
+            ("25,15", "124", "42", "42", 100, False),
+            ("25,15", "123", "99", "42", 100, False),
+            ("25,15", "123", "42", "99", 100, False),
+            # The pointer still hits the focused client, now at (15, 15).
+            ("25,15", "123", "42", "42", 110, False),
+        ):
+            args = UI.build_parser().parse_args([
+                "click", "--app", "Portal", "--window-id", window.element_id, "--coords", coords,
+                "--snapshot-id", snapshot_id,
+            ])
+
+            def xdotool(argv, **kwargs):
+                return {
+                    "getdisplaygeometry": "1440 900",
+                    "windowactivate": "",
+                    "getwindowpid": pid,
+                    "getmouselocation": f"X=125\nY=215\nWINDOW={occupant}\n",
+                    "getwindowfocus": focus, "click": "", "mousemove": "",
+                }[argv[1]]
+
+            with (
+                self.subTest(coords=coords, pid=pid, occupant=occupant, focus=focus, final_x=final_x),
+                mock.patch.object(UI, "selected_tree", return_value=target),
+                mock.patch.object(UI, "x11_client", return_value=client()),
+                mock.patch.object(UI, "run_quiet", side_effect=[client_info(), client_info(x=final_x)]),
+                mock.patch.object(UI, "require_success", side_effect=xdotool) as run,
+            ):
+                if accepted:
+                    UI.cmd_click(args)
+                    run.assert_any_call(["xdotool", "mousemove", "--window", "42", "25", "15"],
+                                        code="pointer_move_failed")
+                else:
+                    with self.assertRaises(UI.UiError):
+                        UI.cmd_click(args)
+                self.assertEqual(sum(c.args[0][1] == "click" for c in run.call_args_list), int(accepted))
+
+    def test_coordinate_click_checks_the_capture_before_and_after_activation(self) -> None:
+        window = UI.NodeRef(FakeNode("Open", "dialog", process_id=123), (0, 0))
+        app = UI.NodeRef(FakeNode("Portal", "application", [window.node]), (0,))
+        args = UI.build_parser().parse_args([
+            "click", "--app", "Portal", "--window-id", window.element_id, "--coords", "270,15",
+        ])
+        replies = {"getdisplaygeometry": "1440 900", "windowactivate": "", "getwindowfocus": "42"}
+        for observed, before, after, reason in (
+            (None, client(), client(), "invalid_coords"),
+            (client(-80), client(-80), client(), "element_not_actionable"),
+            (client(y=-10), client(y=-10), client(), "element_not_actionable"),
+            (client(1150), client(1150), client(), "element_not_actionable"),
+            (client(y=875), client(y=875), client(), "element_not_actionable"),
+            (client(-80), client(), client(), "window_changed"),
+            (client(), client(xid="43"), client(xid="43"), "window_changed"),
+            (client(), client(width=600), client(width=600), "window_changed"),
+            (client(), client(), client(width=600), "window_changed"),
+            (client(), client(), client(120), "window_changed"),
+        ):
+            args.snapshot_id = UI.snapshot(FakeAtspi, window, args.app, observed)["snapshot_id"] if observed else None
+            with (
+                self.subTest(observed=observed, before=before, after=after),
+                mock.patch.object(UI, "selected_tree", return_value=(FakeAtspi, None, app, window)),
+                mock.patch.object(UI, "x11_window_candidates", return_value=[before]),
+                mock.patch.object(UI, "client_geometry", return_value=after["bounds"]),
+                mock.patch.object(UI, "require_success", side_effect=lambda argv, **_: replies[argv[1]]) as run,
+            ):
+                with self.assertRaises(UI.UiError) as raised:
+                    UI.cmd_click(args)
+                self.assertEqual(raised.exception.code, reason)
+                calls = [c.args[0][1] for c in run.call_args_list]
+                self.assertEqual("windowactivate" in calls, observed == before and before != after and reason == "window_changed")
+                self.assertNotIn("mousemove", calls)
+                self.assertNotIn("click", calls)
+
+    def test_set_text_never_activates_a_sole_client_with_the_wrong_or_missing_pid(self) -> None:
+        field = FakeNode("Name", "text")
+        window = FakeNode("Save", "dialog", [field], process_id=123)
+        root = FakeNode("Desktop", "desktop", [FakeNode("Portal", "application", [window])])
+        args = UI.build_parser().parse_args([
+            "set-text", "example", "--app", "Portal", "--window-id", "atspi:0/0/0",
+            "--element-id", "atspi:0/0/0/0",
+        ])
+        for pid in (999, 0):
+            with (
+                self.subTest(pid=pid),
+                mock.patch.object(UI, "load_atspi", return_value=FakeAtspi),
+                mock.patch.object(UI, "desktop_root", return_value=root),
+                mock.patch.object(UI, "x11_window_candidates", return_value=[client(pid=pid)]),
+                mock.patch.object(UI, "require_success") as run,
+                self.assertRaises(UI.UiError) as raised,
+            ):
+                UI.cmd_set_text(args)
+            self.assertEqual(raised.exception.code, "window_identity_unavailable")
+            run.assert_not_called()
+
+    def test_set_text_replaces_only_a_focused_editable_nonsecret_field_and_checks_readback(self) -> None:
+        text = "/home/admin/Résumé 1.pdf"
+        args = UI.build_parser().parse_args([
+            "set-text", text, "--app", "Portal", "--window-id", "atspi:0/0",
+            "--element-id", "atspi:0/0/0",
+        ])
+        for role, focused, readback, accepted in (
+            ("text", True, text, True), ("entry", True, text, True),
+            ("entry", True, text + "df", False), ("entry", True, text[:-1] + "x", False),
+            ("entry", False, text, False), ("password text", True, text, False),
+        ):
+            field = FakeNode("Location", role)
+            field.get_state_set = lambda: mock.Mock(contains=lambda state: state != "focused" or focused)
+            field.get_editable_text_iface = mock.Mock()
+            field.get_text_iface = mock.Mock()
+            frame = FakeNode("Open", "dialog", [field])
+            root = FakeNode("Desktop", "desktop", [frame])
+            atspi = mock.Mock(StateType=FakeAtspi.StateType, CoordType=FakeAtspi.CoordType)
+            atspi.EditableText.set_text_contents.return_value = True
+            # GTK4 entries clamp an end offset of -1 to zero. A bounded
+            # read alone also misses any completion suffix past its end.
+            atspi.Text.get_text.side_effect = lambda _node, start, end: readback[start:max(0, end)]
+            atspi.Text.get_character_count.return_value = len(readback)
+            target = (atspi, root, None, UI.NodeRef(frame, (0,)))
+            with (
+                self.subTest(role=role, focused=focused, accepted=accepted),
+                mock.patch.object(UI, "selected_tree", return_value=target),
+                mock.patch.object(UI, "activate_window", return_value="42"),
+                mock.patch.object(UI, "check_focus"),
+                mock.patch.object(UI, "require_success") as run,
+                mock.patch.object(UI.time, "sleep"),
+            ):
+                if accepted:
+                    self.assertNotIn(text, json.dumps(UI.cmd_set_text(args)))
+                else:
+                    with self.assertRaises(UI.UiError) as raised:
+                        UI.cmd_set_text(args)
+                    self.assertNotIn(text, str(raised.exception))
+                self.assertEqual(atspi.EditableText.set_text_contents.call_count,
+                                 int(focused and role != "password text"))
+                run.assert_not_called()
 
     def test_type_and_scroll_return_only_normalized_action_metadata(self) -> None:
         window = UI.NodeRef(FakeNode("Fixture Window", "frame"), (0, 0))
