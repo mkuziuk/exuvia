@@ -20,6 +20,8 @@ The [hosted checks](../CONTRIBUTING.md#check-a-change) report elapsed time and e
 
 Both Ubuntu 24.04.5 ARM64 templates passed the profile write and editor checks. GNOME Text Editor rejected an AT-SPI caret setter during the first staging check. The revised check typed a prefix, clicked below the line, typed a suffix and verified both positions before replacing the text. It passed in GNOME Text Editor and the amd64 L3afpad fixture under Rosetta.
 
+The architecture-independent DEB opened a separate GNOME portal on native ARM64 Ubuntu. On the first run the image showed the correct filename but the helper reported a mismatch. The revised check requires both the receipt and the visible value. On `6c4e046`, one edit verified `Exuvia proof.pdf` in the focused entry. The desktop showed a completion menu over the file list, with **Cancel** still visible. One click using the edited window's snapshot ID closed the chooser and the app confirmed cancellation. All eight checks passed without retries. Both guests were deleted and released the Linux slot.
+
 On macOS 26.6.2 with Peekaboo 3.10.0, the first run stopped before button-down because the SSH probe could not identify the receiving window. After initializing AppKit in the probe, the same ARM64 ZIP passed in a fresh ARM64 guest. One drag drew a line across the fixture. One swipe moved the line up nine points and changed the accessible status to `exuvia fixture stroke 2`. Both guests were deleted and released the Mac slot. The ad hoc fixture ran despite a rejected Gatekeeper assessment. This check covers native AppKit gestures in one window.
 
 ### Ubuntu profiles and foreground input on December 27, 2026
