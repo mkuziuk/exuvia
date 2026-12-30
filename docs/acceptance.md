@@ -16,11 +16,17 @@ The [hosted checks](../CONTRIBUTING.md#check-a-change) report elapsed time and e
 
 ## Live results
 
+### Pointer targeting on December 30, 2026
+
+Both Ubuntu 24.04.5 ARM64 templates passed the profile write and editor checks. GNOME Text Editor rejected an AT-SPI caret setter during the first staging check. The revised check typed a prefix, clicked below the line, typed a suffix and verified both positions before replacing the text. It passed in GNOME Text Editor and the amd64 L3afpad fixture under Rosetta.
+
+On macOS 26.6.2 with Peekaboo 3.10.0, the first run stopped before button-down because the SSH probe could not identify the receiving window. After initializing AppKit in the probe, the same ARM64 ZIP passed in a fresh ARM64 guest. One drag drew a line across the fixture. One swipe moved the line up nine points and changed the accessible status to `exuvia fixture stroke 2`. Both guests were deleted and released the Mac slot. The ad hoc fixture ran despite a rejected Gatekeeper assessment. This check covers native AppKit gestures in one window.
+
 ### Ubuntu profiles and foreground input on December 27, 2026
 
 Both Ubuntu 24.04.5 LTS images passed staging verification on an Apple silicon Mac. In each ARM64 guest the desktop user created a temporary app directory under `/home/admin/.config`, wrote settings and removed it. A click inside the editor reached the selected X11 client. The helper replaced the text with a path containing a space, read it back exactly and restored the keyboard marker. The second image also passed the x64 application probe under Rosetta. The editor check does not exercise a portal dialog.
 
-The generated ARM64 AppKit fixture ZIP passed on macOS 26.6.2 with Peekaboo 3.10.0. After the ordinary input and button checks, one foreground drag drew a continuous stroke in the app. Both images showed the stroke and the accessibility status changed to `exuvia fixture dragged`. The guest was deleted and the lock released. This covers a native drag. Swipe and drawing in other applications still need their own checks.
+The generated ARM64 AppKit fixture ZIP passed on macOS 26.6.2 with Peekaboo 3.10.0. After the ordinary input and button checks, one foreground drag drew a continuous stroke in the app. Both images showed the stroke and the accessibility status changed to `exuvia fixture dragged`. The guest was deleted and the lock released. That run covered a native drag only.
 
 ### Background Codex launch on December 27, 2026
 
