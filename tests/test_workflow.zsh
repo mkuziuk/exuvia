@@ -3,6 +3,9 @@ set -euo pipefail
 unset EXUVIA_TARGETS_FILE
 typeset -gr EXUVIA_HOME=${0:A:h:h}
 temp=$(mktemp -d /tmp/exuvia-workflow.XXXXXX)
+# The executor pins physical state paths. Keep the CI fixture's mock root
+# beside that exact path even on macOS, where /tmp points to /private/tmp.
+temp=${temp:A}
 trap '/bin/rm -rf "$temp"' EXIT INT TERM
 source "$EXUVIA_HOME/tests/platform_test_helpers.zsh"
 platform_test_setup
