@@ -153,6 +153,8 @@ elif [[ "$joined" == *'click --app UserNotificationCenter --on elem_4 --snapshot
 elif [[ "$joined" == *'peekaboo click '* ]]; then
   jq -cn --arg app "${MOCK_MACOS_CLICK_TARGET:-Exuvia Fixture}" '{success:true,data:{targetApp:$app,targetWindowId:49}}'
 elif [[ "$joined" == *'/usr/bin/osascript -l JavaScript -e '*windowNumberAtPointBelowWindowWithWindowNumber* ]]; then
+  # A fresh osascript process returns window zero before AppKit starts.
+  [[ "$joined" == *'$.NSApplication.sharedApplication'*windowNumberAtPointBelowWindowWithWindowNumber* ]] || exit 1
   recipient=49
   if [[ ${MOCK_MAC_HOVER_PANEL:-0} == 1 && -e "$MOCK_EXUVIA_ROOT/moved" ]]; then recipient=77; fi
   jq -cn --argjson recipient "$recipient" --argjson x "${MOCK_MAC_POINTER_X:-84}" \

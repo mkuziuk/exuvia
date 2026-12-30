@@ -19,9 +19,11 @@ struct Pointer {
 
 // Peekaboo's move receipt echoes the requested point. Ask the guest's
 // WindowServer which window would actually receive a mouse-down there.
+// Initialize AppKit in the SSH process or NSWindow reports zero everywhere.
 // AppKit measures y from the bottom of the primary screen, in points.
 fn pointer(run: &Run, timeout: u64) -> Result<Pointer> {
     const HIT_TEST: &str = r#"ObjC.import("AppKit");
+        $.NSApplication.sharedApplication;
         const size = $.NSScreen.screens.firstObject.frame.size;
         const p = $.NSEvent.mouseLocation;
         const w = $.NSWindow.windowNumberAtPointBelowWindowWithWindowNumber(p, 0);
@@ -153,14 +155,20 @@ pub(super) fn dispatch(run: &Run, timeout: u64, args: &[&str]) -> Result<Vec<u8>
         ));
     }
     let hit = pointer(run, timeout)?;
-    if hit.window != window.id
-        || hit.x != f64::from(from[0])
+    if hit.x != f64::from(from[0])
         || hit.y != f64::from(from[1])
         || (hit.width, hit.height) != (display.width, display.height)
     {
-        return Err(Error::blocked(
-            "could not confirm the requested window under the gesture start point",
-        ));
+        return Err(Error::blocked(format!(
+            "expected gesture start {start} on a {}x{} display, observed {},{} on {}x{}",
+            display.width, display.height, hit.x, hit.y, hit.width, hit.height
+        )));
+    }
+    if hit.window != window.id {
+        return Err(Error::blocked(format!(
+            "expected window {} under the gesture start point, observed window {}",
+            window.id, hit.window
+        )));
     }
     if crate::transport::remaining_timeout()
         .is_none_or(|left| left <= Duration::from_millis(options.duration.into()))
